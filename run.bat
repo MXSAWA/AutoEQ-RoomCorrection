@@ -28,6 +28,9 @@ if errorlevel 1 goto :failed
 exit /b 0
 
 :prepare
+setlocal
+rem Use the Windows PowerShell modules even when launched from PowerShell 7.
+set "PSModulePath=%SystemRoot%\System32\WindowsPowerShell\v1.0\Modules"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -Command ^
   "$ErrorActionPreference = 'Stop';" ^
   "$homePath = [IO.Path]::GetFullPath($env:AUTOEQ_PYTHON_HOME);" ^
@@ -65,7 +68,7 @@ exit /b 0
   "        Copy-Item -LiteralPath 'requirements.txt' -Destination $stamp -Force;" ^
   "    }" ^
   "} finally { if ($locked) { $mutex.ReleaseMutex() }; $mutex.Dispose() }"
-exit /b
+endlocal & exit /b %errorlevel%
 
 :failed
 echo AutoEQ could not start. Extract the full ZIP to a writable folder and check the internet connection.
