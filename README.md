@@ -49,9 +49,10 @@ Equalizer APO 的安装、挂载和回放限制见[官方文档](https://sourcef
 
 ## 运行、构建与测试
 
+- [GitHub Releases](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases) 提供 Windows x64 便携 ZIP 和安装程序。便携版请解压整个 ZIP 后运行 `AutoEQ.exe`，安装版可从开始菜单打开。二进制版使用 Windows 的 Microsoft Visual C++ v14 x64 运行库。
 - 在 Windows x64 上解压完整源码 ZIP，双击 `run.bat`。首次运行需要联网，从 NuGet 下载 Python，并从 Python 包索引安装依赖到解压目录的 `.runtime`。后续启动使用同一份本地环境，无需预装 Python。
 - 已有 Python 环境时，也可用下方命令运行。测量和应用内试听只需要音频设备。系统 EQ 需要另行安装 Equalizer APO。
-- 运行 `python tools/run_tests.py` 执行回归测试。本地打包需要额外安装 PyInstaller，再运行 `build.bat` 生成 `dist/AutoEQ.exe`。
+- 运行 `python tools/run_tests.py` 执行回归测试。本地打包需要额外安装 PyInstaller，再运行 `build.bat` 生成 `dist/AutoEQ/AutoEQ.exe`。正式构建的版本和步骤见 [Windows 发布说明](tools/windows_source_provenance.md)。
 - 运行 `run.bat --selftest` 或 `AutoEQ.exe --selftest` 可离屏检查窗口初始化、演示数据、智能调音和图表坐标联动。
 - 项目原先名为 RoomEQ。设备偏好仍沿用原存储位置，Equalizer APO 配置引用沿用 `RoomEQ/correction.txt`。
 
