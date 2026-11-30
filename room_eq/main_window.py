@@ -1,0 +1,2452 @@
+"""主窗口：设备选择、测量、校正、实时频谱、试听与系统 EQ 应用。"""
+
+from __future__ import annotations
+
+import datetime
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+from PySide6.QtCore import Qt, QTimer, QUrl, QSettings, QSignalBlocker
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QGroupBox,
+    QHeaderView,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QScrollArea,
+    QSizePolicy,
+    QPushButton,
+    QSlider,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+)
+
+from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
+from .widgets import ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, StepSpinBox
+from .workers import (
+    ApplyWorker,
+    HelperSetupWorker,
+    MeasurementWorker,
+    PlayWorker,
+    PrepareWorker,
+)
+
+MIN_RECORDING_PEAK = 0.02
+MAX_RECORDING_PEAK = 0.98
+APO_DOWNLOAD = "https://sourceforge.net/projects/equalizerapo/files/"
+
+TARGET_LISTENING_PROFILE = "target"
+AUTO_LISTENING_PROFILE = "auto"
+
+
+MEASUREMENT_POINTS = (
+    ("主听位", "把麦克风放在平时坐着听音时头部中央的位置。"),
+    ("左侧测点", "从主听位向左移约 15–25 cm。"),
+    ("右侧测点", "从主听位向右移约 15–25 cm。"),
+    ("左侧外测点", "从主听位向左移约 30–45 cm。"),
+    ("右侧外测点", "从主听位向右移约 30–45 cm。"),
+)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings=None):
+        super().__init__()
+        self._settings = settings if settings is not None else QSettings("RoomEQ", "RoomEQ")
+        self.setWindowTitle(f"{APP_NAME} 房间声学校正 v{__version__}")
+        self.resize(1280, 820)
+        self.setMinimumSize(920, 560)
+
+        self.measurement = None
+        self.ref_data = None
+        self._last_smooth = None
+        self.verify_curve = None
+        self.measure_worker = None
+        self._restore_eq = None
+        self._measure_pending = False
+        self._active_measurement = None
+        self.current_eq = None
+        self._verify_eq = None
+        self.rta_stream = None
+        self.rta_peak = None
+        self.play_worker = None
+        self.prepare_worker = None
+        self._play_cache = {}
+        self._prepare_token = 0
+        self.mic_calibration = None
+        self.measure_points = []
+        self._room_filters = []
+        self._disabled_room_filters = set()
+        self._auto_plan = None
+        self._auto_source = None
+        self._seeking = False
+        self.audition_source = None
+        self.apply_worker = None
+        self.setup_worker = None
+        self._apo_state = {}
+        self._eq_busy = False
+        self._measuring = False
+        self._out_specs = []
+        self._in_specs = []
+
+        self._update_timer = QTimer(self)
+        self._update_timer.setSingleShot(True)
+        self._update_timer.setInterval(120)
+        self._update_timer.timeout.connect(self._recompute)
+
+        self.rta_timer = QTimer(self)
+        self.rta_timer.setInterval(80)
+        self.rta_timer.timeout.connect(self._rta_tick)
+
+        self.play_timer = QTimer(self)
+        self.play_timer.setInterval(200)
+        self.play_timer.timeout.connect(self._tick_playback)
+
+        self._build_ui()
+        self._refresh_devices()
+        self._update_apo_status()
+        self._recompute()
+        self.statusBar().showMessage("就绪 · 选择音箱和麦克风后，可以开始测量。")
+
+    # ---------------------------------------------------------------- UI 构建
+
+    def _build_ui(self):
+        central = QWidget()
+        shell = QVBoxLayout(central)
+        shell.setContentsMargins(18, 14, 18, 8)
+        shell.setSpacing(12)
+        header = QFrame()
+        header.setObjectName("header")
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(16, 9, 14, 9)
+        header_layout.setSpacing(10)
+        icon = QApplication.windowIcon()
+        if not icon.isNull():
+            mark = QLabel()
+            mark.setPixmap(icon.pixmap(44, 44))
+            header_layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignVCenter)
+        brand = QVBoxLayout()
+        brand.setSpacing(0)
+        title = QLabel(APP_NAME)
+        title.setObjectName("appTitle")
+        subtitle = QLabel("房间声学校正")
+        subtitle.setObjectName("brandSubtitle")
+        brand.addWidget(title)
+        brand.addWidget(subtitle)
+        header_layout.addLayout(brand)
+        header_layout.addStretch()
+        self.eq_badge = QLabel("系统 EQ · 检测中")
+        self.eq_badge.setObjectName("eqBadge")
+        header_layout.addWidget(self.eq_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        shell.addWidget(header)
+        self.measure_strip = QFrame()
+        self.measure_strip.setObjectName("measureStrip")
+        strip_layout = QHBoxLayout(self.measure_strip)
+        strip_layout.setContentsMargins(12, 5, 7, 5)
+        self.lbl_sweep_phase = QLabel()
+        self.lbl_sweep_phase.setObjectName("sectionTitle")
+        strip_layout.addWidget(self.lbl_sweep_phase, 1)
+        self.work_progress = QProgressBar()
+        self.work_progress.setFixedWidth(127)
+        strip_layout.addWidget(self.work_progress)
+        self.btn_work_cancel = QPushButton("取消扫频")
+        self.btn_work_cancel.clicked.connect(self._cancel_measure)
+        strip_layout.addWidget(self.btn_work_cancel)
+        self.measure_strip.hide()
+        shell.addWidget(self.measure_strip)
+        self.panel_splitter = QSplitter(Qt.Horizontal)
+        self.panel_splitter.setObjectName("panelSplitter")
+        self.panel_splitter.setChildrenCollapsible(False)
+        self.panel_splitter.setHandleWidth(12)
+        shell.addWidget(self.panel_splitter, 1)
+
+        left = QFrame()
+        left.setObjectName("sidebar")
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(9)
+        self.sidebar_scroll = QScrollArea()
+        self.sidebar_scroll.setObjectName("sidebarScroll")
+        self.sidebar_scroll.setWidgetResizable(True)
+        self.sidebar_scroll.setMinimumWidth(270)
+        self.sidebar_scroll.setWidget(left)
+        self.panel_splitter.addWidget(self.sidebar_scroll)
+
+        # ---- 音频设备 ----
+        box_dev = self._group("音频设备", grid=True)
+        left_layout.addWidget(box_dev)
+        grid = box_dev.layout()
+        grid.addWidget(QLabel("音箱"), 0, 0)
+        self.cb_out = QComboBox()
+        grid.addWidget(self.cb_out, 0, 1)
+        grid.addWidget(QLabel("麦克风"), 1, 0)
+        self.cb_in = QComboBox()
+        grid.addWidget(self.cb_in, 1, 1)
+        grid.setColumnStretch(1, 1)
+        for combo in (self.cb_out, self.cb_in):
+            combo.setMinimumWidth(0)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(10)
+            combo.currentIndexChanged.connect(lambda _, cb=combo: cb.setToolTip(cb.currentData(Qt.ToolTipRole) or cb.currentText()))
+            combo.view().setMinimumWidth(440)
+        self.cb_out.currentIndexChanged.connect(lambda _: self._remember_device("output"))
+        self.cb_in.currentIndexChanged.connect(lambda _: self._remember_device("input"))
+        self.btn_refresh = QPushButton("刷新设备列表")
+        self.btn_refresh.clicked.connect(self._refresh_devices)
+        grid.addWidget(self.btn_refresh, 2, 0, 1, 2)
+        self.chk_all_devices = QCheckBox("显示全部音频接口（高级）")
+        self.chk_all_devices.setToolTip("精简模式保留麦克风的 MME 兼容接口；全部模式还会显示 DirectSound 等接口。")
+        self.chk_all_devices.toggled.connect(self._refresh_devices)
+        grid.addWidget(self.chk_all_devices, 3, 0, 1, 2)
+        self.lbl_device_count = QLabel("")
+        self.lbl_device_count.setObjectName("hint")
+        self.lbl_device_count.setWordWrap(True)
+        grid.addWidget(self.lbl_device_count, 4, 0, 1, 2)
+
+        # ---- 测量 ----
+        self.btn_sweep_options = QPushButton("扫频设置  ＋")
+        self.btn_sweep_options.setCheckable(True)
+        self.btn_sweep_options.setProperty("disclosure", True)
+        left_layout.addWidget(self.btn_sweep_options)
+        box_meas = self._group("扫频设置")
+        left_layout.addWidget(box_meas)
+        box_meas.hide()
+        self.btn_sweep_options.toggled.connect(box_meas.setVisible)
+        self.btn_sweep_options.toggled.connect(
+            lambda opened: self.btn_sweep_options.setText("扫频设置  −" if opened else "扫频设置  ＋")
+        )
+        mg = box_meas.layout()
+        row = QHBoxLayout()
+        row.addWidget(QLabel("扫频时长"))
+        self.spin_duration = StepSpinBox()
+        self.spin_duration.setRange(3.0, 30.0)
+        self.spin_duration.setValue(10.0)
+        self.spin_duration.setDecimals(1)
+        self.spin_duration.setSuffix(" 秒")
+        self.spin_duration.valueChanged.connect(self._schedule_update)
+        row.addWidget(self.spin_duration)
+        mg.addLayout(row)
+
+        mg.addWidget(QLabel("频率范围（Hz）"))
+        row = QHBoxLayout()
+        self.spin_f0 = StepSpinBox()
+        self.spin_f0.setRange(10.0, 200.0)
+        self.spin_f0.setValue(20.0)
+        self.spin_f0.setDecimals(0)
+        self.spin_f0.setAccessibleName("扫频起始频率（Hz）")
+        self.spin_f0.valueChanged.connect(self._schedule_update)
+        self.spin_f1 = StepSpinBox()
+        self.spin_f1.setRange(1000.0, 20000.0)
+        self.spin_f1.setValue(20000.0)
+        self.spin_f1.setDecimals(0)
+        self.spin_f1.setAccessibleName("扫频结束频率（Hz）")
+        self.spin_f1.valueChanged.connect(self._schedule_update)
+        row.addWidget(self.spin_f0, 1)
+        row.addWidget(QLabel("–"))
+        row.addWidget(self.spin_f1, 1)
+        mg.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("扫频电平"))
+        self.slider_level = QSlider(Qt.Horizontal)
+        self.slider_level.setRange(5, 100)
+        self.slider_level.setValue(60)
+        self.slider_level.setToolTip("只控制测试信号。第一次测量请先降低音箱的实际音量。")
+        self.lbl_level = QLabel("60%")
+        self.lbl_level.setMinimumWidth(40)
+        self.slider_level.valueChanged.connect(self._on_level_changed)
+        row.addWidget(self.slider_level, 1)
+        row.addWidget(self.lbl_level)
+        mg.addLayout(row)
+
+        self.chk_stereo_measure = QCheckBox("依次测量左、右声道")
+        self.chk_stereo_measure.setChecked(True)
+        self.chk_stereo_measure.setToolTip("立体声输出会分两次扫频，避免左右音箱同时播放造成的抵消。单声道设备只测一次。")
+        self.chk_stereo_measure.toggled.connect(self._refresh_apo_ui)
+        mg.addWidget(self.chk_stereo_measure)
+
+        self.lbl_meas_status = QLabel("")
+        self.lbl_meas_status.setObjectName("hint")
+        self.lbl_meas_status.setWordWrap(True)
+        self.lbl_meas_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_meas_status.setText("主听位和后续测点请使用相同的扫频设置。")
+        left_layout.addWidget(self.lbl_meas_status)
+
+        sound_box = self._group("听感调整")
+        left_layout.insertWidget(1, sound_box)
+        sound_layout = sound_box.layout()
+        self.cb_listening = QComboBox()
+        for label, values in (("原声基准", (0, 0, 0)),
+                              ("低频有力度", (2.5, 0, 0)),
+                              ("人声清晰", (-1, 3.5, 0)),
+                              ("保留低频 · 高频缓降", (0, 0, -3)),
+                              ("低频饱满 · 高频缓降", TARGET_LISTENING_PROFILE)):
+            self.cb_listening.addItem(label, values)
+        self.cb_listening.setCurrentIndex(3)
+        self.cb_listening.currentIndexChanged.connect(self._apply_listening_profile)
+        sound_layout.addWidget(self.cb_listening)
+        strength_row = QHBoxLayout()
+        strength_row.addWidget(QLabel("房间校正"))
+        self.slider_strength = QSlider(Qt.Horizontal)
+        self.slider_strength.setRange(0, 100)
+        self.slider_strength.setValue(0)
+        self.slider_strength.setToolTip("按比例缩放每段房间滤波器的 dB 值。例如建议 −5 dB，60% 时为 −3 dB。")
+        self.lbl_strength = QLabel("0%")
+        self.slider_strength.valueChanged.connect(lambda value: (self.lbl_strength.setText(f"{value}%"), self._schedule_update()))
+        strength_row.addWidget(self.slider_strength, 1)
+        strength_row.addWidget(self.lbl_strength)
+        sound_layout.addLayout(strength_row)
+        tone_row = QHBoxLayout()
+        tone_row.addWidget(QLabel("音色强度"))
+        self.slider_tone = QSlider(Qt.Horizontal)
+        self.slider_tone.setRange(0, 100)
+        self.slider_tone.setValue(65)
+        self.lbl_tone_strength = QLabel("65%")
+        self.slider_tone.valueChanged.connect(self._on_tone_strength_changed)
+        tone_row.addWidget(self.slider_tone, 1)
+        tone_row.addWidget(self.lbl_tone_strength)
+        sound_layout.addLayout(tone_row)
+        self.lbl_tone = QLabel()
+        self.lbl_tone.setObjectName("hint")
+        self.lbl_tone.setWordWrap(True)
+        sound_layout.addWidget(self.lbl_tone)
+        self._update_tone_label()
+        # ---- 校正参数 ----
+        self.btn_advanced = QPushButton("展开校正参数  ＋")
+        self.btn_advanced.setCheckable(True)
+        self.btn_advanced.setProperty("disclosure", True)
+        left_layout.addWidget(self.btn_advanced)
+        box_eq = self._group("校正参数")
+        left_layout.addWidget(box_eq)
+        box_eq.hide()
+        self.btn_advanced.toggled.connect(box_eq.setVisible)
+        self.btn_advanced.toggled.connect(
+            lambda opened: self.btn_advanced.setText("收起校正参数  −" if opened else "展开校正参数  ＋")
+        )
+        eg = box_eq.layout()
+        row = QHBoxLayout()
+        row.addWidget(QLabel("平滑度"))
+        self.cb_smooth = QComboBox()
+        for text, val in (("1/3 倍频程", 3), ("1/6 倍频程", 6), ("1/12 倍频程", 12)):
+            self.cb_smooth.addItem(text, val)
+        self.cb_smooth.setCurrentIndex(1)
+        self.cb_smooth.currentIndexChanged.connect(self._schedule_update)
+        row.addWidget(self.cb_smooth)
+        eg.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("目标倾斜"))
+        self.slider_tilt = QSlider(Qt.Horizontal)
+        self.slider_tilt.setRange(-15, 15)
+        self.slider_tilt.setValue(-7)
+        self.slider_tilt.setToolTip("负值让目标从左侧低频向右侧高频下降。")
+        self.lbl_tilt = QLabel(f"{self.slider_tilt.value() / 10:.1f} dB/oct")
+        self.lbl_tilt.setMinimumWidth(86)
+        self.slider_tilt.valueChanged.connect(self._on_tilt_changed)
+        row.addWidget(self.slider_tilt, 1)
+        row.addWidget(self.lbl_tilt)
+        eg.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("目标低频"))
+        self.slider_bass = QSlider(Qt.Horizontal)
+        self.slider_bass.setRange(0, 60)
+        self.slider_bass.setValue(20)
+        self.slider_bass.setToolTip("抬高低频目标，增加目标音色的低频分量并减少校正对宽带低频的削减。")
+        self.lbl_bass = QLabel(f"+{self.slider_bass.value() / 10:.1f} dB")
+        self.lbl_bass.setMinimumWidth(86)
+        self.slider_bass.valueChanged.connect(self._on_bass_changed)
+        row.addWidget(self.slider_bass, 1)
+        row.addWidget(self.lbl_bass)
+        eg.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("单段最大衰减"))
+        self.spin_maxcut = StepSpinBox()
+        self.spin_maxcut.setRange(-8.0, 0.0)
+        self.spin_maxcut.setValue(-5.0)
+        self.spin_maxcut.setSuffix(" dB")
+        self.spin_maxcut.valueChanged.connect(self._schedule_update)
+        row.addWidget(self.spin_maxcut)
+        eg.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("曲线精细度"))
+        self.cb_points = QComboBox()
+        for text, val in (("简洁", 31), ("标准", 61), ("细致", 121)):
+            self.cb_points.addItem(text, val)
+        self.cb_points.setCurrentIndex(1)
+        self.cb_points.currentIndexChanged.connect(self._schedule_update)
+        row.addWidget(self.cb_points)
+        eg.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("低频保护"))
+        self.spin_low_limit = StepSpinBox()
+        self.spin_low_limit.setRange(20.0, 200.0)
+        self.spin_low_limit.setSingleStep(5.0)
+        self.spin_low_limit.setValue(40.0)
+        self.spin_low_limit.setSuffix(" Hz")
+        self.spin_low_limit.setToolTip(
+            "低于该频率不再校正（平滑过渡）。麦克风测不准低频时，避免把低频推爆音箱。"
+        )
+        self.spin_low_limit.valueChanged.connect(self._schedule_update)
+        row.addWidget(self.spin_low_limit)
+        row.addStretch(1)
+        eg.addLayout(row)
+
+        # ---- 系统 EQ ----
+        high_row = QHBoxLayout()
+        high_row.addWidget(QLabel("校正上限"))
+        self.spin_high_limit = StepSpinBox()
+        self.spin_high_limit.setRange(100, 500)
+        self.spin_high_limit.setDecimals(0)
+        self.spin_high_limit.setValue(300)
+        self.spin_high_limit.setSuffix(" Hz")
+        self.spin_high_limit.setToolTip("限制找峰的频率范围。PEQ 在频点两侧有平滑衰减，默认只搜索 300 Hz 以下。")
+        self.spin_high_limit.valueChanged.connect(self._schedule_update)
+        self.spin_low_limit.valueChanged.connect(lambda value: self.spin_high_limit.setMinimum(value * 2))
+        high_row.addWidget(self.spin_high_limit)
+        eg.addLayout(high_row)
+        mic_row = QHBoxLayout()
+        self.btn_mic_cal = QPushButton("导入麦克风校准")
+        self.btn_mic_cal.clicked.connect(self._load_mic_calibration)
+        self.btn_clear_mic_cal = QPushButton("清除")
+        self.btn_clear_mic_cal.clicked.connect(self._clear_mic_calibration)
+        mic_row.addWidget(self.btn_mic_cal)
+        mic_row.addWidget(self.btn_clear_mic_cal)
+        eg.addLayout(mic_row)
+        self.lbl_mic_cal = QLabel("可导入与当前麦克风和朝向匹配的校准文件。")
+        self.lbl_mic_cal.setObjectName("hint")
+        self.lbl_mic_cal.setWordWrap(True)
+        self.lbl_mic_cal.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        eg.addWidget(self.lbl_mic_cal)
+
+        box_apo = self._group("系统 EQ")
+        left_layout.addWidget(box_apo)
+        ag = box_apo.layout()
+        self.lbl_apo = QLabel("检测中…")
+        self.lbl_apo.setObjectName("hint")
+        self.lbl_apo.setWordWrap(True)
+        self.lbl_apo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        ag.addWidget(self.lbl_apo)
+
+        row = QHBoxLayout()
+        self.btn_setup = QPushButton("授权系统接入")
+        self.btn_setup.setToolTip(
+            "首次授权创建独立 EQ 配置；之后更新配置自动加载，不再运行计划任务或重启音频服务。"
+        )
+        self.btn_setup.clicked.connect(self._setup_helper)
+        self.btn_recheck = QPushButton("刷新接入状态")
+        self.btn_recheck.clicked.connect(self._recheck_apo)
+        row.addWidget(self.btn_setup)
+        row.addWidget(self.btn_recheck)
+        ag.addLayout(row)
+
+        self.btn_install = QPushButton("获取 Equalizer APO")
+        self.btn_install.clicked.connect(self._install_apo)
+        ag.addWidget(self.btn_install)
+        self.btn_selector = QPushButton("挂载输出设备")
+        self.btn_selector.clicked.connect(self._open_selector)
+        ag.addWidget(self.btn_selector)
+
+        self.btn_apply = QPushButton("应用到系统")
+        self.btn_apply.setObjectName("primary")
+        self.btn_apply.clicked.connect(self._apply_eq)
+        self.btn_apply.setEnabled(False)
+        self.btn_toggle = QPushButton("启用已保存 EQ")
+        self.btn_toggle.setObjectName("eqToggle")
+        self.btn_toggle.setMinimumWidth(128)
+        self.btn_toggle.clicked.connect(self._toggle_eq)
+        self.btn_toggle.setEnabled(False)
+        header_layout.addWidget(self.btn_toggle)
+        header_layout.addWidget(self.btn_apply)
+        persistent_hint = QLabel("退出 AutoEQ 后，系统 EQ 会继续生效。要恢复原声，请点顶部「停用系统 EQ」。")
+        persistent_hint.setObjectName("hint")
+        persistent_hint.setWordWrap(True)
+        ag.addWidget(persistent_hint)
+
+        row = QHBoxLayout()
+        self.btn_export = QPushButton("导出配置")
+        self.btn_export.clicked.connect(self._export_eq)
+        row.addWidget(self.btn_export)
+        ag.addLayout(row)
+
+        self.chk_auto_apply = QCheckBox("三点测量后自动调音并应用")
+        self.chk_auto_apply.setChecked(False)
+        self.chk_auto_apply.setToolTip("第三个有效测点完成后生成智能方案。所选输出是唯一已挂载设备且可写入时自动应用。")
+        ag.addWidget(self.chk_auto_apply)
+        left_layout.addStretch(1)
+
+        # ---- 右侧标签页 ----
+        self.tabs = QTabWidget()
+        self.tabs.setMinimumWidth(490)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideNone)
+        self.panel_splitter.addWidget(self.tabs)
+        self.panel_splitter.setStretchFactor(0, 0)
+        self.panel_splitter.setStretchFactor(1, 1)
+        handle = self.panel_splitter.handle(1)
+        handle.setToolTip("拖动调整左右区域的宽度")
+        handle.setAccessibleName("左右区域分隔线")
+
+        tab_resp = QWidget()
+        resp_layout = QVBoxLayout(tab_resp)
+        resp_layout.setContentsMargins(14, 12, 14, 12)
+        resp_bar = QHBoxLayout()
+        self.btn_save_ref = QPushButton("保留实测参考")
+        self.btn_save_ref.clicked.connect(self._save_ref)
+        self.btn_clear_ref = QPushButton("清除参考")
+        self.btn_clear_ref.clicked.connect(self._clear_ref)
+        self.lbl_ref = QLabel("")
+        self.lbl_ref.setObjectName("hint")
+        self.lbl_ref.setWordWrap(True)
+        resp_bar.addWidget(self.btn_save_ref)
+        resp_bar.addWidget(self.btn_clear_ref)
+        resp_bar.addWidget(self.lbl_ref, 1)
+        resp_layout.addLayout(resp_bar)
+        plot_hint = QLabel("移动鼠标读数 · 右键设置坐标范围 · 拖动分隔线调整图表高度")
+        plot_hint.setObjectName("hint")
+        plot_hint.setWordWrap(True)
+        resp_layout.addWidget(plot_hint)
+        self.response_splitter = QSplitter(Qt.Vertical)
+        self.response_splitter.setObjectName("panelSplitter")
+        self.response_splitter.setHandleWidth(10)
+        self.response_splitter.setChildrenCollapsible(False)
+        response_title = QLabel("实测频响与目标")
+        response_title.setObjectName("sectionTitle")
+        self.plot_resp = ResponsePlot()
+        self.plot_corr = CorrectionPlot()
+        correction_title = QLabel("EQ 增益")
+        correction_title.setObjectName("sectionTitle")
+        for title, plot in ((response_title, self.plot_resp), (correction_title, self.plot_corr)):
+            pane = QWidget()
+            pane_layout = QVBoxLayout(pane)
+            pane_layout.setContentsMargins(0, 2, 0, 2)
+            pane_layout.setSpacing(3)
+            pane_layout.addWidget(title)
+            pane_layout.addWidget(plot, 1)
+            self.response_splitter.addWidget(pane)
+        self.response_splitter.setStretchFactor(0, 3)
+        self.response_splitter.setStretchFactor(1, 2)
+        self.response_splitter.setSizes([330, 214])
+        handle = self.response_splitter.handle(1)
+        handle.setToolTip("拖动分隔线，调整上下图表高度")
+        handle.setAccessibleName("频响与 EQ 增益图分隔线")
+        self._syncing_plot_x = False
+        for source, destination in ((self.plot_resp, self.plot_corr), (self.plot_corr, self.plot_resp)):
+            source.getViewBox().sigXRangeChanged.connect(
+                lambda _, bounds, target=destination: self._sync_plot_frequency(target, bounds)
+            )
+        resp_layout.addWidget(self.response_splitter, 1)
+        self.lbl_eq_summary = QLabel()
+        self.lbl_eq_summary.setObjectName("hint")
+        self.lbl_eq_summary.setWordWrap(True)
+        resp_layout.addWidget(self.lbl_eq_summary)
+        self.tabs.addTab(tab_resp, "响应与校正")
+
+        tab_rta = QWidget()
+        rta_layout = QVBoxLayout(tab_rta)
+        rta_layout.setContentsMargins(14, 12, 14, 12)
+        rta_bar = QHBoxLayout()
+        self.btn_rta = QPushButton("开始监测")
+        self.btn_rta.setObjectName("measureAction")
+        self.btn_rta.clicked.connect(self._toggle_rta)
+        self.chk_peak = QCheckBox("峰值保持")
+        self.chk_peak.toggled.connect(self._on_peak_toggled)
+        self.lbl_rta_level = QLabel("电平 -- dBFS")
+        self.lbl_rta_level.setMinimumWidth(120)
+        rta_bar.addWidget(self.btn_rta)
+        rta_bar.addWidget(self.chk_peak)
+        rta_bar.addStretch(1)
+        rta_bar.addWidget(self.lbl_rta_level)
+        rta_layout.addLayout(rta_bar)
+        self.plot_rta = RtaPlot()
+        rta_layout.addWidget(self.plot_rta, 1)
+        self.tabs.addTab(tab_rta, "实时频谱")
+
+        tab_ab = QWidget()
+        ab_layout = QVBoxLayout(tab_ab)
+        ab_layout.setContentsMargins(14, 14, 14, 14)
+        ab_layout.setSpacing(12)
+        player_card = QFrame()
+        player_card.setObjectName("workspaceHero")
+        player_layout = QVBoxLayout(player_card)
+        player_layout.setContentsMargins(14, 12, 14, 12)
+        player_layout.setSpacing(10)
+        row = QHBoxLayout()
+        self.btn_open_audio = QPushButton("打开音频文件")
+        self.btn_open_audio.setObjectName("measureAction")
+        self.btn_open_audio.clicked.connect(self._open_audio)
+        row.addWidget(self.btn_open_audio)
+        self.lbl_file = QLabel("未载入音频")
+        self.lbl_file.setObjectName("sectionTitle")
+        self.lbl_file.setWordWrap(True)
+        row.addWidget(self.lbl_file, 1)
+        player_layout.addLayout(row)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("测试信号"))
+        self.cb_signal = QComboBox()
+        for text, val in (
+            ("白噪声", "white"),
+            ("粉红噪声", "pink"),
+            ("对数扫频 20Hz–20kHz", "sweep"),
+            ("正弦波", "sine"),
+        ):
+            self.cb_signal.addItem(text, val)
+        row.addWidget(self.cb_signal, 1)
+        self.spin_sine = StepSpinBox()
+        self.spin_sine.setRange(20.0, 20000.0)
+        self.spin_sine.setValue(1000.0)
+        self.spin_sine.setSuffix(" Hz")
+        self.spin_sine.setToolTip("正弦波频率")
+        self.spin_sine.setVisible(False)
+        self.cb_signal.currentIndexChanged.connect(
+            lambda: self.spin_sine.setVisible(self.cb_signal.currentData() == "sine")
+        )
+        row.addWidget(self.spin_sine)
+        self.btn_load_signal = QPushButton("载入信号")
+        self.btn_load_signal.clicked.connect(self._load_test_signal)
+        row.addWidget(self.btn_load_signal)
+        player_layout.addLayout(row)
+
+        self.audition_waveform = AuditionWaveform()
+        player_layout.addWidget(self.audition_waveform, 1)
+
+        row = QHBoxLayout()
+        self.slider_pos = QSlider(Qt.Horizontal)
+        self.slider_pos.setRange(0, 1000)
+        self.slider_pos.setToolTip("拖动可定位播放位置")
+        self.slider_pos.sliderPressed.connect(self._on_seek_start)
+        self.slider_pos.sliderReleased.connect(self._on_seek_end)
+        self.slider_pos.valueChanged.connect(self._show_playback_position)
+        self.slider_pos.actionTriggered.connect(self._on_seek_action)
+        self.lbl_time = QLabel("00:00 / 00:00")
+        self.lbl_time.setMinimumWidth(110)
+        row.addWidget(self.slider_pos, 1)
+        row.addWidget(self.lbl_time)
+        player_layout.addLayout(row)
+
+        row = QHBoxLayout()
+        self.btn_play_a = QPushButton("A   原声")
+        self.btn_play_a.setCheckable(True)
+        self.btn_play_a.setMinimumHeight(47)
+        self.btn_play_a.clicked.connect(lambda: self._play(False))
+        self.btn_play_b = QPushButton("B   校正后")
+        self.btn_play_b.setCheckable(True)
+        self.btn_play_b.setMinimumHeight(47)
+        self.btn_play_b.clicked.connect(lambda: self._play(True))
+        self.btn_stop = QPushButton("停止")
+        self.btn_stop.clicked.connect(self._stop_play)
+        self.chk_loop = QCheckBox("循环")
+        self.btn_play_a.setEnabled(False)
+        self.btn_play_b.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        row.addWidget(self.btn_play_a, 1)
+        row.addWidget(self.btn_play_b, 1)
+        row.addWidget(self.btn_stop)
+        row.addWidget(self.chk_loop)
+        player_layout.addLayout(row)
+        ab_layout.addWidget(player_card, 1)
+        hint = QLabel(
+            "播放中可直接在 A 和 B 之间切换，两者已对齐平均电平。试听前请关闭系统 EQ，避免重复处理。"
+        )
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        ab_layout.addWidget(hint)
+        self.tabs.addTab(tab_ab, "A/B 试听")
+
+        tab_text = QWidget()
+        text_layout = QVBoxLayout(tab_text)
+        text_layout.setContentsMargins(14, 12, 14, 12)
+        row = QHBoxLayout()
+        self.btn_copy = QPushButton("复制配置文本")
+        self.btn_copy.clicked.connect(self._copy_eq)
+        self.lbl_preamp = QLabel("")
+        self.lbl_preamp.setObjectName("hint")
+        row.addWidget(self.btn_copy)
+        row.addWidget(self.lbl_preamp)
+        row.addStretch(1)
+        text_layout.addLayout(row)
+        self.txt_eq = QPlainTextEdit()
+        self.txt_eq.setReadOnly(True)
+        self.txt_eq.setPlaceholderText("选择音色或完成有效测量后，这里会显示预览的 Equalizer APO 配置。")
+        text_layout.addWidget(self.txt_eq, 1)
+        self.tabs.addTab(tab_text, "EQ 配置")
+
+        tab_help = QWidget()
+        help_layout = QVBoxLayout(tab_help)
+        help_layout.setContentsMargins(14, 12, 14, 12)
+        browser = QTextBrowser()
+        browser.setOpenExternalLinks(True)
+        browser.setMarkdown(Path(__file__).with_name("guide.md").read_text(encoding="utf-8"))
+        help_layout.addWidget(browser)
+        self.tabs.addTab(tab_help, "使用说明")
+        self._build_tuning_workspace(tab_resp, tab_ab)
+        for index in range(self.tabs.count()):
+            self.tabs.widget(index).setProperty("workspacePage", True)
+
+        self.setCentralWidget(central)
+        try:
+            sidebar_width = int(self._settings.value("ui/sidebar_width", 326))
+        except (TypeError, ValueError, OverflowError):
+            sidebar_width = 326
+        max_width = self.width() - shell.contentsMargins().left() - shell.contentsMargins().right()
+        max_width -= self.panel_splitter.handleWidth()
+        sidebar_width = min(max(sidebar_width, self.sidebar_scroll.minimumWidth()), max_width - self.tabs.minimumWidth())
+        self.panel_splitter.setSizes([sidebar_width, max_width - sidebar_width])
+        self.panel_splitter.splitterMoved.connect(
+            lambda *_: self._settings.setValue("ui/sidebar_width", self.panel_splitter.sizes()[0])
+        )
+        for button in self.findChildren(QPushButton):
+            button.setCursor(Qt.PointingHandCursor)
+
+    def _build_tuning_workspace(self, tab_resp, tab_ab):
+        workbench = QWidget()
+        layout = QVBoxLayout(workbench)
+        layout.setContentsMargins(14, 14, 14, 12)
+        layout.setSpacing(9)
+
+        hero = QFrame()
+        hero.setObjectName("workspaceHero")
+        hero_layout = QHBoxLayout(hero)
+        hero_layout.setContentsMargins(16, 12, 12, 12)
+        hero_layout.setSpacing(22)
+        intro = QVBoxLayout()
+        intro.setSpacing(6)
+        intro.addStretch()
+        title = QLabel("房间测量与校正")
+        title.setObjectName("workspaceTitle")
+        intro.addWidget(title)
+        self.lbl_work_count = QLabel()
+        self.lbl_work_count.setObjectName("sectionTitle")
+        intro.addWidget(self.lbl_work_count)
+        note = QLabel("面向音箱确定左右，每次以主听位为基准。")
+        note.setObjectName("hint")
+        note.setWordWrap(True)
+        intro.addWidget(note)
+        intro.addStretch()
+        hero_layout.addLayout(intro, 4)
+
+        chart = QVBoxLayout()
+        chart.setSpacing(5)
+        self.lbl_overview = QLabel()
+        self.lbl_overview.setObjectName("hint")
+        chart.addWidget(self.lbl_overview)
+        self.response_overview = ResponseOverview()
+        chart.addWidget(self.response_overview)
+        hero_layout.addLayout(chart, 6)
+        layout.addWidget(hero, 1)
+
+        auto_panel = QFrame()
+        auto_panel.setObjectName("filterPanel")
+        auto_layout = QHBoxLayout(auto_panel)
+        auto_layout.setContentsMargins(11, 8, 11, 8)
+        self.btn_auto_tune = QPushButton("一键智能调音")
+        self.btn_auto_tune.setObjectName("primary")
+        self.btn_auto_tune.clicked.connect(self._auto_tune)
+        auto_layout.addWidget(self.btn_auto_tune)
+        self.lbl_auto_plan = QLabel()
+        self.lbl_auto_plan.setObjectName("hint")
+        self.lbl_auto_plan.setWordWrap(True)
+        self.lbl_auto_plan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        auto_layout.addWidget(self.lbl_auto_plan, 1)
+        layout.addWidget(auto_panel)
+
+        points = QGridLayout()
+        points.setSpacing(8)
+        for column in range(6):
+            points.setColumnStretch(column, 1)
+        self.point_cards = []
+        for index, (label, placement) in enumerate(MEASUREMENT_POINTS):
+            card = QFrame()
+            card.setObjectName("pointCard")
+            card.setToolTip(placement)
+            card_layout = QVBoxLayout(card)
+            card_layout.setContentsMargins(11, 8, 11, 8)
+            card_layout.setSpacing(3)
+            name = QLabel(label)
+            name.setObjectName("pointName")
+            status = QLabel()
+            status.setObjectName("pointState")
+            card_layout.addWidget(name)
+            card_layout.addWidget(status)
+            self.point_cards.append((card, status))
+            if index < 3:
+                points.addWidget(card, 0, index * 2, 1, 2)
+            else:
+                points.addWidget(card, 1, (index - 3) * 3, 1, 3)
+        layout.addLayout(points)
+
+        self.btn_work_measure = QPushButton("测主听位")
+        self.btn_work_measure.clicked.connect(self._start_measure)
+        self.btn_work_add = QPushButton("添加左右测点")
+        self.btn_work_add.clicked.connect(lambda: self._start_measure(extra_point=True))
+        self.btn_work_demo = QPushButton("加载演示")
+        self.btn_work_demo.clicked.connect(self._toggle_demo)
+        self.btn_work_response = QPushButton("查看左右曲线")
+        self.btn_work_response.clicked.connect(lambda: self.tabs.setCurrentWidget(tab_resp))
+        layout.addWidget(ActionGrid((
+            self.btn_work_measure, self.btn_work_add, self.btn_work_response, self.btn_work_demo,
+        )))
+
+        self.lbl_work_activity = QLabel()
+        self.lbl_work_activity.setObjectName("workActivity")
+        self.lbl_work_activity.setWordWrap(True)
+        layout.addWidget(self.lbl_work_activity)
+        filters = QFrame()
+        filters.setObjectName("filterPanel")
+        filter_layout = QVBoxLayout(filters)
+        filter_layout.setContentsMargins(11, 9, 11, 10)
+        filter_layout.setSpacing(6)
+        filter_title = QLabel("房间均衡")
+        filter_title.setObjectName("sectionTitle")
+        filter_layout.addWidget(filter_title)
+        self.lbl_tuning_diagnostics = QLabel()
+        self.lbl_tuning_diagnostics.setObjectName("hint")
+        self.lbl_tuning_diagnostics.setWordWrap(True)
+        filter_layout.addWidget(self.lbl_tuning_diagnostics)
+        self.lbl_tuning_diagnostics.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        self.room_filter_table = QTableWidget(0, 5)
+        self.room_filter_table.setHorizontalHeaderLabels(("启用", "频率 Hz", "建议 dB", "当前 dB", "Q 值"))
+        self.room_filter_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.room_filter_table.verticalHeader().setVisible(False)
+        self.room_filter_table.verticalHeader().setDefaultSectionSize(28)
+        self.room_filter_table.setAlternatingRowColors(True)
+        self.room_filter_table.setShowGrid(False)
+        self.room_filter_table.itemChanged.connect(self._change_room_filter)
+        filter_layout.addWidget(self.room_filter_table, 1)
+        filter_layout.addStretch(0)
+
+        self.btn_try_room = QPushButton("预览房间校正 · 60%")
+        self.btn_try_room.clicked.connect(lambda: self.slider_strength.setValue(60))
+        self.btn_reset_room = QPushButton("房间校正归零")
+        self.btn_reset_room.clicked.connect(lambda: self.slider_strength.setValue(0))
+        self.btn_work_audition = QPushButton("前往 A/B 试听")
+        self.btn_work_audition.clicked.connect(lambda: self.tabs.setCurrentWidget(tab_ab))
+        self.btn_work_verify = QPushButton("复测已应用 EQ")
+        self.btn_work_verify.clicked.connect(self._start_verify_measure)
+        filter_layout.addWidget(ActionGrid((
+            self.btn_try_room, self.btn_reset_room, self.btn_work_audition, self.btn_work_verify,
+        )))
+        layout.addWidget(filters, 1)
+
+        workbench.setProperty("workspacePage", True)
+        workbench_scroll = QScrollArea()
+        workbench_scroll.setWidgetResizable(True)
+        workbench_scroll.viewport().setProperty("workspacePage", True)
+        workbench_scroll.setWidget(workbench)
+        self.tabs.insertTab(0, workbench_scroll, "调音工作台")
+        self.tabs.setCurrentWidget(workbench_scroll)
+
+    def _sync_plot_frequency(self, target, bounds):
+        if self._syncing_plot_x:
+            return
+        self._syncing_plot_x = True
+        try:
+            target.setXRange(*bounds, padding=0)
+        finally:
+            self._syncing_plot_x = False
+
+    @staticmethod
+    def _group(title: str, grid: bool = False) -> QGroupBox:
+        box = QGroupBox(title)
+        layout = QGridLayout(box) if grid else QVBoxLayout(box)
+        layout.setContentsMargins(10, 14, 10, 10)
+        if grid:
+            layout.setHorizontalSpacing(8)
+            layout.setVerticalSpacing(7)
+        else:
+            layout.setSpacing(7)
+        return box
+
+    # ---------------------------------------------------------------- 设备
+
+    def _saved_device(self, kind):
+        try:
+            spec = json.loads(self._settings.value(f"devices/{kind}", "null"))
+            return spec if isinstance(spec, dict) else None
+        except (ValueError, TypeError):
+            return None
+
+    def _remember_device(self, kind):
+        spec = self._sel_out_spec() if kind == "output" else self._sel_in_spec()
+        if spec:
+            self._settings.setValue(f"devices/{kind}", json.dumps(spec, ensure_ascii=False))
+            if kind == "output":
+                self._stop_play()
+            else:
+                self._stop_rta()
+                if self.mic_calibration and self.mic_calibration.get("device_name") != spec["name"]:
+                    self._clear_mic_calibration()
+                    self.statusBar().showMessage("麦克风已改变，请为当前麦克风重新导入匹配的校准文件。", 8000)
+            self._clear_verification()
+            self._refresh_apo_ui()
+
+    def _refresh_devices(self):
+        previous = {"output": self._sel_out_spec() or self._saved_device("output"), "input": self._sel_in_spec() or self._saved_device("input")}
+        try:
+            devices, hostapis = audio.list_devices()
+            default_out, default_in = audio.default_pair()
+        except Exception as exc:
+            self.lbl_meas_status.setText(f"无法枚举音频设备：{exc}")
+            devices, hostapis = [], []
+            default_out = default_in = None
+        with QSignalBlocker(self.cb_out), QSignalBlocker(self.cb_in):
+            self.cb_out.clear()
+            self.cb_in.clear()
+            show_all = self.chk_all_devices.isChecked()
+            self._out_specs = audio.device_choices(devices, hostapis, "output", show_all)
+            self._in_specs = audio.device_choices(devices, hostapis, "input", show_all)
+            for kind, combo, specs, default in (
+                ("output", self.cb_out, self._out_specs, default_out),
+                ("input", self.cb_in, self._in_specs, default_in),
+            ):
+                prev = previous[kind]
+                for spec in specs:
+                    label = spec["name"] if not show_all else f"[{spec['hostapi']}] {spec['name']}"
+                    if kind == "input" and not show_all:
+                        label = ("[兼容 MME] " if "mme" in spec["hostapi"].casefold() else "[WASAPI] " if "wasapi" in spec["hostapi"].casefold() else f"[{spec['hostapi']}] ") + label
+                    if sum(other["name"] == spec["name"] and other["hostapi"] == spec["hostapi"] for other in specs) > 1 and not show_all:
+                        label += f" · 端点 {spec['index']}"
+                    if spec["index"] == default:
+                        label += " · 系统默认"
+                    combo.addItem(label, spec["index"])
+                    combo.setItemData(combo.count() - 1, f"{spec['name']}\n{spec['hostapi']}", Qt.ToolTipRole)
+                exact = [i for i, spec in enumerate(specs) if prev and spec["name"] == prev["name"] and spec["hostapi"] == prev["hostapi"]]
+                restored = next((i for i in exact if specs[i]["index"] == prev.get("index")), -1)
+                if restored < 0 and len(exact) == 1:
+                    restored = exact[0]
+                if restored < 0:
+                    same_name = [i for i, spec in enumerate(specs) if prev and spec["name"] == prev["name"]]
+                    if len(same_name) == 1:
+                        restored = same_name[0]
+                if restored < 0 and default is not None:
+                    restored = combo.findData(default)
+                if restored >= 0:
+                    combo.setCurrentIndex(restored)
+                combo.setToolTip(combo.currentData(Qt.ToolTipRole) or "未发现可用设备")
+            self.lbl_device_count.setText(f"{len(self._out_specs)} 个输出 · {len(self._in_specs)} 个输入选项" + (" · 全部接口" if show_all else " · 精简列表"))
+            self.cb_in.setToolTip((self.cb_in.currentData(Qt.ToolTipRole) or "") + "\n若 WASAPI 不可用，请选择同一麦克风的 [兼容 MME] 项。")
+            ok = self.cb_out.count() > 0 and self.cb_in.count() > 0
+            if not ok:
+                self.lbl_meas_status.setText("没有同时检测到可用的输出和输入设备，请检查声卡/麦克风。")
+            self._refresh_apo_ui()
+
+    def _sel_out(self):
+        return self.cb_out.currentData()
+
+    def _sel_in(self):
+        return self.cb_in.currentData()
+
+    def _sel_out_spec(self):
+        row = self.cb_out.currentIndex()
+        if 0 <= row < len(self._out_specs):
+            return dict(self._out_specs[row])
+        return None
+
+    def _sel_in_spec(self):
+        row = self.cb_in.currentIndex()
+        if 0 <= row < len(self._in_specs):
+            return dict(self._in_specs[row])
+        return None
+
+    # ---------------------------------------------------------------- 测量
+
+    def _set_measuring(self, active: bool):
+        self._measuring = active
+        if not active:
+            self._active_measurement = None
+        for widget in (
+            self.cb_out, self.cb_in, self.btn_refresh, self.chk_all_devices,
+            self.spin_f0, self.spin_f1, self.spin_duration, self.slider_level,
+        ):
+            widget.setEnabled(not active)
+        self.chk_stereo_measure.setEnabled(not active)
+        self.btn_mic_cal.setEnabled(not active)
+        self.btn_clear_mic_cal.setEnabled(not active)
+        self._refresh_apo_ui()
+        self.measure_strip.setVisible(active)
+        self.btn_work_cancel.setEnabled(active)
+        self.lbl_meas_status.setVisible(not active)
+        self.lbl_work_activity.setVisible(not active)
+        if active:
+            self._on_measure_progress(0)
+        else:
+            self.response_overview.set_sweep_progress(None)
+
+    def _update_measurement_guide(self):
+        completed = len(self.measure_points)
+        active = self._active_measurement
+        verifying = bool(active and active.get("verify"))
+        current = active["point_index"] if active else None
+        # A new main-seat sweep starts a new set upon completion.
+        visible_completed = 0 if current == 0 and not verifying else completed
+        visible_count = 5 if max(visible_completed, current or 0) >= 3 else 3
+        if visible_completed <= 3:
+            self.lbl_work_count.setText(f"已完成 {visible_completed} / 3 个测点")
+        else:
+            self.lbl_work_count.setText(f"已完成 {visible_completed} 个测点")
+        for index, (card, status) in enumerate(self.point_cards):
+            card.setVisible(index < visible_count)
+            if index == current:
+                state = "active"
+                status.setText("复测中" if verifying else "进行中")
+            elif index < visible_completed:
+                state = "complete"
+                status.setText("已完成")
+            else:
+                state = "pending"
+                status.setText("待测")
+            for widget in (card, status):
+                if widget.property("state") != state:
+                    widget.setProperty("state", state)
+                    widget.style().unpolish(widget)
+                    widget.style().polish(widget)
+        if active:
+            return
+        if completed >= len(MEASUREMENT_POINTS):
+            self.lbl_work_activity.setText("本组 5 个测点已完成，可以试听和复测。")
+            return
+        label, placement = MEASUREMENT_POINTS[completed]
+        prefix = "可选补测" if completed >= 3 else "下一步"
+        self.lbl_work_activity.setText(f"{prefix} · {label}。{placement}")
+
+    def _set_measure_activity(self, phase, *, no_move=True):
+        params = self._active_measurement
+        if params is None:
+            return
+        index = params["point_index"]
+        point = MEASUREMENT_POINTS[index][0]
+        location = f"验证 · {point}" if params.get("verify") else f"第 {index + 1} 点 · {point}"
+        message = f"麦克风位置：{location}。{phase}"
+        if no_move:
+            message += " 保持麦克风不动。"
+        self.lbl_meas_status.setText(message)
+        self.lbl_work_activity.setText(message)
+        self.lbl_sweep_phase.setText(message)
+        self.statusBar().clearMessage()
+
+    def _on_measure_progress(self, value):
+        self.work_progress.setValue(value)
+        self.response_overview.set_sweep_progress(value / 100)
+
+    def _on_sweep_started(self, index, total):
+        if not self.btn_work_cancel.isEnabled():
+            return
+        if total == 2:
+            channel = ("左声道", "右声道")[index]
+            phase = f"当前扫频：{channel}（{index + 1}/2）。"
+        else:
+            phase = "当前扫频：单路输出（1/1）。"
+        self._set_measure_activity(phase)
+
+    def _on_measure_processing(self):
+        if self.btn_work_cancel.isEnabled():
+            self._set_measure_activity("扫频已结束，正在计算本测点结果。", no_move=False)
+
+    def _measurement_setup(self):
+        def device_key(spec, specs):
+            if spec is None:
+                return None
+            name, host = spec["name"], spec["hostapi"]
+            duplicates = sum((item["name"], item["hostapi"]) == (name, host) for item in specs)
+            return name, host, spec["index"] if duplicates > 1 else None
+
+        return (
+            (device_key(self._sel_out_spec(), self._out_specs), device_key(self._sel_in_spec(), self._in_specs)),
+            self.spin_f0.value(), self.spin_f1.value(), self.spin_duration.value(),
+            self.slider_level.value(), self.chk_stereo_measure.isChecked(),
+        )
+
+    def _start_measure(self, extra_point=False):
+        self._update_apo_status()
+        if self._measuring or self._eq_busy or self._restore_eq is not None:
+            return
+        if self.measure_worker is not None and self.measure_worker.isRunning():
+            return
+        out, inp = self._sel_out(), self._sel_in()
+        if out is None or inp is None:
+            QMessageBox.warning(self, "提示", "请先选择输出（音箱）和输入（麦克风）设备。")
+            return
+        setup = self._measurement_setup()
+        point_index = 0
+        if extra_point:
+            if not self.measure_points or self.measurement.get("setup") != setup:
+                QMessageBox.information(self, "请重新测量", "设备或扫频设置已变更，请先在主听音位开始一组新测量。")
+                return
+            point_index = len(self.measure_points)
+            if point_index >= len(MEASUREMENT_POINTS):
+                return
+        label, placement = MEASUREMENT_POINTS[point_index]
+        preparation = (
+            "面向音箱确定左右。保持与主听位相同的麦克风朝向、高度和音箱音量。"
+            if extra_point else
+            "将麦克风置于耳朵高度，暂停其他声音。首次扫频前请先降低音箱音量。"
+        )
+        if QMessageBox.question(
+            self, f"准备测量 · {label}",
+            f"{placement}\n{preparation}\n扫频结束前请保持麦克风不动。"
+            + ("\n开始这次测量后，将建立一组新的测点。" if self.measure_points and not extra_point else ""),
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Ok:
+            return
+        self._stop_play()
+        self._stop_rta()
+        params = {
+            "out": out,
+            "in": inp,
+            "out_spec": self._sel_out_spec(),
+            "in_spec": self._sel_in_spec(),
+            "duration": self.spin_duration.value(),
+            "f0": self.spin_f0.value(),
+            "f1": self.spin_f1.value(),
+            "amplitude": self.slider_level.value() / 100.0,
+            "tail": 1.5,
+            "stereo": self.chk_stereo_measure.isChecked(),
+            "extra_point": extra_point,
+            "point_index": point_index,
+            "setup": setup,
+        }
+        # 如果系统 EQ 正开着，先关掉再测：否则测到的响应里已经包含了旧校正，
+        # 新生成的校正会叠加在旧校正上，越调越歪。
+        if (
+            self._apo_state.get("eq") is not None
+            and self._apo_state.get("installed")
+            and self._apo_state.get("applied")
+            and self._apo_state.get("enabled")
+        ):
+            self._disable_eq_before_measure(params)
+            return
+        self._begin_measure(params)
+
+    def _begin_measure(self, params: dict):
+        self._measure_pending = False
+        self._active_measurement = params
+        self._set_measuring(True)
+        self._set_measure_activity("正在准备扫频。")
+        worker = MeasurementWorker(params["out"], params["in"], params, self)
+        self.measure_worker = worker
+        worker.progress.connect(self._on_measure_progress)
+        worker.sweep_started.connect(self._on_sweep_started)
+        worker.processing.connect(self._on_measure_processing)
+        worker.result_ready.connect(self._on_measure_finished)
+        worker.error.connect(self._on_measure_failed)
+        worker.start()
+
+    def _start_verify_measure(self):
+        self._update_apo_status()
+        if self._measuring or self._eq_busy or self._restore_eq is not None:
+            return
+        if self.measure_worker is not None and self.measure_worker.isRunning():
+            return
+        out, inp = self._sel_out(), self._sel_in()
+        if out is None or inp is None:
+            QMessageBox.warning(self, "提示", "请先选择输出（音箱）和输入（麦克风）设备。")
+            return
+        if not self._apo_state.get("enabled") or not self._apo_state.get("eq"):
+            QMessageBox.information(
+                self,
+                "复测已应用 EQ",
+                "请先启用系统 EQ，再用相同的设备和摆位复测。",
+            )
+            return
+        reason = self._verification_issue(self._current_output_endpoint())
+        if reason:
+            QMessageBox.information(self, "需要有效的主听位基准", reason)
+            return
+        if QMessageBox.question(
+            self, "验证前复位麦克风", "将麦克风放回第一次测量的主听音位，保持原来的方向，再开始验证。",
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Ok:
+            return
+        self._verify_eq = dict(self._apo_state["eq"])
+        self._stop_rta()
+        self._stop_play()
+        params = {
+            "out": out,
+            "in": inp,
+            "out_spec": self._sel_out_spec(),
+            "in_spec": self._sel_in_spec(),
+            "duration": self.spin_duration.value(),
+            "f0": self.spin_f0.value(),
+            "f1": self.spin_f1.value(),
+            "amplitude": self.slider_level.value() / 100.0,
+            "tail": 1.5,
+            "verify": True,
+            "point_index": 0,
+            "stereo": self.chk_stereo_measure.isChecked(),
+            "setup": self._measurement_setup(),
+        }
+        self._begin_measure(params)
+
+    def _disable_eq_before_measure(self, params: dict):
+        self._measure_pending = True
+        self._restore_eq = dict(self._apo_state["eq"])
+        self._active_measurement = params
+        self._set_measuring(True)
+        self._set_measure_activity("正在暂时关闭旧 EQ。")
+        saved_eq = self._apo_state["eq"]
+        worker = ApplyWorker(
+            saved_eq["text"],
+            saved_eq["preamp"],
+            enabled=False,
+            reload=False,
+            parent=self,
+        )
+        self.apply_worker = worker
+        worker.done.connect(lambda res: self._on_eq_off_for_measure(res, params))
+        worker.start()
+
+    def _on_eq_off_for_measure(self, result: dict, params: dict):
+        self._update_apo_status()
+        if not self._measure_pending:
+            self._restore_previous_eq()
+            return
+        if not result.get("ok"):
+            self._restore_eq = None
+            self._measure_pending = False
+            self._set_measuring(False)
+            detail = str(result.get("message", ""))
+            self.lbl_meas_status.setText(f"无法关闭原有 {APP_NAME} 校正。")
+            QMessageBox.warning(self, "测量未开始", f"先关闭原有 {APP_NAME} 校正再测量。\n{detail}")
+            return
+        self._set_measure_activity("旧 EQ 已关闭，即将开始扫频。")
+        QTimer.singleShot(300, lambda: self._begin_measure(params) if self._measure_pending else None)
+
+    def _cancel_measure(self):
+        if self._measure_pending:
+            self._measure_pending = False
+            self._set_measuring(False)
+            self.lbl_meas_status.setText("本测点已取消，可以重新开始。")
+            if self.apply_worker is None or not self.apply_worker.isRunning():
+                self._restore_previous_eq()
+            return
+        if self.measure_worker is not None and self.measure_worker.isRunning():
+            self.btn_work_cancel.setEnabled(False)
+            self._set_measure_activity("正在停止扫频。", no_move=False)
+            self.measure_worker.cancel()
+
+    def _on_measure_finished(self, result: dict):
+        self._set_measuring(False)
+        if result.get("verify"):
+            self._finish_verify_measure(result)
+            return
+        self.verify_curve = None
+        self.plot_resp.set_verify(None, None)
+        problem = self._recording_issue(result)
+        valid = not problem
+        point = MEASUREMENT_POINTS[result.get("point_index", 0)][0]
+        if result.get("extra_point"):
+            if not valid or result.get("channels") != self.measurement.get("channels") or result.get("fs") != self.measurement.get("fs"):
+                detail = problem or "声道数或采样率与主听位不同。请检查设备。"
+                message = f"{point}未通过。{detail}"
+                self.lbl_meas_status.setText(message)
+                self.lbl_work_activity.setText(message)
+                self.statusBar().showMessage(message)
+                self._restore_previous_eq()
+                return
+            self.measure_points.append(result)
+        else:
+            self.measurement = result
+            self.measure_points = [result] if valid else []
+            self._disabled_room_filters.clear()
+        should_try = valid and len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
+        generated = should_try and self._auto_tune()
+        if not generated:
+            self._recompute()
+        if problem:
+            self.lbl_meas_status.setText(problem)
+            self.lbl_work_activity.setText(problem)
+        else:
+            points = len(self.measure_points)
+            channels = "左右声道" if result.get("channels") == 2 else "单声道"
+            next_step = f"下一步测{MEASUREMENT_POINTS[points][0]}。" if points < 3 else "可生成智能方案并试听。"
+            self.lbl_meas_status.setText(f"{point}完成 · 已采集 {points} 点 · {channels}。{next_step}")
+        if generated:
+            self._update_apo_status()
+        auto = (
+            generated
+            and self._apo_state.get("attached") == 1
+            and not self._system_apply_issue()
+        )
+        if auto:
+            self.lbl_meas_status.setText("测量完成，正在自动应用新校正…")
+            self.statusBar().showMessage("正在自动应用新校正…")
+            if self._run_apply(enabled=True, auto=True, restore_on_failure=True):
+                return
+        self.statusBar().showMessage("测量完成" if valid else "测量未通过")
+        self._restore_previous_eq()
+
+    @staticmethod
+    def _recording_issue(result):
+        peak = result.get("clip", 0.0)
+        peaks = result.get("channel_peaks") or ()
+        levels = " / ".join(f"{20 * np.log10(max(level, 1e-9)):.1f}" for level in peaks)
+        detail = f" 各声道峰值 {levels} dBFS。" if levels else ""
+        if not np.isfinite(peak):
+            return "录音数据异常，请重新测量。"
+        if peak > MAX_RECORDING_PEAK:
+            return "录音削波。请降低扫频电平或麦克风输入音量后重测。" + detail
+        if peak < MIN_RECORDING_PEAK:
+            return "录音电平过低。请提高麦克风输入音量后重测。" + detail
+        return ""
+
+    def _restore_previous_eq(self):
+        if self.apply_worker is not None and self.apply_worker.isRunning():
+            QTimer.singleShot(100, self._restore_previous_eq)
+            return
+        eq = self._restore_eq
+        self._restore_eq = None
+        if eq is not None:
+            self._run_apply(enabled=True, auto=True, eq=eq)
+
+    def _finish_verify_measure(self, result: dict):
+        captured_eq, self._verify_eq = self._verify_eq, None
+        self._update_apo_status()
+        problem = self._recording_issue(result)
+        if not problem and (result.get("fs"), result.get("channels")) != (
+            self.measurement.get("fs"), self.measurement.get("channels")
+        ):
+            problem = "复测的声道数或采样率与主听位不同，请检查设备后重测。"
+        if not problem and (not captured_eq or not self._apo_state.get("enabled") or captured_eq != self._apo_state.get("eq")):
+            problem = "扫频期间系统 EQ 已变化，请重新复测。"
+        if problem:
+            self._clear_verification()
+            self.lbl_meas_status.setText(problem)
+            self.statusBar().showMessage("复测未通过")
+            QMessageBox.warning(self, "复测未通过", problem)
+            return
+        f = result["f"]
+        raw_db = dsp.apply_mic_calibration(f, result["raw_db"], self.mic_calibration)
+        smooth = dsp.smooth_db(f, 10 ** (raw_db / 20), float(self.cb_smooth.currentData() or 6))
+        smooth = dsp.normalize_log_db(f, smooth)
+        self.verify_curve = {"f": f, "db": smooth, "fs": result.get("fs", 48000)}
+        self.plot_resp.set_verify(f, smooth)
+        self.statusBar().showMessage("复测完成")
+        self._report_verification(captured_eq)
+
+    def _clear_verification(self):
+        self.verify_curve = None
+        self.plot_resp.set_verify(None, None)
+
+    def _report_verification(self, eq):
+        base = self.measurement
+        graphic_line = next((line for line in eq["text"].splitlines() if line.startswith("GraphicEQ:")), "")
+        graphic = dsp.parse_graphic_eq(graphic_line)
+        filters = tuning.parse_filters(eq["text"])
+        low = max(35.0, base["f0"])
+        high = min(18000.0, base["f1"])
+        grid = np.geomspace(low, high, 400)
+        baseline = np.interp(grid, base["f"], self._primary_smooth)
+        actual = np.interp(grid, self.verify_curve["f"], self.verify_curve["db"]) - baseline
+        expected = tuning.combined_response(grid, filters, self.verify_curve["fs"])
+        if graphic:
+            centers, gains = graphic
+            expected += np.interp(np.log(grid), np.log(centers), gains)
+        summary = dsp.describe_verification(expected, actual)
+        self.lbl_meas_status.setText(summary.replace("\n", " "))
+        QMessageBox.information(self, "复测结果", summary)
+
+    def _on_measure_failed(self, message: str):
+        self._verify_eq = None
+        self._restore_previous_eq()
+        self._set_measuring(False)
+        self.lbl_meas_status.setText(message)
+        self.lbl_work_activity.setText(message)
+        self.statusBar().showMessage(message)
+        if "已取消" not in message:
+            QMessageBox.warning(self, "测量未完成", message)
+
+    def _toggle_demo(self):
+        if self.measurement and self.measurement.get("demo"):
+            self.measurement = None
+            self._clear_ref()
+            self._clear_verification()
+            self._recompute()
+            self.lbl_meas_status.setText("已退出演示，可试听预设或测量实际设备。")
+        else:
+            self._run_demo()
+
+    def _run_demo(self):
+        self._stop_rta()
+        try:
+            fs, rec, sweep = demo.demo_measurement(duration=6.0)
+            ir = dsp.deconvolve_sweep(rec, sweep, 20.0, 20000.0, fs)
+            ir = dsp.window_ir(ir, fs)
+            f, mag = dsp.magnitude_response(ir, fs)
+            db = dsp.normalize_db(f, 20 * np.log10(mag + 1e-12))
+            self._clear_ref()
+            self._clear_verification()
+            self.measure_points = []
+            self._disabled_room_filters.clear()
+            self.measurement = {
+                "fs": fs,
+                "f": f,
+                "raw_db": db,
+                "ir": ir,
+                "clip": 0.8,
+                "demo": True,
+                "duration": 6.0,
+            }
+            self._recompute()
+            self.lbl_meas_status.setText("已加载演示数据（虚拟房间响应，无需真实设备）。")
+            self.statusBar().showMessage("演示数据已加载")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "演示模式", f"生成演示数据失败：{exc}")
+
+    # ---------------------------------------------------------------- EQ 计算
+
+    def _auto_tune_issue(self):
+        m = self.measurement
+        if not m:
+            return "先测主听位。完成左、右测点后可生成房间校正。"
+        if not m.get("demo"):
+            if not self.measure_points:
+                return self._recording_issue(m) or "需要一个通过检查的主听位测点。"
+            setup = m.get("setup")
+            if setup and setup[0] != self._measurement_setup()[0]:
+                return "当前音箱或麦克风已更换，请重新测量主听位。"
+        low, high = self._measured_band()
+        if high <= low:
+            return "扫频范围与麦克风校准范围没有重叠。"
+        return ""
+
+    def _measured_band(self):
+        points = self.measure_points or [self.measurement]
+        low = max(point.get("f0", 20) for point in points)
+        high = min(point.get("f1", 20000) for point in points)
+        if self.mic_calibration:
+            low = max(low, self.mic_calibration["f"][0])
+            high = min(high, self.mic_calibration["f"][-1])
+        return low, high
+
+    def _spatial_responses(self, fraction):
+        def responses(point):
+            f = point["f"]
+            raw = dsp.apply_mic_calibration(f, point["raw_db"], self.mic_calibration)
+            raw = dsp.normalize_log_db(f, raw)
+            smooth = dsp.smooth_db(f, 10 ** (raw / 20), fraction)
+            return raw, dsp.normalize_log_db(f, smooth)
+
+        f = self.measurement["f"]
+        raw, primary = responses(self.measurement)
+        spatial = [primary]
+        for point in self.measure_points[1:]:
+            _, db = responses(point)
+            spatial.append(np.interp(f, point["f"], db))
+        return raw, spatial
+
+    def _auto_tune(self):
+        problem = self._auto_tune_issue()
+        if problem:
+            self.statusBar().showMessage(problem, 5000)
+            return False
+        m = self.measurement
+        _, spatial = self._spatial_responses(6)
+        plan = tuning.plan_auto_tune(m["f"], spatial, *self._measured_band(),
+                                    m.get("fs", 48000), calibrated=self.mic_calibration is not None)
+        self._auto_plan = plan
+        self._auto_source = (m, len(self.measure_points), self.mic_calibration)
+        self._disabled_room_filters.clear()
+        controls = (self.cb_listening, self.slider_strength, self.slider_tone, self.cb_smooth,
+                    self.cb_points, self.slider_tilt, self.slider_bass, self.spin_low_limit,
+                    self.spin_high_limit, self.spin_maxcut)
+        with ExitStack() as stack:
+            for control in controls:
+                stack.enter_context(QSignalBlocker(control))
+            if self.cb_listening.findData(AUTO_LISTENING_PROFILE) == -1:
+                self.cb_listening.addItem("智能调音 · 实测分析", AUTO_LISTENING_PROFILE)
+            self.cb_listening.setCurrentIndex(self.cb_listening.findData(AUTO_LISTENING_PROFILE))
+            self.slider_strength.setValue(plan.room_strength)
+            self.slider_tone.setValue(100 if plan.treble else 0)
+            self.cb_smooth.setCurrentIndex(self.cb_smooth.findData(6))
+            self.cb_points.setCurrentIndex(self.cb_points.findData(61))
+            self.slider_tilt.setValue(round(plan.tilt * 10))
+            self.slider_bass.setValue(round(plan.bass * 10))
+            self.spin_low_limit.setValue(plan.low_hz)
+            self.spin_high_limit.setMinimum(max(100, 2 * plan.low_hz))
+            self.spin_high_limit.setValue(plan.high_hz)
+            self.spin_maxcut.setValue(-plan.max_cut)
+        self.lbl_strength.setText(f"{plan.room_strength}%")
+        self.lbl_tone_strength.setText(f"{self.slider_tone.value()}%")
+        self.lbl_tilt.setText(f"{plan.tilt:.1f} dB/oct")
+        self.lbl_bass.setText(f"+{plan.bass:.1f} dB")
+        self._update_tone_label()
+        self._update_timer.stop()
+        self._recompute()
+        self.statusBar().showMessage("智能方案已生成，可查看响应与校正，或进入 A/B 试听。", 6000)
+        return True
+
+    def _expire_auto_plan(self):
+        if self._auto_source is None:
+            return
+        measurement, count, calibration = self._auto_source
+        if (measurement is self.measurement and count == len(self.measure_points)
+                and calibration is self.mic_calibration):
+            return
+        active = self.cb_listening.currentData() == AUTO_LISTENING_PROFILE
+        with QSignalBlocker(self.cb_listening):
+            if active:
+                self.cb_listening.setCurrentIndex(0)
+            self.cb_listening.removeItem(self.cb_listening.findData(AUTO_LISTENING_PROFILE))
+        if active:
+            with QSignalBlocker(self.slider_strength):
+                self.slider_strength.setValue(0)
+            self.lbl_strength.setText("0%")
+            self._update_tone_label()
+        self._auto_plan = self._auto_source = None
+
+    def _listening_gains(self, profile):
+        return (0, 0, self._auto_plan.treble) if profile == AUTO_LISTENING_PROFILE else profile
+
+    def _apply_listening_profile(self):
+        self._update_tone_label()
+        self._update_timer.stop()
+        self._recompute()
+
+    def _update_tone_label(self):
+        profile = self.cb_listening.currentData()
+        if profile == TARGET_LISTENING_PROFILE:
+            self.lbl_tone.setText("目标曲线左侧是低频，右侧是高频。可在「校正参数」微调。")
+            return
+        if profile == AUTO_LISTENING_PROFILE and not self._auto_plan.treble:
+            self.lbl_tone.setText("保留原有宽带音色。")
+            return
+        scale = self.slider_tone.value() / 100
+        bass, presence, treble = (value * scale for value in self._listening_gains(profile))
+        self.lbl_tone.setText(f"低频 {bass:+.1f} dB · 人声频段 {presence:+.1f} dB · 高频 {treble:+.1f} dB")
+
+    def _tone_eq(self, f, tilt, bass, low, high):
+        scale = self.slider_tone.value() / 100
+        profile = self.cb_listening.currentData()
+        if profile == TARGET_LISTENING_PROFILE:
+            return scale * dsp.target_tone_db(f, tilt, bass, low, high)
+        return dsp.tone_adjustment_db(f, *(value * scale for value in self._listening_gains(profile)), low, high)
+
+    def _on_tone_strength_changed(self, value):
+        self.lbl_tone_strength.setText(f"{value}%")
+        self._update_tone_label()
+        self._schedule_update()
+
+    def _load_mic_calibration(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择匹配当前麦克风的校准文件", "", "校准文本 (*.txt *.cal *.csv);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                calibration = dsp.parse_mic_calibration(fh.read())
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "无法导入校准", str(exc))
+            return
+        calibration["device_name"] = (self._sel_in_spec() or {}).get("name")
+        self.mic_calibration = calibration
+        self.lbl_mic_cal.setText(f"已加载：{os.path.basename(path)}\n请确认文件与麦克风及摆放方向匹配。")
+        self._clear_ref()
+        self.verify_curve = None
+        self.plot_resp.set_verify(None, None)
+        self._recompute()
+
+    def _clear_mic_calibration(self):
+        self.mic_calibration = None
+        self.lbl_mic_cal.setText("可导入与当前麦克风和朝向匹配的校准文件。")
+        self._clear_ref()
+        self.verify_curve = None
+        self.plot_resp.set_verify(None, None)
+        self._recompute()
+
+    def _schedule_update(self, *_):
+        self._update_timer.start()
+
+    def _on_level_changed(self, value: int):
+        self.lbl_level.setText(f"{value}%")
+        self._refresh_apo_ui()
+
+    def _on_tilt_changed(self, value: int):
+        self.lbl_tilt.setText(f"{value / 10:.1f} dB/oct")
+        self._schedule_update()
+
+    def _on_bass_changed(self, value: int):
+        self.lbl_bass.setText(f"+{value / 10:.1f} dB")
+        self._schedule_update()
+
+    def _change_room_filter(self, item):
+        filt = item.data(Qt.UserRole)
+        if filt is None:
+            return
+        if item.checkState() == Qt.Checked:
+            self._disabled_room_filters.discard(filt)
+        else:
+            self._disabled_room_filters.add(filt)
+        self._schedule_update()
+
+    def _update_tuning_report(self, measurement, filters, dip=None):
+        self._room_filters = filters
+        self.room_filter_table.setVisible(bool(filters))
+        strength = self.slider_strength.value() / 100
+        with QSignalBlocker(self.room_filter_table):
+            self.room_filter_table.setRowCount(len(filters))
+            for row, filt in enumerate(filters):
+                active = filt not in self._disabled_room_filters
+                checkbox = QTableWidgetItem()
+                checkbox.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+                checkbox.setData(Qt.UserRole, filt)
+                checkbox.setCheckState(Qt.Checked if active else Qt.Unchecked)
+                self.room_filter_table.setItem(row, 0, checkbox)
+                values = (f"{filt.frequency:.1f}", f"{filt.gain:+.1f}",
+                          f"{filt.gain * strength:+.1f}" if active else "0.0", f"{filt.q:.2f}")
+                for column, value in enumerate(values, 1):
+                    cell = QTableWidgetItem(value)
+                    cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    self.room_filter_table.setItem(row, column, cell)
+
+        count = len(self.measure_points)
+        self.plot_resp.set_channels(None, None)
+        if measurement is None:
+            self.lbl_tuning_diagnostics.setText("测完主听位与左右测点后，这里会显示建议调整的低频峰值。")
+            return
+        f = measurement["f"]
+        channel_data = measurement.get("channel_db")
+        lines = [f"有效测点 {count} 个。房间 EQ 至少需要 3 个有效位置。"] if count < 3 else [
+            f"有效测点 {count} 个 · {'找到 ' + str(len(filters)) + ' 个可削减的共同峰值' if filters else '未找到值得削减的共同峰值'}。"
+        ]
+        if channel_data is not None and len(channel_data) == 2:
+            channels = np.stack([dsp.smooth_db(f, 10 ** (ch / 20), 6) for ch in channel_data])
+            offset = channels.mean(axis=0)
+            offset = float(np.median(offset[(f >= 300) & (f <= 2000)]))
+            self.plot_resp.set_channels(f, channels - offset)
+            mid = np.geomspace(300, 2000, 100)
+            balance = float(np.median(np.interp(mid, f, channels[0] - channels[1])))
+            lines.append(f"主听位 300–2000 Hz 左减右约 {balance:+.1f} dB。")
+            if abs(balance) >= 2:
+                lines.append("先检查左右音箱音量、摆位和距听音位的距离。")
+        if measurement.get("channel_peaks"):
+            peak_levels = ["{:.1f}".format(20 * np.log10(max(peak, 1e-9))) for peak in measurement["channel_peaks"]]
+            lines.append("录音峰值 " + " / ".join(peak_levels) + " dBFS。")
+        if dip:
+            frequency, depth = dip
+            lines.append(f"主听位 {frequency:.0f} Hz 附近有约 {depth:.0f} dB 局部凹陷。建议先小幅移动音箱或座位并重测。")
+        self.lbl_tuning_diagnostics.setText(" ".join(lines))
+
+    def _recompute(self):
+        self._expire_auto_plan()
+        player = self.play_worker
+        if player is not None and player.isRunning():
+            self.slider_pos.setValue(round(1000 * player.position() / max(player.total() - 1, 1)))
+        self._stop_play()
+        self._play_cache.clear()
+        self.btn_save_ref.setEnabled(self.measurement is not None)
+        self.btn_clear_ref.setEnabled(self.ref_data is not None)
+        tilt = self.slider_tilt.value() / 10.0
+        bass = self.slider_bass.value() / 10.0
+        if self.measurement is None:
+            self._update_tuning_report(None, [])
+            f = np.geomspace(20, 20000, 1000)
+            empty = np.array([])
+            self.plot_resp.set_data(empty, empty, empty, empty)
+            target = dsp.target_curve_db(f, tilt, bass)
+            self.plot_resp.set_target(f, target)
+            self.plot_resp.set_prediction(None, None)
+            low_limit = max(65.0, self.spin_low_limit.value())
+            tone = self._tone_eq(f, tilt, bass, low_limit, 20000)
+            if np.any(tone):
+                self._display_eq(f, tone, (low_limit, 20000), quality_ok=True)
+                self.lbl_eq_summary.setText("蓝线显示实际 EQ 调整量。关闭系统 EQ 后可试听 A/B。")
+            else:
+                self.current_eq = None
+                self.plot_corr.set_data(np.array([]), np.array([]))
+                self.txt_eq.clear()
+                self.lbl_preamp.setText("")
+                self.lbl_eq_summary.setText("当前为原声基准。选择音色后可直接试听，测量后可另外加房间校正。")
+                self.btn_play_b.setEnabled(False)
+            self.lbl_overview.setText("房间校正目标")
+            self.response_overview.set_curves(f, target=target)
+            self._refresh_apo_ui()
+            return
+        m = self.measurement
+        fraction = float(self.cb_smooth.currentData() or 6)
+        f = m["f"]
+        raw_db, spatial = self._spatial_responses(fraction)
+        primary = spatial[0]
+        smooth, supported_peak, _ = dsp.spatial_room_response(spatial)
+        self._last_smooth = smooth
+        self._primary_smooth = primary
+        measured_lo, usable_hi = self._measured_band()
+        f_lo = max(self.spin_low_limit.value(), measured_lo)
+        measured_hi = min(point.get("f1", 20000) for point in self.measure_points or [m])
+        f_hi = min(self.spin_high_limit.value(), usable_hi)
+        target = dsp.room_target_db(f, supported_peak, tilt, bass, f_lo)
+        fs = m.get("fs", 48000)
+        room_filters = tuning.fit_room_filters(
+            f, spatial if self.measure_points else [], target, f_lo, f_hi,
+            max_cut=-self.spin_maxcut.value(), fs=fs,
+        )
+        dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
+        self._update_tuning_report(m, room_filters, dip)
+        strength = self.slider_strength.value() / 100
+        active_filters = [
+            tuning.PeakFilter(filt.frequency, round(filt.gain * strength, 1), filt.q)
+            for filt in room_filters if filt not in self._disabled_room_filters and round(filt.gain * strength, 1)
+        ]
+        tone_lo = max(f_lo, dsp.bass_extension_hz(f, supported_peak, min(f_lo, 200)))
+        auto_tone = self.cb_listening.currentData() == AUTO_LISTENING_PROFILE
+        tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if auto_tone else measured_hi
+        tone = self._tone_eq(f, tilt, bass, tone_lo, tone_hi)
+        self._display_eq(
+            f, tone, (tone_lo, tone_hi),
+            quality_ok=not self._recording_issue(m) and usable_hi > measured_lo,
+            filters=active_filters, fs=fs,
+        )
+        corr = self.current_eq["corr"]
+        self.plot_resp.set_data(f, raw_db, smooth, target)
+        self.plot_resp.set_prediction(f, smooth + corr)
+        self.lbl_overview.setText("演示频响与目标" if m.get("demo") else "测点频响与目标")
+        self.response_overview.set_curves(f, target=target, response=smooth)
+        if self.ref_data is not None:
+            self.plot_resp.set_ref(self.ref_data["f"], self.ref_data["db"])
+        else:
+            self.plot_resp.set_ref(None, None)
+        count = "演示" if m.get("demo") else f"{len(spatial)} 个测点"
+        room = (f"房间校正 {self.slider_strength.value()}% · {f_lo:g}–{f_hi:g} Hz"
+                if f_hi > f_lo else "测量频带未覆盖房间校正区间")
+        summary = f"{count} · {room} · {len(active_filters)} 段 PEQ · 总 EQ {min(0, corr.min()):+.1f} 至 {max(0, corr.max()):+.1f} dB。"
+        if not self.current_eq["quality_ok"]:
+            summary += " 测量电平或范围异常，请重测。"
+        else:
+            summary += " 蓝色虚线为频响预估，可用 A/B 同段试听。"
+        self.lbl_eq_summary.setText(summary)
+        self._refresh_apo_ui()
+
+    def _display_eq(self, f, tone, band, quality_ok, filters=(), fs=48000):
+        anchors = [value for value in band if 20 <= value <= 20000]
+        centers, _ = dsp.graphic_points(f, tone, int(self.cb_points.currentData() or 61))
+        centers = np.unique(np.round(np.r_[centers, anchors], 3))
+        log_f = np.log(np.maximum(f, 1e-9))
+        gains = np.round(np.interp(np.log(centers), log_f, tone), 1)
+        gains[(centers <= round(band[0], 3)) | (centers >= round(band[1], 3))] = 0
+        # 将导出的频点作为统一依据，试听、预估与 APO 配置使用同一条曲线。
+        corr = np.interp(log_f, np.log(centers), gains) + tuning.combined_response(f, filters, fs)
+        lines = [filt.apo_line() for filt in filters]
+        if np.any(gains) or not lines:
+            lines.append(dsp.graphic_eq_text(centers, gains))
+        text = "\n".join(lines)
+        preamp = dsp.preamp_db(gains)
+        self.current_eq = {
+            "text": text,
+            "preamp": preamp,
+            "centers": centers,
+            "gains": gains,
+            "filters": filters,
+            "f": f,
+            "corr": corr,
+            "quality_ok": quality_ok,
+        }
+        self.plot_corr.set_data(f, corr)
+        self.txt_eq.setPlainText(f"Preamp: {preamp:.1f} dB\n{text}")
+        self.lbl_preamp.setText(f"建议前置增益 Preamp: {preamp:.1f} dB")
+        self.btn_play_b.setEnabled(self.audition_source is not None and quality_ok)
+
+    def _save_ref(self):
+        if self._last_smooth is None or self.measurement is None:
+            return
+        self.ref_data = {"f": self.measurement["f"], "db": self._last_smooth}
+        self.plot_resp.set_ref(self.ref_data["f"], self.ref_data["db"])
+        self.lbl_ref.setText("紫色虚线为保留的实测参考。")
+        self.btn_clear_ref.setEnabled(True)
+
+    def _clear_ref(self):
+        self.ref_data = None
+        self.plot_resp.set_ref(None, None)
+        self.lbl_ref.setText("")
+        self.btn_clear_ref.setEnabled(False)
+
+    def _can_export(self):
+        return bool(self.current_eq and self.current_eq.get("quality_ok", True)
+                    and not (self.measurement and self.measurement.get("demo")))
+
+    def _copy_eq(self):
+        if not self._can_export():
+            return
+        QApplication.clipboard().setText(f"Preamp: {self.current_eq['preamp']:.1f} dB\n{self.current_eq['text']}")
+        self.statusBar().showMessage("配置已复制到剪贴板", 3000)
+
+    # ---------------------------------------------------------------- RTA
+
+    def _toggle_rta(self):
+        if self.rta_stream is not None:
+            self._stop_rta()
+            return
+        inp = self._sel_in()
+        if inp is None:
+            QMessageBox.warning(self, "提示", "请先选择输入（麦克风）设备。")
+            return
+        try:
+            self.rta_stream = audio.RtaStream(inp)
+            self.rta_stream.start()
+        except Exception as exc:  # noqa: BLE001
+            self.rta_stream = None
+            QMessageBox.warning(self, "实时频谱", f"无法打开麦克风：{exc}")
+            return
+        self.rta_peak = None
+        self.rta_timer.start()
+        self.btn_rta.setText("停止监测")
+        self.statusBar().showMessage("实时频谱运行中")
+
+    def _stop_rta(self):
+        if self.rta_stream is not None:
+            try:
+                self.rta_stream.stop()
+            except Exception:
+                pass
+            self.rta_stream = None
+        self.rta_timer.stop()
+        self.btn_rta.setText("开始监测")
+
+    def _on_peak_toggled(self, checked: bool):
+        if not checked:
+            self.rta_peak = None
+
+    def _rta_tick(self):
+        if self.rta_stream is None:
+            return
+        x = self.rta_stream.snapshot()
+        fs = self.rta_stream.fs
+        n = min(len(x), 131072)
+        x = x[-n:].astype(np.float64)
+        window = np.hanning(n)
+        spectrum = np.abs(np.fft.rfft(x * window))
+        f = np.fft.rfftfreq(n, 1 / fs)
+        scaled = spectrum * (2.0 / n)
+        db = dsp.smooth_db(f, scaled, 6)
+        sel = (f >= 20) & (f <= 20000)
+        f_sel, db_sel = f[sel], db[sel]
+        rms = float(np.sqrt(np.mean(x**2)))
+        self.lbl_rta_level.setText(f"电平 {20 * np.log10(rms + 1e-12):.1f} dBFS")
+        if self.chk_peak.isChecked():
+            if self.rta_peak is None:
+                self.rta_peak = db_sel
+            else:
+                self.rta_peak = np.maximum(self.rta_peak, db_sel)
+            self.plot_rta.set_data(f_sel, db_sel, self.rta_peak)
+        else:
+            self.plot_rta.set_data(f_sel, db_sel, None)
+
+    # ---------------------------------------------------------------- A/B 试听
+
+    def _open_audio(self):
+        start_dir = os.path.expanduser("~/Music")
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择音频文件",
+            start_dir if os.path.isdir(start_dir) else os.path.expanduser("~"),
+            "音频文件 (*.wav *.flac *.mp3 *.ogg *.aif *.aiff)",
+        )
+        if not path:
+            return
+        try:
+            data, fs = sf.read(path, always_2d=False, dtype="float32")
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "试听", f"无法读取该音频文件：{exc}")
+            return
+        if not data.size or not np.all(np.isfinite(data)):
+            QMessageBox.warning(self, "无法试听", "音频为空或含无效采样，请换一个文件。")
+            return
+        if data.ndim > 1:
+            data = data[:, :2]
+        self.audition_source = {
+            "kind": "file",
+            "id": f"file:{path}",
+            "data": np.asarray(data, dtype=np.float32),
+            "fs": int(fs),
+            "label": os.path.basename(path),
+            "loop": False,
+        }
+        self.chk_loop.setChecked(False)
+        minutes = len(data) / fs / 60
+        self.lbl_file.setText(
+            f"{os.path.basename(path)}　|　{minutes:.1f} 分钟　|　{fs} Hz　|　"
+            "播放时以选中输出设备的采样率自动转换"
+        )
+        self._update_source_ui()
+        self.statusBar().showMessage("音频已加载，可进行 A/B 试听")
+
+    def _load_test_signal(self):
+        kind = self.cb_signal.currentData()
+        fs_out = self._output_samplerate()
+        duration = 10.0
+        try:
+            data = dsp.test_signal(
+                kind, fs_out, duration=duration, freq=self.spin_sine.value()
+            )
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "测试信号", f"生成失败：{exc}")
+            return
+        name = self.cb_signal.currentText()
+        if kind == "sine":
+            name = f"正弦波 {self.spin_sine.value():g} Hz"
+        self.audition_source = {
+            "kind": "signal",
+            "id": f"signal:{kind}:{self.spin_sine.value():g}:{fs_out}",
+            "data": data,
+            "fs": int(fs_out),
+            "label": name,
+            "loop": True,
+        }
+        self.chk_loop.setChecked(True)
+        self.lbl_file.setText(f"测试信号：{name}　|　{duration:.0f} 秒（循环播放）")
+        self._update_source_ui()
+        self.statusBar().showMessage("测试信号已载入，可 A/B 对比", 4000)
+
+    def _update_source_ui(self):
+        self._stop_play()
+        self._play_cache.clear()
+        has_source = self.audition_source is not None
+        self.btn_play_a.setEnabled(has_source)
+        self.btn_play_b.setEnabled(has_source and self.current_eq is not None and self.current_eq.get("quality_ok", True))
+        self.btn_stop.setEnabled(self.play_worker is not None and self.play_worker.isRunning())
+        samples = self.audition_source["data"] if has_source else None
+        self.audition_waveform.set_audio(samples)
+        self.slider_pos.setValue(0)
+        if has_source:
+            total = len(samples) / self.audition_source["fs"]
+            self.lbl_time.setText(f"00:00 / {self._fmt_time(total)}")
+
+    @staticmethod
+    def _fmt_time(seconds: float) -> str:
+        seconds = max(0, int(seconds))
+        return f"{seconds // 60:02d}:{seconds % 60:02d}"
+
+    def _output_samplerate(self) -> int:
+        spec = self._sel_out_spec()
+        idx = audio.resolve_device(spec, "output") if spec else None
+        if idx is None:
+            idx = self._sel_out()
+        if idx is None:
+            try:
+                default_out, _ = audio.default_pair()
+                if default_out is not None:
+                    return int(audio.device_samplerate(default_out))
+                return 48000
+            except Exception:
+                return 48000
+        try:
+            return int(audio.device_samplerate(idx))
+        except Exception:
+            return 48000
+
+    def _play(self, use_eq: bool):
+        if self.audition_source is None:
+            return
+        self._update_apo_status()
+        if self._apo_state.get("enabled"):
+            QMessageBox.information(
+                self, "试听对比", "请先在右上角关闭系统 EQ，再进行 A/B 试听，避免系统校正与试听滤波叠加。"
+            )
+            return
+        if use_eq and not self.current_eq:
+            QMessageBox.information(self, "试听", "先选择音色，或在调音工作台测量并启用房间校正。")
+            return
+        if use_eq and not self.current_eq.get("quality_ok", True):
+            QMessageBox.warning(self, "请先重新测量", "当前测量电平或校正范围异常，不适合生成试听校正。")
+            return
+        if self.prepare_worker is not None and self.prepare_worker.isRunning():
+            self.statusBar().showMessage("音频仍在准备中，请稍后重试。")
+            return
+        source = self.audition_source
+        spec = self._sel_out_spec()
+        device_idx = audio.resolve_device(spec, "output") if spec else None
+        if device_idx is None:
+            QMessageBox.warning(self, "试听", "所选输出设备已不可用，请刷新并重新选择。")
+            return
+        fs_out = self._output_samplerate()
+        fir = None
+        filters = ()
+        if self.current_eq and self.current_eq.get("quality_ok", True):
+            filters = self.current_eq["filters"]
+            centers, gains = self.current_eq["centers"], self.current_eq["gains"]
+            if np.any(gains):
+                grid = np.fft.rfftfreq(8193, 1 / fs_out)
+                tone = np.interp(np.log(np.maximum(grid, 1e-9)), np.log(centers), gains)
+                fir = dsp.fir_from_response(grid, tone, fs=fs_out, ntaps=8193)
+        key = (
+            source["id"],
+            int(fs_out),
+            device_idx,
+            hashlib.sha256(self.current_eq["text"].encode()).hexdigest()[:16] if self.current_eq else "",
+        )
+        cached = self._play_cache.get(key)
+        fraction = self.slider_pos.value() / 1000
+        start_frame = round(fraction * len(source["data"]) * fs_out / source["fs"]) if fraction < 1 else 0
+        if cached is not None:
+            self._start_playback(cached[use_eq], fs_out, device_idx, use_eq=use_eq, start_frame=start_frame)
+            return
+        self._stop_play_worker()
+        self._prepare_token += 1
+        token = self._prepare_token
+        self.statusBar().showMessage("正在准备立体声 A/B（校正滤波与电平匹配）…")
+        self.btn_play_a.setEnabled(False)
+        self.btn_play_b.setEnabled(False)
+        worker = PrepareWorker(source["data"], source["fs"], fs_out, fir, self, filters=filters)
+        self.prepare_worker = worker
+        worker.ready.connect(lambda data: self._on_prepared(key, data, fs_out, device_idx, use_eq, token, start_frame))
+        worker.failed.connect(lambda message: self._on_play_failed(message) if token == self._prepare_token else None)
+        worker.finished.connect(self._on_prepare_finished)
+        worker.start()
+
+    def _on_prepare_finished(self):
+        worker = self.sender()
+        if self.prepare_worker is worker:
+            self.prepare_worker = None
+        worker.deleteLater()
+
+    def _on_prepared(self, key, data, fs_out: int, device_idx, use_eq, token, start_frame):
+        if token != self._prepare_token:
+            return
+        self._play_cache.clear()  # 只缓存最近一条，避免占内存
+        self._play_cache[key] = data
+        self._start_playback(data[use_eq], fs_out, device_idx, use_eq=use_eq, start_frame=start_frame)
+
+    def _start_playback(self, data, fs_out: int, device_idx, use_eq=False, start_frame=0):
+        self.btn_play_a.setChecked(not use_eq)
+        self.btn_play_b.setChecked(use_eq)
+        current = self.play_worker
+        if current is not None and current.isRunning() and current.fs == fs_out and current.device == device_idx:
+            current.loop = self.chk_loop.isChecked()
+            if current.switch_data(data):
+                self.statusBar().showMessage("正在试听：校正后 B" if use_eq else "正在试听：原始 A")
+                return
+        self._stop_play_worker()
+        if self.play_worker is not None and self.play_worker.isRunning():
+            self.statusBar().showMessage("正在停止上一段音频，请稍后重试。")
+            return
+        spec = self._sel_out_spec()
+        if spec:
+            device_idx = audio.resolve_device(spec, "output")
+            if device_idx is None:
+                self._on_play_failed("所选音箱已断开。请刷新设备列表并重新选择。")
+                return
+        worker = PlayWorker(
+            data,
+            fs_out,
+            device=device_idx,
+            loop=self.chk_loop.isChecked(),
+            start_frame=start_frame,
+            parent=self,
+        )
+        self.play_worker = worker
+        worker.play_done.connect(lambda: self._on_play_done() if self.play_worker is worker else None)
+        worker.play_error.connect(lambda message: self._on_play_failed(message) if self.play_worker is worker else None)
+        worker.finished.connect(self._on_play_finished)
+        self.btn_play_a.setEnabled(True)
+        self.btn_play_b.setEnabled(self.current_eq is not None and self.current_eq.get("quality_ok", True))
+        self.btn_stop.setEnabled(True)
+        self.btn_open_audio.setEnabled(False)
+        self.play_timer.start()
+        worker.start()
+
+    def _on_play_finished(self):
+        worker = self.sender()
+        if self.play_worker is worker:
+            self.play_worker = None
+        worker.deleteLater()
+
+    def _stop_play(self):
+        self._prepare_token += 1
+        self._stop_play_worker()
+        self._on_play_done()
+
+    def _stop_play_worker(self):
+        if self.play_worker is not None and self.play_worker.isRunning():
+            self.play_worker.stop()
+            self.play_worker.wait(1500)
+            if self.play_worker.isRunning():
+                return
+        self.play_worker = None
+        self.play_timer.stop()
+
+    def _on_play_done(self):
+        self.play_timer.stop()
+        self.btn_play_a.setEnabled(self.audition_source is not None)
+        self.btn_play_b.setEnabled(self.audition_source is not None and self.current_eq is not None and self.current_eq.get("quality_ok", True))
+        self.btn_play_a.setChecked(False)
+        self.btn_play_b.setChecked(False)
+        self.btn_stop.setEnabled(False)
+        self.btn_open_audio.setEnabled(True)
+
+    def _on_play_failed(self, message: str):
+        self._on_play_done()
+        self.statusBar().showMessage(f"播放失败：{message}")
+        QMessageBox.warning(self, "播放失败", message)
+
+    def _on_seek_start(self):
+        self._seeking = True
+
+    def _on_seek_end(self):
+        self._seeking = False
+        self._on_seek_action()
+
+    def _on_seek_action(self, *_):
+        if self._seeking:
+            return
+        worker = self.play_worker
+        if worker is None or not worker.isRunning():
+            return
+        frame = int(self.slider_pos.sliderPosition() / 1000 * max(worker.total() - 1, 0))
+        worker.seek(frame)
+
+    def _show_playback_position(self, value):
+        self.audition_waveform.set_position(value)
+        if self.audition_source is not None:
+            total = len(self.audition_source["data"]) / self.audition_source["fs"]
+            self.lbl_time.setText(f"{self._fmt_time(total * value / 1000)} / {self._fmt_time(total)}")
+
+    def _tick_playback(self):
+        worker = self.play_worker
+        if worker is None or not worker.isRunning():
+            return
+        total = max(worker.total(), 1)
+        pos = worker.position()
+        if not self._seeking:
+            self.slider_pos.setValue(int(1000.0 * pos / total))
+
+    # ---------------------------------------------------------------- Equalizer APO
+
+    def _update_apo_status(self):
+        self._apo_state = apo.read_state()
+        self._refresh_apo_ui()
+
+    def _current_output_endpoint(self):
+        spec = self._sel_out_spec()
+        return apo.match_endpoint(spec["name"]) if spec else None
+
+    def _verification_issue(self, endpoint):
+        if not self.measure_points or not self.measurement or self.measurement.get("demo"):
+            return "请先测量同一音箱的主听位，再应用并复测。"
+        if self.measurement.get("setup") != self._measurement_setup():
+            return "请恢复主听位测量时使用的设备和扫频设置，或重新测量主听位。"
+        if not endpoint or not endpoint.get("eapo"):
+            return "当前音箱的 Equalizer APO 挂载尚未确认。"
+        return ""
+
+    def _system_apply_issue(self):
+        if self.measurement and self.measurement.get("demo"):
+            return "演示数据仅供预览与试听。请测量实际设备后再应用。"
+        if not self.current_eq or not self.current_eq.get("quality_ok", True):
+            return "请先选择可试听的音色，或取得有效测量。"
+        setup = (self.measurement or {}).get("setup")
+        if setup and setup[0] != self._measurement_setup()[0]:
+            return "当前设备和测量时不同。请换回原设备，或重新测量。"
+        if not self._apo_state.get("installed"):
+            return "请先安装 Equalizer APO。"
+        endpoint = self._current_output_endpoint()
+        if not endpoint or not endpoint.get("eapo"):
+            return "请挂载当前选中的音箱，并刷新接入状态。"
+        if not apo.helper_ready(self._apo_state.get("path")):
+            return "请先完成「授权系统接入」。"
+        return ""
+
+    def _refresh_apo_ui(self):
+        st = self._apo_state
+        installed = bool(st.get("installed"))
+        attached = int(st.get("attached") or 0)
+        enabled = bool(st.get("enabled"))
+        saved = st.get("eq")
+        ready = installed and apo.helper_ready(st.get("path"))
+        endpoint = self._current_output_endpoint() if installed else None
+        mounted = bool(endpoint and endpoint.get("eapo"))
+
+        status = "系统 EQ 已停用" if saved else "系统 EQ 未配置"
+        if enabled:
+            status = "●  系统 EQ 已启用" if mounted else "系统 EQ 已启用 · 输出待确认"
+        self.eq_badge.setText(status)
+        state = "on" if enabled and mounted else "off"
+        if self.eq_badge.property("state") != state:
+            self.eq_badge.setProperty("state", state)
+            self.eq_badge.style().unpolish(self.eq_badge)
+            self.eq_badge.style().polish(self.eq_badge)
+
+        if not installed:
+            lines = ["系统 EQ 需要 Equalizer APO。试听和测量可直接使用。"]
+        elif not mounted:
+            lines = ["当前音箱的挂载尚未确认。打开「挂载输出设备」并勾选实际用来播放的设备。"]
+        else:
+            lines = ["当前音箱已挂载。" if ready else "当前音箱已挂载。请完成一次系统接入授权。"]
+        if attached > 1:
+            lines.append(f"已挂载 {attached} 个输出。当前配置可能同时影响这些输出。")
+        apply_issue = self._system_apply_issue()
+        if self.measurement and self.measurement.get("demo"):
+            lines.append("当前显示演示数据。")
+        elif self.current_eq and saved:
+            matches = (self.current_eq["text"], self.current_eq["preamp"]) == (saved["text"], saved["preamp"])
+            if not matches:
+                lines.append("当前预览有未应用的调整。")
+        self.lbl_apo.setText("\n".join(lines))
+
+        available = not self._eq_busy and not self._measuring and self._restore_eq is None
+        self.btn_install.setVisible(not installed)
+        self.btn_selector.setVisible(installed)
+        self.btn_selector.setEnabled(available)
+        self.btn_setup.setVisible(installed and not ready)
+        self.btn_setup.setEnabled(available and mounted)
+        self.btn_recheck.setEnabled(available)
+        self.btn_apply.setEnabled(available and not apply_issue)
+        self.btn_apply.setToolTip(apply_issue or "把当前预览曲线写入系统 EQ。")
+        self.btn_toggle.setEnabled(bool(saved) and ready and available and (enabled or mounted))
+        self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
+        self.btn_work_add.setEnabled(
+            available and 0 < len(self.measure_points) < len(MEASUREMENT_POINTS)
+            and self.measurement.get("setup") == self._measurement_setup()
+            and self.cb_out.count() > 0 and self.cb_in.count() > 0
+        )
+        self.btn_toggle.setText("停用系统 EQ" if enabled else "启用已保存 EQ")
+        has_eq = self._can_export()
+        self.btn_export.setEnabled(has_eq)
+        self.btn_copy.setEnabled(has_eq)
+        verify_issue = self._verification_issue(endpoint)
+        self.btn_work_verify.setEnabled(available and enabled and bool(saved) and not verify_issue)
+        self.btn_work_verify.setToolTip(verify_issue or "保持系统 EQ 开启，在主听位和原始测量对比。")
+        completed = len(self.measure_points)
+        demo_loaded = bool(self.measurement and self.measurement.get("demo"))
+        auto_issue = self._auto_tune_issue()
+        self.btn_auto_tune.setEnabled(available and not auto_issue)
+        self.btn_auto_tune.setToolTip(auto_issue or "根据频响生成校正设置，可试听或继续手动微调。")
+        if auto_issue:
+            auto_text = auto_issue
+        elif self._auto_plan is None:
+            auto_text = ("演示频响可生成目标与音色预览。" if demo_loaded
+                         else "根据有效测点推荐目标、房间均衡和音色设置。")
+        else:
+            plan = self._auto_plan
+            count_text = "演示" if demo_loaded else f"{completed} 点"
+            if completed < 3:
+                room_text = "三点测量后可计算房间校正"
+            elif plan.room_strength:
+                high = min(plan.high_hz, plan.tone_high_hz)
+                room_text = f"建议 {plan.low_hz}–{high:g} Hz，房间校正 {plan.room_strength}%"
+            else:
+                room_text = "建议保留当前低频"
+            tone_text = f"高频建议 {plan.treble:+.1f} dB" if plan.treble else "保留原有高频"
+            auto_text = f"方案已生成 · {count_text} · {room_text}。\n目标倾斜 {plan.tilt:.1f} dB/oct · {tone_text}。"
+        self.lbl_auto_plan.setText(auto_text)
+        self.btn_work_demo.setText("退出演示" if demo_loaded else "加载演示")
+        self.btn_work_demo.setEnabled(available and (not self.measurement or demo_loaded))
+        self.btn_work_demo.setToolTip("已有实测数据，测量结果在本次运行中保留。" if self.measurement and not demo_loaded
+                                      else "演示曲线仅用于预览和试听。")
+        self.btn_work_measure.setText("重测主听位" if completed else "测主听位")
+        label = MEASUREMENT_POINTS[completed][0] if 0 < completed < len(MEASUREMENT_POINTS) else None
+        next_button = f"测{label}" if label else "添加测点"
+        self.btn_work_add.setText(next_button)
+        has_measurement = self.measurement is not None
+        self.btn_work_response.setText("查看频响与 EQ" if has_measurement else "查看目标曲线")
+        self.btn_work_response.setEnabled(True)
+        self.btn_try_room.setEnabled(bool(self._room_filters) and available)
+        self.btn_reset_room.setEnabled(self.slider_strength.value() != 0 and available)
+        next_measure = self.btn_work_add if 0 < completed < 3 and self.btn_work_add.isEnabled() else self.btn_work_measure
+        for button in (self.btn_work_measure, self.btn_work_add, self.btn_work_audition):
+            primary = available and (button is self.btn_work_audition and self._auto_plan is not None
+                                     or completed < 3 and self._auto_plan is None and button is next_measure)
+            if button.property("nextAction") != primary:
+                button.setProperty("nextAction", primary)
+                button.style().unpolish(button)
+                button.style().polish(button)
+        self._update_measurement_guide()
+
+    def _recheck_apo(self):
+        apo.invalidate_cache()
+        self._update_apo_status()
+        self.statusBar().showMessage("已重新检测设备与配置状态", 4000)
+
+    def _install_apo(self):
+        if QDesktopServices.openUrl(QUrl(APO_DOWNLOAD)):
+            self.statusBar().showMessage("已打开 Equalizer APO 官方下载页", 5000)
+        else:
+            QMessageBox.warning(self, "无法打开下载页", APO_DOWNLOAD)
+
+    def _open_selector(self):
+        selector = apo.find_device_selector()
+        if not selector:
+            QMessageBox.warning(self, "提示", "未找到 Equalizer APO 的设备选择器，请先完成安装。")
+            return
+        if apo.launch_external(selector):
+            self.statusBar().showMessage("勾选实际使用的输出设备，回到 AutoEQ 后点「刷新接入状态」。", 15000)
+        else:
+            QMessageBox.warning(self, "提示", "无法启动设备选择器，请手动运行：\n" + selector)
+
+    def _setup_helper(self):
+        if self._eq_busy or self._measuring or self._restore_eq is not None:
+            return
+        config_path = apo.find_apo_config()
+        if not config_path:
+            QMessageBox.warning(self, "提示", "请先安装并挂载 Equalizer APO。")
+            return
+        self.btn_setup.setEnabled(False)
+        self._eq_busy = True
+        self._refresh_apo_ui()
+        self.statusBar().showMessage("正在授权系统接入…")
+        worker = HelperSetupWorker(config_path, self)
+        self.setup_worker = worker
+        worker.done.connect(self._on_setup_done)
+        worker.start()
+
+    def _on_setup_done(self, result: dict):
+        self._eq_busy = False
+        apo.invalidate_cache()
+        self._update_apo_status()
+        if result.get("ok"):
+            QMessageBox.information(self, "设置完成", result.get("message", ""))
+            self.statusBar().showMessage("首次设置完成", 5000)
+        else:
+            QMessageBox.warning(self, "设置未完成", result.get("message", ""))
+
+    def _run_apply(self, enabled: bool, auto: bool = False, eq=None, *, restore_on_failure=False):
+        eq = eq or self.current_eq or self._apo_state.get("eq")
+        if eq is None:
+            return False
+        if not eq.get("quality_ok", True):
+            QMessageBox.warning(self, "无法应用", "测量电平或校正范围异常，请重新测量后再应用。")
+            return False
+        if self.apply_worker is not None and self.apply_worker.isRunning():
+            return False
+        self._stop_play()
+        worker = ApplyWorker(
+            eq["text"],
+            eq["preamp"],
+            enabled=enabled,
+            reload=False,
+            parent=self,
+        )
+        self.apply_worker = worker
+        self._eq_busy = True
+        self._refresh_apo_ui()
+        self.btn_apply.setEnabled(False)
+        self.btn_toggle.setEnabled(False)
+        if not auto:
+            self.statusBar().showMessage("正在更新 EQ 配置…")
+        worker.done.connect(lambda res: self._on_apply_done(res, auto, restore_on_failure))
+        worker.start()
+        return True
+
+    def _on_apply_done(self, result: dict, auto: bool, restore_on_failure=False):
+        self._eq_busy = False
+        if restore_on_failure and result.get("ok"):
+            self._restore_eq = None
+        apo.invalidate_cache()
+        self._update_apo_status()
+        if result.get("ok"):
+            self._clear_verification()
+            message = result.get("message", "已应用")
+            self.statusBar().showMessage(message, 6000)
+            if result.get("path"):
+                self.lbl_meas_status.setText("EQ 配置已开启，可在右上角关闭并对比效果。" if result.get("enabled") else "EQ 配置已关闭，可在右上角重新开启。")
+            return
+        message = str(result.get("message", "应用失败"))
+        if result.get("need_setup"):
+            message += "\n\n请先完成「授权系统接入」。"
+        elif result.get("need_install"):
+            message += "\n\n请打开「获取 Equalizer APO」。"
+        if restore_on_failure:
+            self._restore_previous_eq()
+        QMessageBox.warning(self, "未应用", message)
+
+    def _apply_eq(self):
+        if self._eq_busy or self._measuring or self._restore_eq is not None:
+            return
+        if self._update_timer.isActive():
+            self._update_timer.stop()
+            self._recompute()
+        self._update_apo_status()
+        reason = self._system_apply_issue()
+        if reason:
+            QMessageBox.warning(self, "无法应用到系统", reason)
+            return
+        if self._apo_state.get("attached", 0) > 1 and QMessageBox.question(
+            self, "多个输出已挂载",
+            "系统配置可能同时影响多个已挂载的输出。继续应用当前曲线？",
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Ok:
+            return
+        self._run_apply(enabled=True)
+
+    def _toggle_eq(self):
+        if self.current_eq is None and not self._apo_state.get("eq"):
+            QMessageBox.information(self, "提示", "请先完成测量或加载演示数据。")
+            return
+        enabled = bool(self._apo_state.get("enabled"))
+        target = not enabled
+        self.statusBar().showMessage("正在关闭 EQ…" if enabled else "正在开启 EQ…")
+        self._run_apply(enabled=target, auto=True, eq=self._apo_state.get("eq"))
+        if enabled:
+            self.lbl_meas_status.setText("正在关闭 EQ，稍候即可对比“没校正”的声音。")
+        else:
+            self.lbl_meas_status.setText("正在开启 EQ。")
+
+    def _export_eq(self):
+        if not self._can_export():
+            return
+        default_dir = os.path.join(os.path.expanduser("~"), "Documents", "RoomEQ")
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 EQ 配置", os.path.join(default_dir, f"{APP_NAME}_config_{stamp}.txt"), "配置文件 (*.txt)"
+        )
+        if not path:
+            return
+        try:
+            apo.export_correction(self.current_eq["text"], self.current_eq["preamp"], path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", str(exc))
+            return
+        self.statusBar().showMessage(f"已导出：{path}", 5000)
+        QMessageBox.information(self, "导出成功", f"配置已保存到：\n{path}")
+
+    # ---------------------------------------------------------------- 生命周期
+
+    def closeEvent(self, event):
+        if self._measure_pending or self._restore_eq is not None:
+            self._cancel_measure()
+            self.statusBar().showMessage("正在结束测量并恢复 EQ，请稍后关闭窗口。")
+            event.ignore()
+            return
+        self._stop_rta()
+        if self.measure_worker is not None and self.measure_worker.isRunning():
+            self.measure_worker.cancel()
+            self.measure_worker.wait(2000)
+        self._stop_play_worker()
+        for worker in (self.prepare_worker, self.apply_worker, self.setup_worker):
+            if worker is not None and worker.isRunning():
+                worker.wait(3000)
+        workers = (self.measure_worker, self.play_worker, self.prepare_worker, self.apply_worker, self.setup_worker)
+        if any(worker is not None and worker.isRunning() for worker in workers):
+            self.statusBar().showMessage("后台任务尚未结束，请稍后关闭窗口。")
+            event.ignore()
+            return
+        event.accept()
+
+    def selftest(self) -> bool:
+        """无界面自检：验证演示、智能调音和坐标范围。"""
+        self._run_demo()
+        tuned = self._auto_tune()
+        self.plot_resp.set_axis_ranges(40, 800, -20, 10)
+        QApplication.processEvents()
+        frequency_limits = self.plot_corr.viewRange()[0]
+        return bool(tuned and self.current_eq and self.current_eq["text"].startswith("GraphicEQ:")
+                    and np.allclose(frequency_limits, np.log10([40, 800])))

@@ -1,0 +1,86 @@
+import os
+import sys
+import unittest
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from room_eq import dsp, tuning
+
+
+class TestParametricCalibration(unittest.TestCase):
+    def setUp(self):
+        self.f = np.geomspace(20, 20000, 2000)
+
+    def test_stable_peak_is_cut_without_chasing_one_position_or_filling_null(self):
+        f = self.f
+        shared = 8 * np.exp(-0.5 * (np.log2(f / 95) / 0.16) ** 2)
+        shared -= 13 * np.exp(-0.5 * (np.log2(f / 167) / 0.07) ** 2)
+        local = 14 * np.exp(-0.5 * (np.log2(f / 226) / 0.1) ** 2)
+        positions = [shared, shared + local, shared]
+        target = np.zeros_like(f)
+        self.assertEqual(tuning.fit_room_filters(f, positions[:2], target, 40, 300), [])
+        bands = tuning.fit_room_filters(f, positions, target, 40, 300)
+        self.assertEqual(len(bands), 1)
+        self.assertAlmostEqual(bands[0].frequency, 95, delta=3)
+        self.assertTrue(0 > bands[0].gain >= -5)
+        eq = tuning.combined_response(f, bands, 48000)
+        self.assertLess(np.interp(95, f, eq), -3)
+        self.assertGreater(np.interp(167, f, eq), -1)
+        self.assertGreater(np.interp(226, f, eq), -1)
+        self.assertLessEqual(float(eq.max()), 1e-6)
+
+    def test_uniform_bass_weight_does_not_create_fake_peak_filters(self):
+        shelf = 6 / (1 + (self.f / 200) ** 2)
+        self.assertEqual(tuning.fit_room_filters(self.f, [shelf] * 3, np.zeros_like(self.f), 40, 300), [])
+
+    def test_auto_tune_adapts_to_extension_and_actually_excessive_treble(self):
+        f = self.f
+        natural = dsp.target_curve_db(f, -0.7, 4)
+        bright = natural - 25 / (1 + (f / 110) ** 8) + 8 / (1 + (6000 / f) ** 6)
+        normal = tuning.plan_auto_tune(f, [natural], 20, 20000, 48000)
+        extended = tuning.plan_auto_tune(f, [bright], 20, 20000, 48000, calibrated=True)
+        restricted = tuning.plan_auto_tune(f, [bright], 20, 4000, 48000)
+        self.assertGreater(extended.low_hz, normal.low_hz + 40)
+        self.assertGreater(normal.bass, 2)
+        self.assertEqual(normal.treble, 0)
+        self.assertLess(extended.treble, -1)
+        self.assertEqual(restricted.treble, 0)
+        self.assertLessEqual(restricted.tone_high_hz, 4000)
+        self.assertLess(normal.tilt, 0)
+
+    def test_auto_tune_prefers_supported_peak_and_leaves_broad_bass_in_place(self):
+        f = self.f
+        natural = dsp.target_curve_db(f, -0.7, 4)
+        shared = 9 * np.exp(-0.5 * (np.log2(f / 100) / 0.15) ** 2)
+        local = 12 * np.exp(-0.5 * (np.log2(f / 260) / 0.10) ** 2)
+        points = [natural + shared, natural + shared + local, natural + shared]
+        one = tuning.plan_auto_tune(f, points[:1], 20, 20000, 48000)
+        three = tuning.plan_auto_tune(f, points, 20, 20000, 48000)
+        self.assertEqual(one.room_strength, 0)
+        self.assertGreater(three.room_strength, 0)
+        self.assertEqual(three.treble, 0)
+        _, supported, _ = dsp.spatial_room_response(points)
+        target = dsp.room_target_db(f, supported, three.tilt, three.bass, three.low_hz)
+        bands = tuning.fit_room_filters(f, points, target, three.low_hz, three.high_hz, three.max_cut)
+        self.assertEqual(len(bands), 1)
+        self.assertAlmostEqual(bands[0].frequency, 100, delta=4)
+        applied = tuning.combined_response(f, bands, 48000) * three.room_strength / 100
+        self.assertLess(np.interp(100, f, applied), -2)
+        self.assertGreater(np.interp(55, f, applied), -1)
+        self.assertGreater(np.interp(260, f, applied), -1)
+
+    def test_native_peq_preview_matches_predicted_relative_gain(self):
+        fs = 48000
+        t = np.arange(fs * 2) / fs
+        # Use a reference tone outside the cut to remove the A/B matching gain.
+        audio = 0.04 * (np.sin(2 * np.pi * 120 * t) + np.sin(2 * np.pi * 1200 * t))
+        audio = np.column_stack((audio, audio * 0.6))
+        filt = tuning.PeakFilter(120, -4, 4)
+        pair = dsp.prepare_audition_pair(audio, fs, fs, filters=[filt])
+        a = np.abs(np.fft.rfft(pair[False][-fs:, 0]))
+        b = np.abs(np.fft.rfft(pair[True][-fs:, 0]))
+        measured = 20 * np.log10((b[120] / b[1200]) / (a[120] / a[1200]))
+        expected = filt.response(np.array([120, 1200]), fs)
+        self.assertAlmostEqual(measured, expected[0] - expected[1], delta=0.05)
+        np.testing.assert_allclose(pair[True][:, 1], pair[True][:, 0] * 0.6, atol=1e-7)

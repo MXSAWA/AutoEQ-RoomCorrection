@@ -1,0 +1,15 @@
+work/
+build/
+dist/
+outputs/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.env
+.env.*
+*.log
+*.pem
+*.key

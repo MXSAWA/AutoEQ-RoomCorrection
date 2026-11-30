@@ -1,0 +1,283 @@
+"""后台线程：测量与试听播放，避免阻塞界面。"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+import sounddevice as sd
+from PySide6.QtCore import QThread, Signal
+
+from . import apo, audio, dsp
+
+
+class MeasurementWorker(QThread):
+    progress = Signal(int)
+    sweep_started = Signal(int, int)
+    processing = Signal()
+    result_ready = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, out_idx: int, in_idx: int, params: dict, parent=None):
+        super().__init__(parent)
+        self.out_idx = out_idx
+        self.in_idx = in_idx
+        self.params = dict(params)
+        self._cancel = threading.Event()
+
+    def cancel(self):
+        self._cancel.set()
+
+    def _on_progress(self, pos: int, total: int):
+        progress = (self._sweep_index + pos / max(total, 1)) / self._sweep_count
+        self.progress.emit(int(round(100 * progress)))
+
+    def run(self):
+        try:
+            params = dict(self.params)
+            out_spec = params.get("out_spec")
+            out_idx = audio.resolve_device(out_spec, "output") if out_spec else self.out_idx
+            if out_idx is None:
+                raise RuntimeError("所选输出设备已不可用，请刷新设备列表。")
+            max_channels = sd.query_devices(out_idx)["max_output_channels"]
+            self._sweep_count = 2 if params.get("stereo") and max_channels >= 2 else 1
+            params["output_channels"] = self._sweep_count
+            responses, peaks = [], []
+            for self._sweep_index in range(self._sweep_count):
+                if self._cancel.is_set():
+                    raise audio.MeasurementCancelled()
+                params["channel"] = self._sweep_index
+                self.sweep_started.emit(self._sweep_index, self._sweep_count)
+                fs, rec, sweep = self._record_channel(params)
+                if self._cancel.is_set():
+                    raise audio.MeasurementCancelled()
+                if self._sweep_index + 1 == self._sweep_count:
+                    self.processing.emit()
+                params["samplerate"] = fs
+                f1 = min(float(params["f1"]), fs / 2 * 0.95)
+                ir = dsp.deconvolve_sweep(rec, sweep, params["f0"], f1, fs)
+                peaks.append(float(np.max(np.abs(rec))))
+                # 保留声道间相对电平。window_ir 的峰值归一化仅用于加窗，
+                # 这里恢复卷积幅度后按能量合成，避免相干叠加产生假凹陷。
+                peak = float(np.max(np.abs(ir)))
+                f, mag = dsp.magnitude_response(dsp.window_ir(ir, fs) * peak, fs)
+                responses.append(mag)
+            combined_db = 10 * np.log10(np.mean(np.square(responses), axis=0) + 1e-24)
+            db = dsp.normalize_db(f, combined_db)
+            channel_db = 20 * np.log10(np.asarray(responses) + 1e-12) - (combined_db[0] - db[0])
+            clip = max(peaks) if max(peaks) > 0.98 else min(peaks)
+            self.result_ready.emit(
+                {
+                    "fs": fs,
+                    "f": f,
+                    "raw_db": db,
+                    "channel_db": channel_db,
+                    "channel_peaks": peaks,
+                    "clip": clip,
+                    "channels": self._sweep_count,
+                    "extra_point": params.get("extra_point", False),
+                    "point_index": params.get("point_index", 0),
+                    "setup": params.get("setup"),
+                    "demo": False,
+                    "verify": bool(self.params.get("verify")),
+                    "duration": self.params.get("duration", 10.0),
+                    "f0": self.params["f0"],
+                    "f1": f1,
+                }
+            )
+        except audio.MeasurementCancelled:
+            self.error.emit("测量已取消")
+        except Exception as exc:  # noqa: BLE001 - 后台线程需要兜底并回报
+            self.error.emit(f"测量失败：{exc}")
+
+    def _record_channel(self, params):
+        for attempt in range(3):
+            if self._cancel.is_set():
+                raise audio.MeasurementCancelled()
+            try:
+                return audio.measure(
+                    self.out_idx, self.in_idx, params,
+                    progress_cb=self._on_progress, cancel_event=self._cancel,
+                )
+            except audio.MeasurementCancelled:
+                raise
+            except Exception:
+                if attempt == 2:
+                    raise
+                if self._cancel.wait(1.5):
+                    raise audio.MeasurementCancelled()
+
+
+class PlayWorker(QThread):
+    """回调式播放：支持进度查询、拖动定位、循环与指定输出设备。"""
+
+    play_done = Signal()
+    play_error = Signal(str)
+
+    def __init__(
+        self,
+        data: np.ndarray,
+        fs: float,
+        device: int | None = None,
+        start_frame: int = 0,
+        loop: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.data = np.ascontiguousarray(data, dtype=np.float32)
+        if self.data.ndim == 1:
+            self.data = self.data[:, None]
+        self.fs = float(fs)
+        self.device = device
+        self.loop = loop
+        self._lock = threading.Lock()
+        self._pos = max(0, min(int(start_frame), max(len(self.data) - 1, 0)))
+        self._stop = threading.Event()
+        self._stream = None
+        self._fade_source = None
+        self._fade_frames = max(1, int(self.fs * 0.02))
+        self._fade_remaining = 0
+
+    def switch_data(self, data):
+        """在当前位置交叉淡化切换 A/B，保留声道与播放进度。"""
+        data = np.ascontiguousarray(data, dtype=np.float32)
+        if data.ndim == 1:
+            data = data[:, None]
+        with self._lock:
+            if data.shape != self.data.shape:
+                return False
+            self._fade_source = self.data
+            self.data = data
+            self._fade_remaining = self._fade_frames
+        return True
+
+    def total(self) -> int:
+        return len(self.data)
+
+    def position(self) -> int:
+        with self._lock:
+            return self._pos
+
+    def seek(self, frame: int) -> None:
+        with self._lock:
+            self._pos = max(0, min(int(frame), max(len(self.data) - 1, 0)))
+
+    def stop(self):
+        self._stop.set()
+        stream = self._stream
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                pass
+
+    def _callback(self, outdata, frames, time_info, status):
+        outdata.fill(0)
+        if self._stop.is_set():
+            raise sd.CallbackStop
+        with self._lock:
+            data = self.data
+            total = len(data)
+            p = self._pos
+            outdata.fill(0)
+            if total == 0:
+                raise sd.CallbackStop
+            n = frames if self.loop else min(frames, total - p)
+            indices = (p + np.arange(n)) % total
+            outdata[:n] = data[indices]
+            if self._fade_source is not None:
+                alpha = np.clip((self._fade_frames - self._fade_remaining + np.arange(n) + 1) / self._fade_frames, 0, 1)[:, None]
+                outdata[:n] = self._fade_source[indices] * (1 - alpha) + outdata[:n] * alpha
+                self._fade_remaining -= n
+                if self._fade_remaining <= 0:
+                    self._fade_source = None
+            self._pos = (p + n) % total if self.loop else p + n
+            if not self.loop and self._pos >= total:
+                raise sd.CallbackStop
+
+    def run(self):
+        audio.ensure_com_initialized()
+        try:
+            self._stream = sd.OutputStream(
+                device=self.device,
+                samplerate=self.fs,
+                channels=self.data.shape[1],
+                dtype="float32",
+                blocksize=1024,
+                callback=self._callback,
+            )
+            self._stream.start()
+            while not self._stop.is_set():
+                if not self._stream.active:
+                    break
+                time.sleep(0.05)
+            for action in (self._stream.stop, self._stream.close):
+                try:
+                    action()
+                except Exception:
+                    pass
+            self._stream = None
+        except Exception as exc:  # noqa: BLE001
+            self._stop.set()
+            self.play_error.emit(str(exc))
+            return
+        self.play_done.emit()
+
+
+class PrepareWorker(QThread):
+    """后台准备播放数据：重采样到设备采样率 + 应用校正 FIR + 响度对齐。"""
+
+    ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=()):
+        super().__init__(parent)
+        self.data = np.asarray(data, dtype=np.float64)
+        self.fs_in = float(fs_in)
+        self.fs_out = float(fs_out)
+        self.h = h
+        self.filters = tuple(filters)
+
+    def run(self):
+        try:
+            self.ready.emit(dsp.prepare_audition_pair(self.data, self.fs_in, self.fs_out, self.h, self.filters))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
+class ApplyWorker(QThread):
+    """后台原子更新独立 EQ 配置，不重启音频服务。"""
+
+    done = Signal(object)
+
+    def __init__(self, graphic_line: str, preamp: float, enabled: bool = True, reload: bool = False, parent=None):
+        super().__init__(parent)
+        self.graphic_line = graphic_line
+        self.preamp = preamp
+        self.enabled = enabled
+        self.reload = reload
+
+    def run(self):
+        try:
+            result = apo.apply_correction(self.graphic_line, self.preamp, self.enabled, self.reload)
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "message": str(exc)}
+        self.done.emit(result)
+
+
+class HelperSetupWorker(QThread):
+    """一次性启用独立配置实时接入（会弹一次 UAC）。"""
+
+    done = Signal(object)
+
+    def __init__(self, config_path: str, parent=None):
+        super().__init__(parent)
+        self.config_path = config_path
+
+    def run(self):
+        try:
+            result = apo.setup_helper(self.config_path)
+        except Exception as exc:  # noqa: BLE001
+            result = {"ok": False, "message": str(exc)}
+        self.done.emit(result)

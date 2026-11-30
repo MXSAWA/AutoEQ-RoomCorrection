@@ -1,0 +1,367 @@
+"""验证精简列表、全部列表和重新启动之间保留用户选择的 MME 接口。"""
+import os
+import sys
+import unittest
+import time
+import numpy as np
+from contextlib import ExitStack
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from room_eq import audio, apo
+from room_eq.main_window import MainWindow
+from room_eq.workers import PrepareWorker
+
+
+class MemorySettings:
+    def __init__(self):
+        self.values = {}
+
+    def value(self, key, default=None):
+        return self.values.get(key, default)
+
+    def setValue(self, key, value):
+        self.values[key] = value
+
+
+class TestDeviceSelection(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_splitter_drag_restores_width_and_keeps_compact_actions_reachable(self):
+        from app import QSS, configure_font
+
+        settings = MemorySettings()
+        previous_style = self.app.styleSheet()
+        previous_font = self.app.font()
+        previous_theme = self.app.style().objectName()
+        self.addCleanup(self.app.setStyleSheet, previous_style)
+        self.addCleanup(self.app.setFont, previous_font)
+        self.addCleanup(self.app.setStyle, previous_theme)
+        self.app.setStyle("Fusion")
+        configure_font(self.app)
+        self.app.setStyleSheet(QSS)
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={"installed": False}):
+            window = MainWindow(settings=settings)
+            self.addCleanup(window.close)
+            window.show()
+            self.app.processEvents()
+            handle = window.panel_splitter.handle(1)
+            start = handle.rect().center()
+            original = window.panel_splitter.sizes()[0]
+            QTest.mousePress(handle, Qt.LeftButton, Qt.NoModifier, start)
+            QTest.mouseMove(handle, start + QPoint(100, 0))
+            QTest.mouseRelease(handle, Qt.LeftButton)
+            width = window.panel_splitter.sizes()[0]
+            self.assertGreater(width, original + 50)
+            self.assertEqual(settings.values["ui/sidebar_width"], width)
+            window.close()
+
+            reopened = MainWindow(settings=settings)
+            self.addCleanup(reopened.close)
+            reopened.show()
+            self.app.processEvents()
+            self.assertEqual(reopened.panel_splitter.sizes()[0], width)
+            reopened.resize(reopened.minimumSize())
+            reopened.btn_sweep_options.setChecked(True)
+            reopened.btn_advanced.setChecked(True)
+            reopened.panel_splitter.setSizes([0, 10000])
+            self.app.processEvents()
+            self.assertEqual(reopened.sidebar_scroll.horizontalScrollBar().maximum(), 0)
+
+            reopened.panel_splitter.setSizes([10000, 0])
+            self.app.processEvents()
+            bench = reopened.tabs.widget(0)
+            self.assertEqual(bench.horizontalScrollBar().maximum(), 0)
+            self.assertGreater(reopened.btn_work_verify.y(), reopened.btn_try_room.y())
+            bench.ensureWidgetVisible(reopened.btn_work_verify)
+            button_corner = reopened.btn_work_verify.rect().bottomRight()
+            self.assertTrue(bench.viewport().rect().contains(
+                reopened.btn_work_verify.mapTo(bench.viewport(), button_corner)
+            ))
+
+    def test_workbench_separates_microphone_position_from_sweep_channel(self):
+        devices = [{
+            "name": "Test audio", "hostapi": 0,
+            "max_output_channels": 2, "max_input_channels": 1,
+        }]
+        hosts = [{"name": "Windows WASAPI"}]
+        with patch.object(audio, "list_devices", return_value=(devices, hosts)), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value={"installed": False}), \
+             patch.object(apo, "helper_ready", return_value=False):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            first_point = {"setup": window._measurement_setup(), "channels": 2}
+            window.measurement = first_point
+            window.measure_points = [first_point]
+            window._refresh_apo_ui()
+            self.assertEqual(window.btn_work_add.text(), "测左侧测点")
+            self.assertEqual(window.point_cards[0][1].text(), "已完成")
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Ok) as prompt, \
+                 patch.object(window, "_begin_measure") as begin:
+                window.btn_work_add.click()
+                self.assertIn("向左移", prompt.call_args.args[2])
+                params = begin.call_args.args[0]
+            self.assertEqual(params["point_index"], 1)
+            window._active_measurement = params
+            window._set_measuring(True)
+            window._on_sweep_started(1, 2)
+            self.assertIn("左侧测点", window.lbl_work_activity.text())
+            self.assertIn("右声道（2/2）", window.lbl_work_activity.text())
+            self.assertEqual(window.point_cards[1][0].property("state"), "active")
+            window._on_measure_progress(73)
+            self.assertEqual(window.work_progress.value(), 73)
+            with patch.object(window, "_restore_previous_eq"):
+                window._on_measure_finished({"point_index": 1, "extra_point": True, "clip": 0.001, "channels": 2})
+            self.assertEqual(window.btn_work_add.text(), "测左侧测点")
+            window.measure_points.append({"point_index": 1})
+            window._refresh_apo_ui()
+            self.assertEqual(window.btn_work_add.text(), "测右侧测点")
+            self.assertEqual(window.point_cards[1][1].text(), "已完成")
+
+    def test_mme_selection_survives_compact_refresh_and_restart(self):
+        devices = [
+            {"name": "Speakers", "hostapi": 1, "max_output_channels": 2, "max_input_channels": 0},
+            {"name": "USB mic", "hostapi": 0, "max_output_channels": 0, "max_input_channels": 1},
+            {"name": "USB mic", "hostapi": 1, "max_output_channels": 0, "max_input_channels": 1},
+        ]
+        hosts = [{"name": "MME"}, {"name": "Windows WASAPI"}]
+        settings = MemorySettings()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(audio, "list_devices", return_value=(devices, hosts)))
+            stack.enter_context(patch.object(audio, "default_pair", return_value=(0, 2)))
+            stack.enter_context(patch.object(apo, "read_state", return_value={"installed": False}))
+            stack.enter_context(patch.object(apo, "helper_ready", return_value=False))
+            window = MainWindow(settings=settings)
+            self.addCleanup(window.close)
+            self.assertEqual(settings.values, {})  # 枚举设备不能覆盖用户偏好。
+            window.cb_in.setCurrentIndex(window.cb_in.findData(1))
+            self.assertIn("兼容 MME", window.cb_in.currentText())
+            window.chk_all_devices.setChecked(True)
+            window.chk_all_devices.setChecked(False)
+            window._refresh_devices()
+            self.assertEqual(window._sel_in(), 1)
+            reopened = MainWindow(settings=settings)
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened._sel_in(), 1)
+
+    def test_listening_defaults_preview_and_bad_measurement_gate(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={"installed": True}), \
+             patch.object(apo, "helper_ready", return_value=False), \
+             patch.object(apo, "apply_correction") as apply:
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            self.assertFalse(window.chk_auto_apply.isChecked())
+            self.assertEqual(window.slider_strength.value(), 0)
+            self.assertEqual(window.spin_high_limit.value(), 300)
+            self.assertIsNone(window.measurement)
+            self.assertEqual(window.cb_listening.currentText(), "保留低频 · 高频缓降")
+            self.assertTrue(window.btn_work_response.isEnabled())
+            window.btn_work_response.click()
+            self.assertEqual(window.tabs.tabText(window.tabs.currentIndex()), "响应与校正")
+            log_f, target = window.plot_resp.target.getData()
+            low, mid, high = np.interp(np.log10([80, 1000, 10000]), log_f, target)
+            self.assertGreater(low, 3.5)
+            self.assertAlmostEqual(mid, 0, places=3)
+            self.assertLess(high, -2)
+            eq = window.current_eq
+            self.assertEqual(eq["preamp"], 0)
+            self.assertTrue((eq["gains"][eq["centers"] <= 2000] == 0).all())
+            window.cb_listening.setCurrentIndex(4)
+            eq = window.current_eq
+            self.assertIn("GraphicEQ:", eq["text"])
+            self.assertEqual(np.interp(45, eq["centers"], eq["gains"]), 0)
+            self.assertGreater(np.interp(120, eq["centers"], eq["gains"]), 1.5)
+            self.assertLess(np.interp(10000, eq["centers"], eq["gains"]), -1.2)
+            window.slider_tilt.setValue(0)
+            window.slider_bass.setValue(0)
+            window._update_timer.stop()
+            window._recompute()
+            self.assertIsNone(window.current_eq)
+            window.slider_tilt.setValue(-7)
+            window.slider_bass.setValue(20)
+            window._update_timer.stop()
+            window._run_demo()
+            self.assertFalse(window.btn_apply.isEnabled())
+            self.assertFalse(window.btn_export.isEnabled())
+            self.assertEqual(window.btn_work_demo.text(), "退出演示")
+            eq = window.current_eq
+            self.assertLess(np.interp(10000, eq["f"], eq["corr"]), -1.2)
+            self.assertNotIn("Filter:", eq["text"])
+            window.cb_listening.setCurrentIndex(2)
+            window.slider_tone.setValue(100)
+            window._update_timer.stop()
+            window._recompute()
+            eq = window.current_eq
+            self.assertGreater(np.interp(2300, eq["f"], eq["corr"]), 3)
+            self.assertLessEqual(eq["preamp"], -3)
+            window.slider_tone.setValue(0)
+            window.slider_strength.setValue(0)
+            window._update_timer.stop()
+            window._recompute()
+            self.assertTrue((window.current_eq["corr"] == 0).all())
+            window.measurement["clip"] = 1.0
+            window._recompute()
+            self.assertFalse(window.btn_apply.isEnabled())
+            apply.assert_not_called()
+
+    def test_apply_and_verify_are_gated_to_the_current_output_and_valid_baseline(self):
+        devices = [{"name": name, "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}
+                   for name in ("Test output", "Unmounted")]
+        hosts = [{"name": "Windows WASAPI"}]
+        saved = {"text": "GraphicEQ: 20 0; 10000 -2", "preamp": 0}
+        state = {"installed": True, "attached": 1, "applied": True, "enabled": True, "eq": saved}
+        with patch.object(audio, "list_devices", return_value=(devices, hosts)), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value=state), \
+             patch.object(apo, "match_endpoint", side_effect=lambda name: {"eapo": name == "Test output"}), \
+             patch.object(apo, "helper_ready", return_value=True):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            self.assertTrue(window.btn_apply.isEnabled())
+            self.assertFalse(window.btn_work_verify.isEnabled())
+            point = {"clip": 0.2, "setup": window._measurement_setup()}
+            window.measurement = point
+            window.measure_points = [point]
+            window._refresh_apo_ui()
+            self.assertTrue(window.btn_work_verify.isEnabled())
+            with patch.object(QMessageBox, "warning"), patch.object(window, "_report_verification") as verify:
+                window._finish_verify_measure({"clip": 0.001})
+                verify.assert_not_called()
+            window.cb_out.setCurrentIndex(1)
+            self.assertFalse(window.btn_apply.isEnabled())
+            self.assertFalse(window.btn_work_verify.isEnabled())
+            self.assertTrue(window.btn_toggle.isEnabled())
+
+    def test_room_tuning_requires_three_points_and_preview_can_bypass_each_filter(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={"installed": True}), \
+             patch.object(apo, "helper_ready", return_value=True):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            window.cb_listening.setCurrentIndex(0)
+            f = np.geomspace(20, 20000, 2000)
+            measured = 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.15) ** 2)
+            point = {"f": f, "raw_db": measured, "clip": 0.3, "fs": 48000}
+            window.measurement = point
+            window.measure_points = [point] * 2
+            window._recompute()
+            self.assertFalse(window.btn_try_room.isEnabled())
+            window.measure_points.append(point)
+            window._recompute()
+            self.assertGreater(window.room_filter_table.rowCount(), 0)
+            self.assertNotIn("Filter:", window.current_eq["text"])
+            window.btn_try_room.click()
+            window._update_timer.stop()
+            window._recompute()
+            self.assertIn("Filter: ON PK", window.current_eq["text"])
+            self.assertLess(np.interp(110, f, window.current_eq["corr"]), -2)
+            item = window.room_filter_table.item(0, 0)
+            item.setCheckState(Qt.Unchecked)
+            window._update_timer.stop()
+            window._recompute()
+            self.assertNotIn("Filter:", window.current_eq["text"])
+
+    def test_auto_tune_sets_controls_from_measurements_without_system_apply(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            self.assertFalse(window.btn_auto_tune.isEnabled())
+            f = np.geomspace(20, 20000, 2400)
+            peak = 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.15) ** 2)
+            point = {"f": f, "raw_db": peak, "clip": 0.3, "fs": 48000}
+            window.measurement = point
+            window.measure_points = [point]
+            window._recompute()
+            self.assertTrue(window.btn_auto_tune.isEnabled())
+            with patch.object(window, "_run_apply") as apply:
+                window.btn_auto_tune.click()
+                self.assertEqual(window.slider_strength.value(), 0)
+                self.assertEqual(len(window.current_eq["filters"]), 0)
+                window.measure_points.extend([point, point])
+                window._recompute()
+                self.assertIsNone(window._auto_plan)
+                window.btn_auto_tune.click()
+                apply.assert_not_called()
+            self.assertEqual(window.cb_listening.currentData(), "auto")
+            self.assertEqual(window.slider_strength.value(), window._auto_plan.room_strength)
+            self.assertGreater(window.slider_strength.value(), 0)
+            self.assertLess(np.interp(110, f, window.current_eq["corr"]), -2)
+            self.assertGreater(np.interp(50, f, window.current_eq["corr"]), -1)
+            self.assertLessEqual(np.max(window.current_eq["gains"]), 0)
+            self.assertEqual(window.current_eq["preamp"], 0)
+
+    def test_frequency_views_expand_and_keep_linked_horizontal_independent_vertical_ranges(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            window.show()
+            window.tabs.setCurrentIndex(1)
+            window.resize(1280, 820)
+            self.app.processEvents()
+            sizes = [(plot.width(), plot.height()) for plot in (window.plot_resp, window.plot_corr)]
+            window.resize(1780, 1220)
+            self.app.processEvents()
+            for (old_w, old_h), plot in zip(sizes, (window.plot_resp, window.plot_corr)):
+                self.assertGreater(plot.width(), old_w + 350)
+                self.assertGreater(plot.height(), old_h + 100)
+            response_y = window.plot_resp.viewRange()[1]
+            window.plot_corr.set_axis_ranges(65, 360, -8, 3)
+            np.testing.assert_allclose(window.plot_resp.viewRange(), [[np.log10(65), np.log10(360)], response_y])
+            window.plot_resp.set_axis_ranges(50, 500, -20, 10)
+            np.testing.assert_allclose(window.plot_corr.viewRange(), [[np.log10(50), np.log10(500)], [-8, 3]])
+            start_height = window.plot_resp.height()
+            window.response_splitter.moveSplitter(window.response_splitter.sizes()[0] - 48, 1)
+            self.app.processEvents()
+            self.assertLess(window.plot_resp.height(), start_height)
+
+    def test_bass_audition_does_not_require_room_measurement(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={"installed": False}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            window._load_test_signal()
+            window.cb_listening.setCurrentIndex(1)
+            eq = window.current_eq
+            self.assertIsNone(window.measurement)
+            self.assertTrue(window.btn_play_b.isEnabled())
+            self.assertGreater(np.interp(140, eq["f"], eq["corr"]), 1.4)
+            self.assertAlmostEqual(np.interp(45, eq["f"], eq["corr"]), 0)
+
+    def test_stopped_background_preparation_does_not_autoplay(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={"installed": False}), \
+             patch.object(apo, "helper_ready", return_value=False):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            token = window._prepare_token
+            worker = PrepareWorker(np.ones((256, 2)) * 0.1, 48000, 48000, parent=window)
+            window.prepare_worker = worker
+            worker.ready.connect(lambda data: window._on_prepared("test", data, 48000, 0, False, token, 0))
+            worker.finished.connect(window._on_prepare_finished)
+            with patch.object(window, "_start_playback") as start:
+                worker.start()
+                window._stop_play()
+                deadline = time.monotonic() + 5
+                while window.prepare_worker is not None and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.assertIsNone(window.prepare_worker)
+                start.assert_not_called()
