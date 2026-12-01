@@ -43,7 +43,7 @@ class MeasurementWorker(QThread):
             max_channels = sd.query_devices(out_idx)["max_output_channels"]
             self._sweep_count = 2 if params.get("stereo") and max_channels >= 2 else 1
             params["output_channels"] = self._sweep_count
-            responses, peaks = [], []
+            responses, peaks, noise_checks = [], [], []
             for self._sweep_index in range(self._sweep_count):
                 if self._cancel.is_set():
                     raise audio.MeasurementCancelled()
@@ -56,6 +56,11 @@ class MeasurementWorker(QThread):
                     self.processing.emit()
                 params["samplerate"] = fs
                 f1 = min(float(params["f1"]), fs / 2 * 0.95)
+                lead = int(params.get("noise_preroll", 0) * fs)
+                if lead:
+                    check = dsp.sweep_snr(rec, fs, lead, len(sweep))
+                    if check is not None:
+                        noise_checks.append(check)
                 ir = dsp.deconvolve_sweep(rec, sweep, params["f0"], f1, fs)
                 peaks.append(float(np.max(np.abs(rec))))
                 # 保留声道间相对电平。window_ir 的峰值归一化仅用于加窗，
@@ -67,6 +72,9 @@ class MeasurementWorker(QThread):
             db = dsp.normalize_db(f, combined_db)
             channel_db = 20 * np.log10(np.asarray(responses) + 1e-12) - (combined_db[0] - db[0])
             clip = max(peaks) if max(peaks) > 0.98 else min(peaks)
+            snr = None
+            if len(noise_checks) == self._sweep_count:
+                snr = (noise_checks[0][0], np.min([values for _, values in noise_checks], axis=0))
             self.result_ready.emit(
                 {
                     "fs": fs,
@@ -74,9 +82,11 @@ class MeasurementWorker(QThread):
                     "raw_db": db,
                     "channel_db": channel_db,
                     "channel_peaks": peaks,
+                    "snr": snr,
                     "clip": clip,
                     "channels": self._sweep_count,
                     "extra_point": params.get("extra_point", False),
+                    "repeat_primary": params.get("repeat_primary", False),
                     "point_index": params.get("point_index", 0),
                     "setup": params.get("setup"),
                     "demo": False,
@@ -231,17 +241,20 @@ class PrepareWorker(QThread):
     ready = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=()):
+    def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=(), *, perceptual=False):
         super().__init__(parent)
         self.data = np.asarray(data, dtype=np.float64)
         self.fs_in = float(fs_in)
         self.fs_out = float(fs_out)
         self.h = h
         self.filters = tuple(filters)
+        self.perceptual = perceptual
 
     def run(self):
         try:
-            self.ready.emit(dsp.prepare_audition_pair(self.data, self.fs_in, self.fs_out, self.h, self.filters))
+            self.ready.emit(dsp.prepare_audition_pair(
+                self.data, self.fs_in, self.fs_out, self.h, self.filters, include_room=True, perceptual=self.perceptual
+            ))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))
 

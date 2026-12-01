@@ -175,14 +175,13 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertGreater(low, 2.4)
             self.assertAlmostEqual(mid, 0, places=3)
             self.assertLess(high, -2)
-            eq = window.current_eq
-            self.assertEqual(eq["preamp"], 0)
-            self.assertTrue((eq["gains"][eq["centers"] <= 2000] == 0).all())
+            self.assertIsNone(window.current_eq)
+            self.assertEqual(window.spin_tone_high.value(), 0)
             window.cb_bass_target.setCurrentIndex(2)
             self.assertEqual(window.spin_bass.value(), 1.5)
             window._update_timer.stop()
             window._recompute()
-            np.testing.assert_array_equal(window.current_eq["gains"], eq["gains"])
+            self.assertIsNone(window.current_eq)
             _, raised_target = window.plot_resp.target.getData()
             self.assertGreater(np.interp(np.log10(80), log_f, raised_target), low + 1)
             window.spin_bass.setValue(2.0)
@@ -230,6 +229,9 @@ class TestDeviceSelection(unittest.TestCase):
              patch.object(apo, "helper_ready", return_value=True):
             window = MainWindow(settings=MemorySettings())
             self.addCleanup(window.close)
+            window.spin_tone_high.setValue(-2)
+            window._update_timer.stop()
+            window._recompute()
             self.assertTrue(window.btn_apply.isEnabled())
             self.assertFalse(window.btn_work_verify.isEnabled())
             point = {"clip": 0.2, "setup": window._measurement_setup()}
@@ -326,6 +328,18 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertGreater(np.interp(50, f, window.current_eq["corr"]), -1)
             self.assertLessEqual(np.max(window.current_eq["gains"]), 0)
             self.assertEqual(window.current_eq["preamp"], 0)
+            self.assertIn("正在预览智能建议", window.lbl_sidebar_plan.text())
+            self.assertIn("非峰值低频", window.lbl_bass_outcome.text())
+            self.assertTrue(window.btn_advanced.isChecked())
+            self.assertTrue(window.btn_tone_options.isChecked())
+            window.spin_bass_fc.setValue(220)
+            window._update_timer.stop()
+            window._recompute()
+            self.assertIn("低频架转折", window.lbl_sidebar_plan.text())
+            self.assertIn("智能建议", window.spin_bass_fc.toolTip())
+            window.btn_restore_suggestion.click()
+            self.assertEqual(window.spin_bass_fc.value(), window._auto_plan.bass_fc)
+            self.assertTrue(window.btn_restore_suggestion.isHidden())
 
     def test_auto_broad_boost_reaches_configuration_and_can_be_bypassed(self):
         from room_eq import dsp
@@ -370,6 +384,29 @@ class TestDeviceSelection(unittest.TestCase):
             window._recompute()
             self.assertEqual(window.current_eq["filters"], [])
             self.assertEqual(window.current_eq["preamp"], 0)
+
+    def test_repeated_main_position_preserves_other_points_and_masks_unstable_peak(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            f = np.geomspace(20, 20000, 1600)
+            peak = 11 * np.exp(-0.5 * (np.log2(f / 110) / 0.13) ** 2)
+            point = {"f": f, "raw_db": peak, "clip": 0.3, "fs": 48000, "channels": 1, "f0": 20, "f1": 20000}
+            window.measurement = point
+            window.measure_points = [point] * 3
+            window._recompute()
+            window.btn_sidebar_auto.click()
+            self.assertTrue(window.current_eq["filters"])
+            repeated = dict(point, repeat_primary=True, raw_db=np.zeros_like(peak))
+            window._on_measure_finished(repeated)
+            self.assertEqual(len(window.measure_points), 3)
+            self.assertIs(window.measurement, point)
+            self.assertIn("主听位重复差", window.lbl_bass_outcome.text())
+            self.assertIsNone(window._auto_plan)
+            window.btn_sidebar_auto.click()
+            self.assertEqual(window.current_eq["filters"], [])
 
     def test_frequency_views_expand_and_keep_linked_horizontal_independent_vertical_ranges(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \

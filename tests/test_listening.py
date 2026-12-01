@@ -53,6 +53,18 @@ class TestSpatialTuning(unittest.TestCase):
 
 
 class TestStereoMeasurement(unittest.TestCase):
+    def test_sweep_noise_gate_distinguishes_quiet_and_noisy_bands(self):
+        fs = 48000
+        lead = int(fs * 0.75)
+        sweep = dsp.exponential_sweep(fs, 20, 20000, duration=5)
+        time = np.arange(lead + len(sweep)) / fs
+        noise = 0.06 * np.sin(2 * np.pi * 160 * time)
+        noise += 0.0005 * np.random.default_rng(42).normal(size=len(noise))
+        recording = np.pad(sweep, (lead, 0)) * 0.2 + noise
+        centers, snr = dsp.sweep_snr(recording, fs, lead, len(sweep))
+        self.assertLess(np.interp(160, centers, snr), 14)
+        self.assertGreater(np.interp(1000, centers, snr), 25)
+
     def test_separate_sweeps_keep_sample_rate_and_check_both_input_levels(self):
         fs = 16000
         sweep = dsp.exponential_sweep(fs, 40, 5000, duration=0.3)

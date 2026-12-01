@@ -76,6 +76,7 @@ class TestWorkflows(unittest.TestCase):
             _auto_tune=Mock(return_value=True),
             _system_apply_issue=Mock(return_value=""), _update_apo_status=Mock(),
             measurement=point, measure_points=[point], _apo_state={"attached": 1},
+            current_eq={"filters": [], "gains": [0, -1]},
             _run_apply=Mock(return_value=True), _restore_previous_eq=Mock(), statusBar=Mock(return_value=Mock()),
             _restore_eq={"text": "previous"},
         )

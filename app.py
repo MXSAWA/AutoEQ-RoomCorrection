@@ -100,6 +100,8 @@ QPushButton#eqToggle { color: #b6e9e9; border-color: #417080; background: #142d3
 QPushButton#eqToggle:disabled { color: #788ea5; border-color: #293b51; background: #17263a; }
 QPushButton[disclosure="true"] { text-align: left; background: #101c2d; color: #aec6dc; border-color: #283d56; }
 QPushButton[disclosure="true"]:hover, QPushButton[disclosure="true"]:focus { border-color: #65ead2; }
+QDoubleSpinBox[tuningEdited="true"], QComboBox[tuningEdited="true"] { border-color: #d4a462; }
+QSlider[tuningEdited="true"]::handle:horizontal { background: #d4a462; }
 QComboBox, QSpinBox, QDoubleSpinBox { background: #0d192b; border: 1px solid #304962;
     border-radius: 7px; padding: 5px 8px; selection-background-color: #255366; }
 QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: #65ead2; }

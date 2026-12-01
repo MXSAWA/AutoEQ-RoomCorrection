@@ -237,9 +237,10 @@ def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_ev
     tail = float(params.get("tail", 1.5))
 
     sweep = dsp.exponential_sweep(fs, f0, f1, duration, amplitude)
-    total = len(sweep) + int(tail * fs)
+    lead = int(params.get("noise_preroll", 0) * fs)
+    total = lead + len(sweep) + int(tail * fs)
     out_buf = np.zeros(total, dtype=np.float32)
-    out_buf[: len(sweep)] = sweep
+    out_buf[lead : lead + len(sweep)] = sweep
     rec = np.zeros(total, dtype=np.float32)
     out_pos = {"pos": 0}
     in_pos = {"pos": 0}

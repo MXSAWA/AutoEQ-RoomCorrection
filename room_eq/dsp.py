@@ -143,16 +143,42 @@ def normalize_db(f: np.ndarray, db: np.ndarray, f_lo: float = 100.0, f_hi: float
     return db - ref
 
 
+def sweep_snr(rec, fs, lead, sweep_samples):
+    """Estimate per-third-octave SNR from the silent lead and the sweep recording."""
+    from scipy.signal import welch
+
+    noise = rec[int(0.15 * fs) : lead - int(0.08 * fs)]
+    signal = rec[lead : lead + sweep_samples]
+    if len(noise) < fs * 0.25 or len(signal) < len(noise):
+        return None
+    size = min(len(noise), int(0.5 * fs))
+    freq, noise_power = welch(noise, fs, nperseg=size)
+    _, signal_power = welch(signal, fs, nperseg=size)
+    centers = 20 * 2 ** (np.arange(31) / 3)
+    centers = centers[centers < fs / 2]
+    ratios = []
+    for center in centers:
+        bins = (freq >= center / 2 ** (1 / 6)) & (freq < center * 2 ** (1 / 6))
+        noise_band = noise_power[bins].sum()
+        excess = max(signal_power[bins].sum() - noise_band, 1e-24)
+        ratios.append(10 * np.log10(excess / max(noise_band, 1e-24)))
+    return centers, np.asarray(ratios)
+
+
 def target_curve_db(
     f: np.ndarray,
     tilt_db_per_oct: float = 0.0,
     bass_boost_db: float = 0.0,
     bass_fc: float = 150.0,
     ref_freq: float = 1000.0,
+    treble_start_hz: float | None = None,
 ) -> np.ndarray:
     """目标曲线：可选整体倾斜（dB/oct）和低频补偿（低架式）。"""
     f = np.asarray(f, dtype=np.float64)
-    out = tilt_db_per_oct * np.log2(np.maximum(f, 1e-6) / ref_freq)
+    safe = np.maximum(f, 1e-6)
+    treble_start = ref_freq if treble_start_hz is None else max(ref_freq, treble_start_hz)
+    octaves = np.minimum(0, np.log2(safe / ref_freq)) + np.maximum(0, np.log2(safe / treble_start))
+    out = tilt_db_per_oct * octaves
     if bass_boost_db:
         shelf = 1.0 / (1.0 + (f / bass_fc) ** 2)
         reference = 1.0 / (1.0 + (ref_freq / bass_fc) ** 2)
@@ -275,17 +301,22 @@ def spatial_room_response(responses):
     return typical, lower, upper
 
 
-def room_target_db(f, measured_db, tilt, bass, low_limit):
+def room_target_db(f, measured_db, tilt, bass, low_limit, *, bass_fc=150, treble_start_hz=1000, trusted=None):
     """从低频的宽带抬升估计房间增益，尽量避开单一共振峰。"""
     f = np.asarray(f)
-    target = target_curve_db(f, tilt, bass)
+    target = target_curve_db(f, tilt, bass, bass_fc=bass_fc, treble_start_hz=treble_start_hz)
     lo = max(60.0, low_limit * 1.4)
     if lo >= 220 or f[-1] < 220:
         return target
     grid = np.geomspace(lo, 220, 64)
+    if trusted is not None:
+        grid = grid[np.interp(grid, f, trusted) > 0.999]
+        if len(grid) < 32:
+            return target
     observed = np.interp(grid, f, measured_db - target)
     room_gain = float(np.clip(np.quantile(observed * (1 + (grid / 180) ** 2), 0.35), 0, 4))
-    return target + room_gain / (1 + (f / 180) ** 2)
+    room_shelf = 1 / (1 + (f / 180) ** 2) - 1 / (1 + (1000 / 180) ** 2)
+    return target + room_gain * room_shelf
 
 
 def tone_adjustment_db(f, bass_db, presence_db, treble_db, f_lo, f_hi):
@@ -315,19 +346,49 @@ def target_tone_db(f, tilt, bass, f_lo, f_hi):
     return np.clip(contour, -4.5, 4.5) * low_fade * high_fade
 
 
-def bass_extension_hz(f, measured_db, protected_hz):
+def bass_extension_hz(f, measured_db, protected_hz, trusted=None):
     """从宽带响应寻找连续有输出的低频区域，避开窄峰。"""
     grid = np.geomspace(max(20.0, protected_hz), 200, 64)
     values = np.interp(grid, f, measured_db)
-    reference = np.median(np.interp(np.geomspace(140, 260, 32), f, measured_db))
-    present = values >= reference - 9
+    reference_grid = np.geomspace(140, 260, 32)
+    reliable = np.ones_like(grid, dtype=bool)
+    if trusted is not None:
+        reliable = np.interp(grid, f, trusted) > 0.999
+        reference_grid = reference_grid[np.interp(reference_grid, f, trusted) > 0.999]
+        if len(reference_grid) < 16:
+            return 200.0
+    reference = np.median(np.interp(reference_grid, f, measured_db))
+    present = reliable & (values >= reference - 9)
     for i in range(len(grid) - 5):
         if all(present[i:i + 6]) and present[i:].mean() >= 0.7:
             return float(grid[i])
     return 200.0
 
 
-def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=()):
+def programme_loudness_power(data, fs):
+    """Gated BS.1770 power for mono or stereo music at a common analysis rate."""
+    from math import gcd
+    from scipy.signal import resample_poly, sosfilt
+
+    if len(data) < 0.4 * fs:
+        return None
+    ratio = gcd(int(fs), 48000)
+    source = data if fs == 48000 else resample_poly(data, 48000 // ratio, int(fs) // ratio, axis=0)
+    k_weight = [
+        [1.53512485958697, -2.69169618940638, 1.19839281085285, 1, -1.69065929318241, 0.73248077421585],
+        [1, -2, 1, 1, -1.99004745483398, 0.99007225036621],
+    ]
+    filtered = sosfilt(k_weight, source, axis=0).reshape(len(source), -1)
+    cumulative = np.r_[0.0, np.cumsum(np.einsum("ij,ij->i", filtered, filtered))]
+    start = np.arange(0, len(source) - 19200 + 1, 4800)
+    blocks = (cumulative[start + 19200] - cumulative[start]) / 19200
+    blocks = blocks[blocks >= 10 ** ((-70 + 0.691) / 10)]
+    if not len(blocks):
+        return None
+    return float(np.mean(blocks[blocks >= 0.1 * np.mean(blocks)]))
+
+
+def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_room=False, perceptual=False):
     """保留声道、补偿 FIR 延迟，并对 A/B 使用相同的峰值余量。"""
     a = np.asarray(resample_fft(data, fs_in, fs_out), dtype=float)
     if a.size == 0 or not np.all(np.isfinite(a)):
@@ -335,21 +396,27 @@ def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=()):
     if filters:
         from .tuning import filter_audio
 
-        b = filter_audio(a, filters, fs_out)
+        room = filter_audio(a, filters, fs_out)
     else:
-        b = a.copy()
+        room = a
+    b = room
     if h is not None:
         delay = (len(h) - 1) // 2
         padding = ((0, delay + 1),) + ((0, 0),) * (a.ndim - 1)
         b = apply_fir(np.pad(b, padding), h)[delay:delay + len(a)]
-    rms_a, rms_b = np.sqrt(np.mean(a * a)), np.sqrt(np.mean(b * b))
-    if rms_a > 1e-12:
-        a = a * (0.12 / rms_a)
-    if rms_b > 1e-12:
-        b = b * (0.12 / rms_b)
-    peak = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))))
+    signals = {False: a, True: b}
+    if include_room and filters:
+        signals["room"] = room
+    powers = {mode: programme_loudness_power(samples, fs_out) for mode, samples in signals.items()} if perceptual else {}
+    loudness_match = bool(powers) and all(power is not None for power in powers.values())
+    for mode, samples in signals.items():
+        rms = np.sqrt(powers[mode]) if loudness_match else np.sqrt(np.mean(samples * samples))
+        if rms > 1e-12:
+            target = 10 ** ((-20 + 0.691) / 20) if loudness_match else 0.12
+            signals[mode] = samples * (target / rms)
+    peak = max(float(np.max(np.abs(samples))) for samples in signals.values())
     common_gain = min(1.0, 0.95 / peak) if peak > 0 else 1.0
-    return {False: (a * common_gain).astype(np.float32), True: (b * common_gain).astype(np.float32)}
+    return {mode: (samples * common_gain).astype(np.float32) for mode, samples in signals.items()}
 
 
 def graphic_points(

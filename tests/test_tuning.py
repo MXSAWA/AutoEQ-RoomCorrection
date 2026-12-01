@@ -9,6 +9,28 @@ from room_eq import dsp, tuning
 
 
 class TestParametricCalibration(unittest.TestCase):
+    def test_layered_music_audition_matches_loudness_and_keeps_same_position(self):
+        fs = 48000
+        t = np.arange(fs) / fs
+        signal = np.column_stack([0.3 * np.sin(2 * np.pi * 75 * t) + 0.2 * np.sin(2 * np.pi * 1900 * t)] * 2)
+        filters = [tuning.PeakFilter(75, -6, 2)]
+        variants = dsp.prepare_audition_pair(signal, fs, fs, h=np.array([0.5, 0, 0.5]), filters=filters,
+                                             include_room=True, perceptual=True)
+        self.assertEqual(set(variants), {False, "room", True})
+        self.assertTrue(all(samples.shape == signal.shape for samples in variants.values()))
+        powers = [dsp.programme_loudness_power(samples, fs) for samples in variants.values()]
+        np.testing.assert_allclose(powers, powers[0], rtol=0.002)
+        self.assertGreater(np.linalg.norm(variants[True] - variants["room"]), 0.1)
+
+    def test_rejects_untrusted_frequency_bands(self):
+        f = np.geomspace(20, 20000, 1600)
+        peak = 11 * np.exp(-0.5 * (np.log2(f / 110) / 0.13) ** 2)
+        target = np.zeros_like(peak)
+        positions = [peak] * 3
+        trust = (f < 90) | (f > 135)
+        self.assertTrue(tuning.fit_room_filters(f, positions, target, 40, 300))
+        self.assertEqual(tuning.fit_room_filters(f, positions, target, 40, 300, trusted=trust), [])
+
     def setUp(self):
         self.f = np.geomspace(20, 20000, 2000)
 

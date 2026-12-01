@@ -90,10 +90,13 @@ class MainWindow(QMainWindow):
         self._prepare_token = 0
         self.mic_calibration = None
         self.measure_points = []
+        self._repeat_measurement = None
+        self._position_traces = ()
         self._room_filters = []
         self._disabled_room_filters = set()
         self._auto_plan = None
         self._auto_source = None
+        self._tuning_hints = {}
         self._seeking = False
         self.audition_source = None
         self.apply_worker = None
@@ -283,16 +286,22 @@ class MainWindow(QMainWindow):
         self.lbl_meas_status.setWordWrap(True)
         self.lbl_meas_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_meas_status.setText("主听位和后续测点请使用相同的扫频设置。")
+        self.btn_repeat_main = QPushButton("检查主听位重复性")
+        self.btn_repeat_main.clicked.connect(lambda: self._start_measure(repeat_primary=True))
 
         target_box = self._group("目标曲线", grid=True)
         left_layout.addWidget(target_box)
         tg = target_box.layout()
-        self.spin_tilt, self.spin_bass = self._numeric_controls(tg, (
+        self.spin_tilt, self.spin_bass, self.spin_bass_fc, self.spin_treble_start = self._numeric_controls(tg, (
             ("目标斜率", -1.5, 1.5, -0.7, 0.1, " dB/oct",
              "以 1 kHz 为参考。负值让曲线从低频向高频下降。"),
             ("低频目标偏移", 0, 6, 0, 0.1, " dB",
              "在估算的实测低频基线上增加目标电平。调整结果可在 EQ 增益图查看。"),
+            ("低频架转折", 60, 300, 150, 5, " Hz", "控制低频目标偏移从哪个频段开始过渡。"),
+            ("高频下降起点", 1000, 6000, 1000, 100, " Hz", "1 kHz 到该频率之间保留平缓目标，之后按目标斜率下降。"),
         ))
+        for control in (self.spin_bass_fc, self.spin_treble_start):
+            control.setDecimals(0)
         self.cb_bass_target = QComboBox()
         self.cb_bass_target.setAccessibleName("低频目标预设")
         for label, offset in (("自定义", None), ("保留实测低频", 0.0), ("低频微抬", 1.5)):
@@ -300,8 +309,30 @@ class MainWindow(QMainWindow):
         self.cb_bass_target.setCurrentIndex(1)
         self.cb_bass_target.currentIndexChanged.connect(self._apply_bass_target_preset)
         self.spin_bass.valueChanged.connect(self._sync_bass_target_preset)
-        tg.addWidget(QLabel("低频目标预设"), 2, 0)
-        tg.addWidget(self.cb_bass_target, 2, 1)
+        tg.addWidget(QLabel("低频目标预设"), 4, 0)
+        tg.addWidget(self.cb_bass_target, 4, 1)
+
+        plan_box = self._group("调音方案")
+        left_layout.insertWidget(1, plan_box)
+        pg = plan_box.layout()
+        self.btn_sidebar_auto = QPushButton("一键智能调音")
+        self.btn_sidebar_auto.setObjectName("primary")
+        self.btn_sidebar_auto.clicked.connect(self._auto_tune)
+        pg.addWidget(self.btn_sidebar_auto)
+        self.lbl_sidebar_plan = QLabel()
+        self.lbl_sidebar_plan.setObjectName("hint")
+        self.lbl_sidebar_plan.setWordWrap(True)
+        self.lbl_sidebar_plan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        pg.addWidget(self.lbl_sidebar_plan)
+        self.btn_restore_suggestion = QPushButton("恢复智能建议")
+        self.btn_restore_suggestion.clicked.connect(self._restore_suggestion)
+        self.btn_restore_suggestion.hide()
+        pg.addWidget(self.btn_restore_suggestion)
+        self.lbl_bass_outcome = QLabel()
+        self.lbl_bass_outcome.setObjectName("hint")
+        self.lbl_bass_outcome.setWordWrap(True)
+        self.lbl_bass_outcome.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        pg.addWidget(self.lbl_bass_outcome)
 
         self.btn_advanced = QPushButton("房间校正  ＋")
         self.btn_advanced.setCheckable(True)
@@ -311,13 +342,12 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(box_eq)
         box_eq.hide()
         self.btn_advanced.toggled.connect(box_eq.setVisible)
-        self.btn_advanced.toggled.connect(
-            lambda opened: self.btn_advanced.setText("房间校正  −" if opened else "房间校正  ＋")
-        )
+        self.btn_advanced.toggled.connect(self._update_tuning_panel)
         eg = box_eq.layout()
         limits = QGridLayout()
         eg.addLayout(limits)
-        self.spin_low_limit, self.spin_high_limit, self.spin_maxcut, self.spin_maxboost = self._numeric_controls(limits, (
+        (self.spin_low_limit, self.spin_high_limit, self.spin_maxcut,
+         self.spin_maxboost, self.spin_filter_count) = self._numeric_controls(limits, (
             ("校正起点", 20, 200, 40, 5, " Hz",
              "限制滤波器中心频率的搜索起点。滤波器在此频率外会逐渐归零。"),
             ("校正终点", 100, 500, 300, 10, " Hz",
@@ -326,8 +356,9 @@ class MainWindow(QMainWindow):
              "允许单段房间滤波器达到的最大衰减，填 0 dB 则禁用衰减。"),
             ("单段最大提升", 0, tuning.room_boost_limit(False), 0, 0.1, " dB",
              "允许对多点共同的宽带不足做有限补偿。填 0 dB 则禁用房间正增益。"),
+            ("最多滤波段数", 0, 8, 5, 1, "", "自动房间 PEQ 的段数上限。填 0 则关闭房间滤波。"),
         ))
-        for control in (self.spin_low_limit, self.spin_high_limit):
+        for control in (self.spin_low_limit, self.spin_high_limit, self.spin_filter_count):
             control.setDecimals(0)
         self.spin_low_limit.valueChanged.connect(lambda value: self.spin_high_limit.setMinimum(max(100, value * 2)))
         strength_row = QHBoxLayout()
@@ -344,6 +375,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(QLabel("平滑度"))
         self.cb_smooth = QComboBox()
+        self.cb_smooth.setAccessibleName("测量平滑")
         for text, val in (("1/3 倍频程", 3), ("1/6 倍频程", 6), ("1/12 倍频程", 12)):
             self.cb_smooth.addItem(text, val)
         self.cb_smooth.setCurrentIndex(1)
@@ -373,14 +405,12 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(tone_box)
         tone_box.hide()
         self.btn_tone_options.toggled.connect(tone_box.setVisible)
-        self.btn_tone_options.toggled.connect(
-            lambda opened: self.btn_tone_options.setText("宽带 EQ  −" if opened else "宽带 EQ  ＋")
-        )
+        self.btn_tone_options.toggled.connect(self._update_tuning_panel)
         wg = tone_box.layout()
         self.spin_tone_low, self.spin_tone_high = self._numeric_controls(wg, (
             ("低频增益", -6, 6, 0, 0.1, " dB",
              "宽带低频回放增益。提升会在保护频率及实测低频截止附近逐渐退出。"),
-            ("高频增益", -6, 3, -2, 0.1, " dB", "宽带高频回放增益，主要影响约 6.5 kHz 以上。"),
+            ("高频增益", -6, 3, 0, 0.1, " dB", "宽带高频回放增益，主要影响约 6.5 kHz 以上。"),
         ))
         self.cb_points = QComboBox()
         self.cb_points.setAccessibleName("宽带 EQ 采样点数")
@@ -393,6 +423,7 @@ class MainWindow(QMainWindow):
 
         left_layout.addWidget(self.btn_sweep_options)
         left_layout.addWidget(box_meas)
+        pg.insertWidget(1, self.btn_repeat_main)
         left_layout.addWidget(self.lbl_meas_status)
 
         # ---- 系统 EQ ----
@@ -482,6 +513,11 @@ class MainWindow(QMainWindow):
         resp_bar.addWidget(self.btn_save_ref)
         resp_bar.addWidget(self.btn_clear_ref)
         resp_bar.addWidget(self.lbl_ref, 1)
+        self.chk_plot_positions = QCheckBox("各测点")
+        self.chk_plot_positions.setToolTip("显示每个听音位置的平滑频响。")
+        self.chk_plot_positions.setEnabled(False)
+        self.chk_plot_positions.toggled.connect(self._update_position_traces)
+        resp_bar.addWidget(self.chk_plot_positions)
         resp_layout.addLayout(resp_bar)
         plot_hint = QLabel("移动鼠标读数 · 右键设置坐标范围 · 拖动分隔线调整图表高度")
         plot_hint.setObjectName("hint")
@@ -630,7 +666,12 @@ class MainWindow(QMainWindow):
         self.btn_play_a.setCheckable(True)
         self.btn_play_a.setMinimumHeight(47)
         self.btn_play_a.clicked.connect(lambda: self._play(False))
-        self.btn_play_b = QPushButton("B   校正后")
+        self.btn_play_room = QPushButton("仅房间校正")
+        self.btn_play_room.setCheckable(True)
+        self.btn_play_room.clicked.connect(lambda: self._play("room"))
+        self.btn_play_room.setToolTip("只试听房间 PEQ，便于比较宽带 EQ 对低频和高频的影响。")
+        self.btn_play_room.setMinimumHeight(47)
+        self.btn_play_b = QPushButton("B   完整方案")
         self.btn_play_b.setCheckable(True)
         self.btn_play_b.setMinimumHeight(47)
         self.btn_play_b.clicked.connect(lambda: self._play(True))
@@ -638,9 +679,11 @@ class MainWindow(QMainWindow):
         self.btn_stop.clicked.connect(self._stop_play)
         self.chk_loop = QCheckBox("循环")
         self.btn_play_a.setEnabled(False)
+        self.btn_play_room.setEnabled(False)
         self.btn_play_b.setEnabled(False)
         self.btn_stop.setEnabled(False)
         row.addWidget(self.btn_play_a, 1)
+        row.addWidget(self.btn_play_room, 1)
         row.addWidget(self.btn_play_b, 1)
         row.addWidget(self.btn_stop)
         row.addWidget(self.chk_loop)
@@ -651,7 +694,7 @@ class MainWindow(QMainWindow):
         self.btn_audition_bypass_system.hide()
         ab_layout.addWidget(self.btn_audition_bypass_system, 0, Qt.AlignLeft)
         self.lbl_audition_hint = QLabel(
-            "播放中可切换 A / B。两者匹配平均电平，A 旁路 AutoEQ，B 使用当前预览。"
+            "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
         )
         self.lbl_audition_hint.setObjectName("hint")
         self.lbl_audition_hint.setWordWrap(True)
@@ -989,7 +1032,7 @@ class MainWindow(QMainWindow):
     def _update_measurement_guide(self):
         completed = len(self.measure_points)
         active = self._active_measurement
-        verifying = bool(active and active.get("verify"))
+        verifying = bool(active and (active.get("verify") or active.get("repeat_primary")))
         current = active["point_index"] if active else None
         # A new main-seat sweep starts a new set upon completion.
         visible_completed = 0 if current == 0 and not verifying else completed
@@ -1070,7 +1113,7 @@ class MainWindow(QMainWindow):
             self.slider_level.value(), self.chk_stereo_measure.isChecked(),
         )
 
-    def _start_measure(self, extra_point=False):
+    def _start_measure(self, extra_point=False, *, repeat_primary=False):
         self._update_apo_status()
         if self._measuring or self._eq_busy or self._restore_eq is not None:
             return
@@ -1082,6 +1125,9 @@ class MainWindow(QMainWindow):
             return
         setup = self._measurement_setup()
         point_index = 0
+        if repeat_primary and (not self.measure_points or self.measurement.get("setup") != setup):
+            self.statusBar().showMessage("请先在当前设备和扫频设置下完成主听位测量。", 5000)
+            return
         if extra_point:
             if not self.measure_points or self.measurement.get("setup") != setup:
                 QMessageBox.information(self, "请重新测量", "设备或扫频设置已变更，请先在主听音位开始一组新测量。")
@@ -1098,7 +1144,9 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(
             self, f"准备测量 · {label}",
             f"{placement}\n{preparation}\n扫频结束前请保持麦克风不动。"
-            + ("\n开始这次测量后，将建立一组新的测点。" if self.measure_points and not extra_point else ""),
+            + ("\n保持首次主听位的摆位和音量。本次用于检查重复性。"
+               if repeat_primary else "\n开始这次测量后，将建立一组新的测点。"
+               if self.measure_points and not extra_point else ""),
             QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
         ) != QMessageBox.Ok:
             return
@@ -1116,6 +1164,7 @@ class MainWindow(QMainWindow):
             "tail": 1.5,
             "stereo": self.chk_stereo_measure.isChecked(),
             "extra_point": extra_point,
+            "repeat_primary": repeat_primary,
             "point_index": point_index,
             "setup": setup,
         }
@@ -1132,6 +1181,7 @@ class MainWindow(QMainWindow):
         self._begin_measure(params)
 
     def _begin_measure(self, params: dict):
+        params = {**params, "noise_preroll": 0.75}
         self._measure_pending = False
         self._active_measurement = params
         self._set_measuring(True)
@@ -1243,6 +1293,9 @@ class MainWindow(QMainWindow):
         if result.get("verify"):
             self._finish_verify_measure(result)
             return
+        if result.get("repeat_primary"):
+            self._finish_repeat_measure(result)
+            return
         self.verify_curve = None
         self.plot_resp.set_verify(None, None)
         problem = self._recording_issue(result)
@@ -1260,6 +1313,7 @@ class MainWindow(QMainWindow):
             self.measure_points.append(result)
         else:
             self.measurement = result
+            self._repeat_measurement = None
             self.measure_points = [result] if valid else []
             self._disabled_room_filters.clear()
         should_try = valid and len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
@@ -1278,6 +1332,7 @@ class MainWindow(QMainWindow):
             self._update_apo_status()
         auto = (
             generated
+            and bool(self.current_eq["filters"] or np.any(self.current_eq["gains"]))
             and self._apo_state.get("attached") == 1
             and not self._system_apply_issue()
         )
@@ -1287,6 +1342,21 @@ class MainWindow(QMainWindow):
             if self._run_apply(enabled=True, auto=True, restore_on_failure=True):
                 return
         self.statusBar().showMessage("测量完成" if valid else "测量未通过")
+        self._restore_previous_eq()
+
+    def _finish_repeat_measure(self, result):
+        issue = self._recording_issue(result)
+        if not issue and (result.get("fs"), result.get("channels"), result.get("setup")) != (
+            self.measurement.get("fs"), self.measurement.get("channels"), self.measurement.get("setup")
+        ):
+            issue = "原位复测的采样率、声道或测量设置与主听位不同。"
+        if not issue:
+            self._repeat_measurement = result
+            self._recompute()
+        message = issue or "主听位重复性已更新。可重新生成智能建议。"
+        self.lbl_meas_status.setText(message)
+        self.lbl_work_activity.setText(message)
+        self.statusBar().showMessage(message, 5000)
         self._restore_previous_eq()
 
     @staticmethod
@@ -1390,6 +1460,7 @@ class MainWindow(QMainWindow):
             self._clear_ref()
             self._clear_verification()
             self.measure_points = []
+            self._repeat_measurement = None
             self._disabled_room_filters.clear()
             self.measurement = {
                 "fs": fs,
@@ -1432,6 +1503,40 @@ class MainWindow(QMainWindow):
             high = min(high, self.mic_calibration["f"][-1])
         return low, high
 
+    def _measurement_evidence(self, f):
+        """Return usable frequency bins and a short report for the current measurement set."""
+        points = self.measure_points or [self.measurement]
+        low, high = self._measured_band()
+        bins = (f >= low) & (f <= high)
+        has_noise = any(point.get("snr") is not None for point in points)
+        trusted = np.ones_like(f, dtype=bool)
+        for point in points:
+            trusted &= tuning.trusted_bins(f, point.get("snr"), point.get("f0", 20), point.get("f1", 20000))
+        report = []
+        if has_noise and bins.any():
+            bands = np.geomspace(max(20, low), high, 96)
+            coverage = np.mean(np.interp(bands, f, trusted) > 0.999)
+            report.append(f"底噪检查 · {coverage:.0%} 有效频带通过")
+        repeat = self._repeat_measurement
+        if repeat is not None and self.measure_points:
+            base = self.measurement
+            base_db = np.atleast_2d(base.get("channel_db", base["raw_db"]))
+            repeat_db = np.atleast_2d(repeat.get("channel_db", repeat["raw_db"]))
+            changes = []
+            for original, repeated in zip(base_db, repeat_db, strict=True):
+                first = dsp.smooth_db(f, 10 ** (original / 20), 6)
+                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), 6)
+                changes.append(dsp.normalize_log_db(f, first) -
+                               dsp.normalize_log_db(f, np.interp(f, repeat["f"], second)))
+            delta = np.max(np.abs(changes), axis=0)
+            trusted &= tuning.trusted_bins(f, repeat.get("snr"), repeat["f0"], repeat["f1"])
+            band = np.geomspace(max(40, low), min(10000, high), 96)
+            if band[-1] > band[0]:
+                rms = np.sqrt(np.mean(np.interp(band, f, delta) ** 2))
+                report.append(f"主听位重复差 {rms:.1f} dB RMS")
+            trusted &= delta <= 2
+        return (trusted if has_noise or repeat is not None else None), " · ".join(report)
+
     def _spatial_responses(self, fraction, include_channels=False):
         def responses(freq, db):
             raw = dsp.apply_mic_calibration(freq, db, self.mic_calibration)
@@ -1462,43 +1567,103 @@ class MainWindow(QMainWindow):
             return False
         m = self.measurement
         _, spatial, channel_checks = self._spatial_responses(6, include_channels=True)
+        trusted, _ = self._measurement_evidence(m["f"])
         plan = tuning.plan_auto_tune(m["f"], spatial, *self._measured_band(),
                                     m.get("fs", 48000), calibrated=self.mic_calibration is not None,
-                                    channel_checks=channel_checks)
+                                    channel_checks=channel_checks, trusted=trusted)
         self._auto_plan = plan
-        self._auto_source = (m, len(self.measure_points), self.mic_calibration)
+        self._auto_source = (m, len(self.measure_points), self.mic_calibration, self._repeat_measurement)
+        self.btn_advanced.setChecked(True)
+        self.btn_tone_options.setChecked(True)
+        self._restore_suggestion()
+        self.statusBar().showMessage("建议已填入左侧。可修改参数，或进入 A/B 试听。", 6000)
+        return True
+
+    def _tuning_controls(self):
+        return (
+            self.spin_tilt, self.spin_bass, self.spin_bass_fc, self.spin_treble_start,
+            self.spin_low_limit, self.spin_high_limit, self.spin_maxcut, self.spin_maxboost,
+            self.spin_filter_count, self.slider_strength, self.cb_smooth,
+            self.spin_tone_low, self.spin_tone_high, self.cb_points,
+        )
+
+    def _suggested_values(self):
+        plan = self._auto_plan
+        return (
+            plan.tilt, plan.bass, plan.bass_fc, plan.treble_start_hz,
+            plan.low_hz, plan.high_hz, -plan.max_cut, plan.max_boost,
+            plan.max_filters, plan.room_strength, plan.smooth_fraction,
+            0, plan.treble, plan.graphic_points,
+        )
+
+    def _restore_suggestion(self):
+        self._expire_auto_plan()
+        if self._auto_plan is None:
+            return
         self._disabled_room_filters.clear()
-        controls = (self.cb_bass_target, self.slider_strength, self.spin_tone_low, self.spin_tone_high,
-                    self.cb_smooth, self.cb_points, self.spin_tilt, self.spin_bass,
-                    self.spin_low_limit, self.spin_high_limit, self.spin_maxcut, self.spin_maxboost)
+        controls = self._tuning_controls()
         with ExitStack() as stack:
-            for control in controls:
+            for control in (*controls, self.cb_bass_target):
                 stack.enter_context(QSignalBlocker(control))
             self.cb_bass_target.setCurrentIndex(0)
-            self.slider_strength.setValue(plan.room_strength)
-            self.spin_tone_low.setValue(0)
-            self.spin_tone_high.setValue(plan.treble)
-            self.cb_smooth.setCurrentIndex(self.cb_smooth.findData(6))
-            self.cb_points.setCurrentIndex(self.cb_points.findData(61))
-            self.spin_tilt.setValue(plan.tilt)
-            self.spin_bass.setValue(plan.bass)
-            self.spin_low_limit.setValue(plan.low_hz)
-            self.spin_high_limit.setMinimum(max(100, 2 * plan.low_hz))
-            self.spin_high_limit.setValue(plan.high_hz)
-            self.spin_maxcut.setValue(-plan.max_cut)
-            self.spin_maxboost.setValue(self.spin_maxboost.maximum() if len(spatial) >= 3 else 0)
-        self.lbl_strength.setText(f"{plan.room_strength}%")
+            self.spin_high_limit.setMinimum(max(100, 2 * self._auto_plan.low_hz))
+            for control, value in zip(controls, self._suggested_values(), strict=True):
+                if isinstance(control, QComboBox):
+                    control.setCurrentIndex(control.findData(value))
+                else:
+                    control.setValue(value)
+        self.lbl_strength.setText(f"{self.slider_strength.value()}%")
         self._update_timer.stop()
         self._recompute()
-        self.statusBar().showMessage("智能方案已生成，可查看响应与校正，或进入 A/B 试听。", 6000)
-        return True
+
+    def _update_tuning_panel(self, *_):
+        room = f"房间校正 · {self.spin_low_limit.value():g}–{self.spin_high_limit.value():g} Hz"
+        self.btn_advanced.setText(room + ("  −" if self.btn_advanced.isChecked() else "  ＋"))
+        tone = f"宽带 EQ · 低 {self.spin_tone_low.value():+.1f} / 高 {self.spin_tone_high.value():+.1f} dB"
+        self.btn_tone_options.setText(tone + ("  −" if self.btn_tone_options.isChecked() else "  ＋"))
+        controls = self._tuning_controls()
+        suggested = self._suggested_values() if self._auto_plan else (None,) * len(controls)
+        changes = []
+        for control, value in zip(controls, suggested, strict=True):
+            hint = self._tuning_hints.setdefault(control, control.toolTip())
+            text = hint
+            changed = False
+            if value is not None:
+                if isinstance(control, QComboBox):
+                    changed = control.currentData() != value
+                    display = control.itemText(control.findData(value))
+                else:
+                    changed = control.value() != value
+                    suffix = control.suffix() if isinstance(control, StepSpinBox) else "%"
+                    display = f"{value:g}{suffix}"
+                text = f"{hint}\n智能建议 {display}".strip()
+                if changed:
+                    changes.append(control.accessibleName())
+            control.setToolTip(text)
+            if control.property("tuningEdited") != changed:
+                control.setProperty("tuningEdited", changed)
+                control.style().unpolish(control)
+                control.style().polish(control)
+        changed_filters = any(filt in self._disabled_room_filters for filt in self._room_filters)
+        if changed_filters:
+            changes.append("滤波器启停")
+        if self.measurement is None:
+            message = "测量主听位后可生成建议。三点完成后可拟合房间 PEQ。"
+        elif self._auto_plan is None:
+            message = "当前为手动预览。可根据这组测量生成新建议。"
+        elif changes:
+            message = "已手动修改 · " + "、".join(changes)
+        else:
+            message = "正在预览智能建议。可直接修改下方参数。"
+        self.lbl_sidebar_plan.setText(message)
+        self.btn_restore_suggestion.setVisible(self._auto_plan is not None and bool(changes))
 
     def _expire_auto_plan(self):
         if self._auto_source is None:
             return
-        measurement, count, calibration = self._auto_source
+        measurement, count, calibration, repeat = self._auto_source
         if (measurement is self.measurement and count == len(self.measure_points)
-                and calibration is self.mic_calibration):
+                and calibration is self.mic_calibration and repeat is self._repeat_measurement):
             return
         with QSignalBlocker(self.slider_strength), QSignalBlocker(self.spin_maxboost):
             self.slider_strength.setValue(0)
@@ -1650,12 +1815,17 @@ class MainWindow(QMainWindow):
         self.btn_clear_ref.setEnabled(self.ref_data is not None)
         tilt = self.spin_tilt.value()
         bass = self.spin_bass.value()
+        target_options = {"bass_fc": self.spin_bass_fc.value(), "treble_start_hz": self.spin_treble_start.value()}
         if self.measurement is None:
+            self._position_traces = ()
+            self._update_position_traces()
+            self.lbl_bass_outcome.clear()
+            self.lbl_bass_outcome.hide()
             self._update_tuning_report(None, [])
             f = np.geomspace(20, 20000, 1000)
             empty = np.array([])
             self.plot_resp.set_data(empty, empty, empty, empty)
-            target = dsp.target_curve_db(f, tilt, bass)
+            target = dsp.target_curve_db(f, tilt, bass, **target_options)
             self.plot_resp.set_target(f, target)
             self.plot_resp.set_prediction(None, None)
             low_limit = max(65.0, self.spin_low_limit.value())
@@ -1670,6 +1840,7 @@ class MainWindow(QMainWindow):
                 self.lbl_preamp.setText("")
                 self.lbl_eq_summary.setText("当前 EQ 为 0 dB。可调整宽带 EQ，或从主听位开始测量。")
                 self.btn_play_b.setEnabled(False)
+                self.btn_play_room.setEnabled(False)
             self.lbl_overview.setText("房间校正目标")
             self.response_overview.set_curves(f, target=target)
             self._refresh_apo_ui()
@@ -1679,6 +1850,7 @@ class MainWindow(QMainWindow):
         f = m["f"]
         max_boost = self.spin_maxboost.value()
         raw_db, spatial, channel_checks = self._spatial_responses(fraction, include_channels=max_boost > 0)
+        trusted, evidence = self._measurement_evidence(f)
         primary = spatial[0]
         smooth, supported_peak, _ = dsp.spatial_room_response(spatial)
         self._last_smooth = smooth
@@ -1687,11 +1859,13 @@ class MainWindow(QMainWindow):
         f_lo = max(self.spin_low_limit.value(), measured_lo)
         measured_hi = min(point.get("f1", 20000) for point in self.measure_points or [m])
         f_hi = min(self.spin_high_limit.value(), usable_hi)
-        target = dsp.room_target_db(f, supported_peak, tilt, bass, f_lo)
+        target = dsp.room_target_db(f, supported_peak, tilt, bass, f_lo, trusted=trusted, **target_options)
         fs = m.get("fs", 48000)
         room_filters = tuning.fit_auto_room_filters(
             f, spatial if self.measure_points else [], target, f_lo, f_hi, -self.spin_maxcut.value(), fs,
             self.mic_calibration is not None, channel_checks, max_boost=max_boost,
+            max_filters=int(self.spin_filter_count.value()),
+            trusted=trusted,
         )
         dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
         self._update_tuning_report(m, room_filters, dip)
@@ -1700,7 +1874,7 @@ class MainWindow(QMainWindow):
             tuning.PeakFilter(filt.frequency, round(filt.gain * strength, 1), filt.q)
             for filt in room_filters if filt not in self._disabled_room_filters and round(filt.gain * strength, 1)
         ]
-        tone_lo = max(f_lo, dsp.bass_extension_hz(f, supported_peak, min(f_lo, 200)))
+        tone_lo = max(f_lo, dsp.bass_extension_hz(f, supported_peak, min(f_lo, 200), trusted))
         tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if self._auto_plan else measured_hi
         tone = self._tone_eq(f, tone_lo, tone_hi)
         self._display_eq(
@@ -1709,7 +1883,26 @@ class MainWindow(QMainWindow):
             filters=active_filters, fs=fs,
         )
         corr = self.current_eq["corr"]
+        bass_grid, normal_bass = tuning.protected_bass_band(f, supported_peak, target, tone_lo, usable_hi)
+        if trusted is not None:
+            normal_bass &= np.interp(bass_grid, f, trusted) > 0.999
+        if normal_bass.sum() >= 8:
+            bass_band = bass_grid[normal_bass]
+            room_change = tuning.combined_response(bass_band, active_filters, fs).mean()
+            total_change = np.interp(bass_band, f, corr).mean()
+            self.lbl_bass_outcome.setText(
+                f"非峰值低频 {bass_band[0]:.0f}–{bass_band[-1]:.0f} Hz\n"
+                f"房间 {room_change:+.1f} dB · 完整方案 {total_change:+.1f} dB"
+            )
+        else:
+            self.lbl_bass_outcome.setText("当前测量没有足够的非峰值低频可用于估计保留量。")
+        self.lbl_bass_outcome.setToolTip("预估频响变化的对数频率平均值。数字前置增益另计。")
+        if evidence:
+            self.lbl_bass_outcome.setText(evidence + "\n" + self.lbl_bass_outcome.text())
+        self.lbl_bass_outcome.show()
         self.plot_resp.set_data(f, raw_db, smooth, target)
+        self._position_traces = [(f, db) for db in spatial] if len(spatial) > 1 else ()
+        self._update_position_traces()
         self.plot_resp.set_prediction(f, smooth + corr)
         self.lbl_overview.setText("演示频响与目标" if m.get("demo") else "测点频响与目标")
         self.response_overview.set_curves(f, target=target, response=smooth)
@@ -1727,6 +1920,11 @@ class MainWindow(QMainWindow):
             summary += " 蓝色虚线为频响预估，可用 A/B 同段试听。"
         self.lbl_eq_summary.setText(summary)
         self._refresh_apo_ui()
+
+    def _update_position_traces(self):
+        positions = self._position_traces
+        self.chk_plot_positions.setEnabled(bool(positions))
+        self.plot_resp.set_positions(positions if self.chk_plot_positions.isChecked() else ())
 
     def _display_eq(self, f, tone, band, quality_ok, filters=(), fs=48000):
         anchors = [value for value in band if 20 <= value <= 20000]
@@ -1755,7 +1953,7 @@ class MainWindow(QMainWindow):
         self.plot_corr.set_data(f, corr)
         self.txt_eq.setPlainText(f"Preamp: {preamp:.1f} dB\n{text}")
         self.lbl_preamp.setText(f"前置增益 {preamp:.1f} dB · 按整套 EQ 的峰值留出余量")
-        self.btn_play_b.setEnabled(self.audition_source is not None and quality_ok)
+        self._enable_audition_modes()
 
     def _save_ref(self):
         if self._last_smooth is None or self.measurement is None:
@@ -1912,8 +2110,6 @@ class MainWindow(QMainWindow):
         self._stop_play()
         self._play_cache.clear()
         has_source = self.audition_source is not None
-        self.btn_play_a.setEnabled(has_source)
-        self.btn_play_b.setEnabled(has_source and self.current_eq is not None and self.current_eq.get("quality_ok", True))
         self.btn_stop.setEnabled(self.play_worker is not None and self.play_worker.isRunning())
         samples = self.audition_source["data"] if has_source else None
         self.audition_waveform.set_audio(samples)
@@ -1945,13 +2141,13 @@ class MainWindow(QMainWindow):
         except Exception:
             return 48000
 
-    def _play(self, use_eq: bool):
+    def _play(self, use_eq: bool | str):
         if self.audition_source is None:
             return
         self._update_apo_status()
         if self._apo_state.get("enabled"):
             QMessageBox.information(
-                self, "试听对比", "请先点试听区的「旁路 AutoEQ 系统 EQ」，再播放 A 或 B。"
+                self, "试听对比", "请先点试听区的「旁路 AutoEQ 系统 EQ」，再开始试听。"
             )
             return
         if self._update_timer.isActive():
@@ -1962,6 +2158,8 @@ class MainWindow(QMainWindow):
             return
         if use_eq and not self.current_eq.get("quality_ok", True):
             QMessageBox.warning(self, "请先重新测量", "当前测量电平或校正范围异常，不适合生成试听校正。")
+            return
+        if use_eq == "room" and not self.current_eq["filters"]:
             return
         if self.prepare_worker is not None and self.prepare_worker.isRunning():
             self.statusBar().showMessage("音频仍在准备中，请稍后重试。")
@@ -1999,8 +2197,12 @@ class MainWindow(QMainWindow):
         token = self._prepare_token
         self.statusBar().showMessage("正在准备立体声 A/B（校正滤波与电平匹配）…")
         self.btn_play_a.setEnabled(False)
+        self.btn_play_room.setEnabled(False)
         self.btn_play_b.setEnabled(False)
-        worker = PrepareWorker(source["data"], source["fs"], fs_out, fir, self, filters=filters)
+        worker = PrepareWorker(
+            source["data"], source["fs"], fs_out, fir, self, filters=filters,
+            perceptual=source.get("kind") == "file",
+        )
         self.prepare_worker = worker
         worker.ready.connect(lambda data: self._on_prepared(key, data, fs_out, device_idx, use_eq, token, start_frame))
         worker.failed.connect(lambda message: self._on_play_failed(message) if token == self._prepare_token else None)
@@ -2021,13 +2223,15 @@ class MainWindow(QMainWindow):
         self._start_playback(data[use_eq], fs_out, device_idx, use_eq=use_eq, start_frame=start_frame)
 
     def _start_playback(self, data, fs_out: int, device_idx, use_eq=False, start_frame=0):
-        self.btn_play_a.setChecked(not use_eq)
-        self.btn_play_b.setChecked(use_eq)
+        self.btn_play_a.setChecked(use_eq is False)
+        self.btn_play_b.setChecked(use_eq is True)
+        self.btn_play_room.setChecked(use_eq == "room")
         current = self.play_worker
         if current is not None and current.isRunning() and current.fs == fs_out and current.device == device_idx:
             current.loop = self.chk_loop.isChecked()
             if current.switch_data(data):
-                self.statusBar().showMessage("正在试听：校正后 B" if use_eq else "正在试听：原始 A")
+                name = {False: "原声 A", "room": "仅房间校正", True: "完整方案 B"}[use_eq]
+                self.statusBar().showMessage(f"正在试听 · {name}")
                 return
         self._stop_play_worker()
         if self.play_worker is not None and self.play_worker.isRunning():
@@ -2051,8 +2255,7 @@ class MainWindow(QMainWindow):
         worker.play_done.connect(lambda: self._on_play_done() if self.play_worker is worker else None)
         worker.play_error.connect(lambda message: self._on_play_failed(message) if self.play_worker is worker else None)
         worker.finished.connect(self._on_play_finished)
-        self.btn_play_a.setEnabled(True)
-        self.btn_play_b.setEnabled(self.current_eq is not None and self.current_eq.get("quality_ok", True))
+        self._enable_audition_modes()
         self.btn_stop.setEnabled(True)
         self.btn_open_audio.setEnabled(False)
         self.play_timer.start()
@@ -2078,11 +2281,17 @@ class MainWindow(QMainWindow):
         self.play_worker = None
         self.play_timer.stop()
 
+    def _enable_audition_modes(self):
+        has_eq = self.audition_source is not None and self.current_eq is not None and self.current_eq.get("quality_ok", True)
+        self.btn_play_a.setEnabled(self.audition_source is not None)
+        self.btn_play_b.setEnabled(has_eq)
+        self.btn_play_room.setEnabled(has_eq and bool(self.current_eq["filters"]))
+
     def _on_play_done(self):
         self.play_timer.stop()
-        self.btn_play_a.setEnabled(self.audition_source is not None)
-        self.btn_play_b.setEnabled(self.audition_source is not None and self.current_eq is not None and self.current_eq.get("quality_ok", True))
+        self._enable_audition_modes()
         self.btn_play_a.setChecked(False)
+        self.btn_play_room.setChecked(False)
         self.btn_play_b.setChecked(False)
         self.btn_stop.setEnabled(False)
         self.btn_open_audio.setEnabled(True)
@@ -2210,9 +2419,13 @@ class MainWindow(QMainWindow):
         self.btn_audition_bypass_system.setEnabled(bool(saved) and ready and available)
         self.lbl_audition_hint.setText(
             "试听前请先旁路 AutoEQ 系统 EQ，以免系统与试听滤波叠加。"
-            if enabled else "播放中可切换 A / B。两者匹配平均电平，A 旁路 AutoEQ，B 使用当前预览。"
+            if enabled else "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
         )
         self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
+        self.btn_repeat_main.setEnabled(
+            self.btn_work_measure.isEnabled() and bool(self.measure_points)
+            and self.measurement.get("setup") == self._measurement_setup()
+        )
         self.btn_work_add.setEnabled(
             available and 0 < len(self.measure_points) < len(MEASUREMENT_POINTS)
             and self.measurement.get("setup") == self._measurement_setup()
@@ -2230,6 +2443,10 @@ class MainWindow(QMainWindow):
         auto_issue = self._auto_tune_issue()
         self.btn_auto_tune.setEnabled(available and not auto_issue)
         self.btn_auto_tune.setToolTip(auto_issue or "根据频响生成校正设置，可试听或继续手动微调。")
+        self.btn_sidebar_auto.setEnabled(self.btn_auto_tune.isEnabled())
+        self.btn_sidebar_auto.setToolTip(self.btn_auto_tune.toolTip())
+        self.btn_restore_suggestion.setEnabled(available)
+        self._update_tuning_panel()
         if auto_issue:
             auto_text = auto_issue
         elif self._auto_plan is None:

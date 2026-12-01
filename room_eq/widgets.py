@@ -482,11 +482,27 @@ class ResponsePlot(FrequencyPlot):
             self.plot(pen=pg.mkPen(color, width=1.15))
             for color in ("#be94f2", "#f4a76b")
         ]
+        self.position_curves = [
+            self.plot(pen=pg.mkPen(color, width=1, style=Qt.DotLine))
+            for color in ("#a5cbe6", "#6ba4b7", "#7cbf9b", "#98a5c7", "#87b3b2")
+        ]
         self._cursor_traces = (
             ("实测", self.smooth), ("目标", self.target), ("预估", self.prediction),
             ("验证", self.verify), ("参考", self.ref),
             ("左声道", self.channel_curves[0]), ("右声道", self.channel_curves[1]),
+        ) + tuple(
+            (name, curve) for name, curve in zip(
+                ("主听位", "左侧测点", "右侧测点", "左侧外测点", "右侧外测点"), self.position_curves
+            )
         )
+
+    def set_positions(self, positions):
+        for index, curve in enumerate(self.position_curves):
+            if index < len(positions):
+                f, db = _downsample(*positions[index])
+                curve.setData(f, db)
+            else:
+                curve.setData([], [])
 
     def set_channels(self, f, channels):
         legend = self.plotItem.legend
