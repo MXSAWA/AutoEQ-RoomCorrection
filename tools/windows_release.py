@@ -18,6 +18,9 @@ import pefile
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from room_eq.updates import MARKER
+
 TOOLS = ROOT / "tools"
 CRT_ALIAS = b"msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll"
 
@@ -154,8 +157,10 @@ def package(args):
             + "\n".join(changed) + "\n", encoding="utf-8")
 
         staged_portable = artifact_root / portable.name
+        (payload / MARKER).write_text(json.dumps({"kind": "portable", "version": version}), encoding="ascii")
         with zipfile.ZipFile(staged_portable, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
             add_tree(archive, payload, "AutoEQ")
+        (payload / MARKER).write_text(json.dumps({"kind": "setup", "version": version}), encoding="ascii")
         subprocess.run(
             [str(args.iscc), f"/DAppVersion={version}", f"/DPayloadDir={payload}",
              f"/DReleaseDir={artifact_root}", str(TOOLS / "windows_setup.iss")],

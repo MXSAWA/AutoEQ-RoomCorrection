@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
+from .update_panel import UpdatePanel
 from .widgets import ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, StepSpinBox
 from .workers import (
     ApplyWorker,
@@ -104,6 +105,7 @@ class MainWindow(QMainWindow):
         self._apo_state = {}
         self._eq_busy = False
         self._measuring = False
+        self._close_waiting_for_update = False
         self._out_specs = []
         self._in_specs = []
 
@@ -153,6 +155,9 @@ class MainWindow(QMainWindow):
         brand.addWidget(subtitle)
         header_layout.addLayout(brand)
         header_layout.addStretch()
+        self.btn_updates = QPushButton("软件更新")
+        self.btn_updates.clicked.connect(lambda: self.tabs.setCurrentWidget(self.update_panel))
+        header_layout.addWidget(self.btn_updates)
         self.eq_badge = QLabel("系统 EQ · 检测中")
         self.eq_badge.setObjectName("eqBadge")
         header_layout.addWidget(self.eq_badge, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -727,6 +732,11 @@ class MainWindow(QMainWindow):
         browser.setMarkdown(Path(__file__).with_name("guide.md").read_text(encoding="utf-8"))
         help_layout.addWidget(browser)
         self.tabs.addTab(tab_help, "使用说明")
+        self.update_panel = UpdatePanel(self._settings)
+        self.tabs.addTab(self.update_panel, "软件更新")
+        self.update_panel.release_found.connect(self._show_update_indicator)
+        self.update_panel.install_requested.connect(self._request_update_install)
+        self.update_panel.worker_idle.connect(self._close_after_update_cancel)
         self._build_tuning_workspace(self.response_scroll, tab_ab)
         for index in range(self.tabs.count()):
             self.tabs.widget(index).setProperty("workspacePage", True)
@@ -2645,7 +2655,31 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- 生命周期
 
+    def _show_update_indicator(self, available):
+        self.btn_updates.setText("有新版本" if available else "软件更新")
+        if available:
+            self.statusBar().showMessage("有新的 AutoEQ 正式版本，可在「软件更新」中查看。", 7000)
+
+    def _request_update_install(self):
+        if self._measuring or self._eq_busy or self._restore_eq is not None:
+            self.update_panel.status.setText("请先完成当前测量或系统 EQ 操作，再关闭并更新。")
+            return
+        self.update_panel.install_pending = True
+        if not self.close():
+            self.update_panel.install_pending = False
+
+    def _close_after_update_cancel(self):
+        if self._close_waiting_for_update:
+            self._close_waiting_for_update = False
+            self.close()
+
     def closeEvent(self, event):
+        if self.update_panel.worker is not None:
+            self._close_waiting_for_update = True
+            self.update_panel.cancel()
+            self.statusBar().showMessage("正在取消更新操作，请稍后关闭窗口。")
+            event.ignore()
+            return
         if self._measure_pending or self._restore_eq is not None:
             self._cancel_measure()
             self.statusBar().showMessage("正在结束测量并恢复 EQ，请稍后关闭窗口。")
@@ -2664,6 +2698,12 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("后台任务尚未结束，请稍后关闭窗口。")
             event.ignore()
             return
+        if self.update_panel.install_pending:
+            if not self.update_panel.handoff():
+                event.ignore()
+                return
+        else:
+            self.update_panel.discard()
         event.accept()
 
     def selftest(self) -> bool:

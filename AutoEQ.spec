@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from pathlib import PureWindowsPath
 
-datas = [('app.ico', '.'), ('room_eq/guide.md', 'room_eq')]
+datas = [('app.ico', '.'), ('room_eq/guide.md', 'room_eq'), ('room_eq/update_apply.ps1', 'room_eq')]
 
 a = Analysis(
     ['app.py'],

@@ -152,6 +152,9 @@ def configure_font(app):
 
 def main() -> int:
     argv = list(sys.argv)
+    ota_result = next((arg.partition("=")[2] for arg in argv[1:] if arg.startswith("--ota-result=")), "")
+    ota_log = next((arg.partition("=")[2] for arg in argv[1:] if arg.startswith("--ota-log=")), "")
+    argv = [arg for arg in argv if not arg.startswith(("--ota-result=", "--ota-log="))]
     selftest = "--selftest" in argv
     if selftest:
         argv = [a for a in argv if a != "--selftest"]
@@ -159,7 +162,7 @@ def main() -> int:
 
     _set_windows_app_id()
 
-    from PySide6.QtCore import QEventLoop, QLibraryInfo, QTranslator
+    from PySide6.QtCore import QEventLoop, QLibraryInfo, QTimer, QTranslator
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
@@ -220,6 +223,11 @@ def main() -> int:
 
         splash.finished.connect(show_main_window)
         splash.play()
+    if ota_result in ("success", "failed"):
+        window.update_panel.show_result(ota_result, ota_log)
+        window.tabs.setCurrentWidget(window.update_panel)
+    else:
+        QTimer.singleShot(4000, window.update_panel, window.update_panel.startup_check)
     return app.exec()
 
 
