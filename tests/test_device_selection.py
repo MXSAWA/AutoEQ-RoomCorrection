@@ -408,6 +408,55 @@ class TestDeviceSelection(unittest.TestCase):
             window.btn_sidebar_auto.click()
             self.assertEqual(window.current_eq["filters"], [])
 
+    def test_stereo_auto_lock_manual_and_verification_use_same_channel_routing(self):
+        from room_eq import dsp, tuning
+
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            f = np.geomspace(20, 20000, 2000)
+            right = dsp.target_curve_db(f, -0.8, 1)
+            left = right + 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.135) ** 2)
+            point = {"f": f, "raw_db": dsp.mean_power_db([left, right]), "channel_db": [left, right],
+                     "clip": 0.2, "channels": 2, "f0": 20, "f1": 20000, "fs": 48000}
+            window.measurement = point
+            window.measure_points = [point] * 3
+            window.spin_tilt.setValue(-0.8)
+            window.spin_bass.setValue(1)
+            window._recompute()
+            original_target = window.current_eq["target"].copy()
+            window.chk_lock_target.setChecked(True)
+            window.btn_sidebar_auto.click()
+            np.testing.assert_allclose(window.current_eq["target"], original_target)
+            self.assertTrue(window.current_eq["room_filters"])
+            self.assertTrue(all(filt.channel == "L" for filt in window.current_eq["room_filters"]))
+            self.assertEqual(np.interp(110, f, window.current_eq["channel_corr"][1]), 0)
+            self.assertIn("80–150 Hz", window.lbl_bass_outcome.text())
+            manual = tuning.PeakFilter(2200, -2, 1, "R")
+            window._manual_filters.append(manual)
+            window._recompute()
+            eq = window.current_eq
+            self.assertNotIn(manual, eq["room_filters"])
+            self.assertIn(manual, tuning.parse_filters(eq["text"]))
+            synthetic_after = [original + eq["channel_corr"][index] for index, original in enumerate((left, right))]
+            window.verify_curve = dict(point, raw_db=dsp.mean_power_db(synthetic_after), channel_db=synthetic_after)
+            with patch.object(QMessageBox, "information") as message:
+                window._report_verification(eq)
+            summary = message.call_args.args[2]
+            self.assertIn("左声道 · 实测变化与当前 EQ 的预期相符", summary)
+            self.assertIn("右声道 · 实测变化与当前 EQ 的预期相符", summary)
+            self.assertIn("调整频段与目标的偏差", summary)
+
+    def test_quiet_recording_can_pass_if_multiple_bands_have_high_snr(self):
+        info = {"clip": 10 ** (-34.6 / 20), "f0": 20, "f1": 20000}
+        frequencies = np.array([80, 100, 125])
+        self.assertEqual(MainWindow._recording_issue({**info, "snr": (frequencies, np.full(3, 40))}), "")
+        self.assertIn("可用扫频频段太少", MainWindow._recording_issue({**info, "snr": (frequencies, np.ones(3))}))
+        loud = {**info, "clip": 1}
+        self.assertIn("录音削波", MainWindow._recording_issue({**loud, "snr": (frequencies, np.full(3, 40))}))
+
     def test_frequency_views_expand_and_keep_linked_horizontal_independent_vertical_ranges(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \
              patch.object(audio, "default_pair", return_value=(None, None)), \

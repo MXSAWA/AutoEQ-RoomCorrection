@@ -14,6 +14,25 @@ from room_eq import apo  # noqa: E402
 
 
 class TestConfigBlock(unittest.TestCase):
+    def test_channel_selection_survives_system_bypass_round_trip(self):
+        from room_eq import tuning
+
+        filters = [tuning.PeakFilter(110, -4, 3, "L"), tuning.PeakFilter(165, 1, 2, "R")]
+        graphic = "GraphicEQ: 20 0; 20000 -1"
+        text = "\n".join(tuning.apo_filter_lines(filters, graphic))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "config.txt")
+            for enabled in (True, False, True):
+                block = apo.build_block(text, -1, enabled)
+                prefix = "" if enabled else "#"
+                self.assertIn(f"{prefix}Channel: all\n{prefix}Preamp:", block)
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(block)
+                state = apo.read_state(path)
+                self.assertEqual(state["enabled"], enabled)
+                self.assertEqual(state["eq"]["text"], text)
+                self.assertEqual(tuning.parse_filters(state["eq"]["text"]), filters)
+
     def test_mixed_peq_and_tone_survive_disable_and_reload(self):
         from room_eq import tuning
 

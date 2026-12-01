@@ -461,7 +461,7 @@ class ResponsePlot(FrequencyPlot):
         self.addLegend(offset=(-12, -12), labelTextColor="#d5e7f7", colCount=2,
                        brush=pg.mkBrush(14, 27, 46, 230), pen=pg.mkPen("#314a62"))
         self.raw = self.plot(name="实测（原始）", pen=pg.mkPen(COLORS["raw"], width=1))
-        self.smooth = self.plot(name="实测（平滑）", pen=pg.mkPen(COLORS["smooth"], width=2.2))
+        self.smooth = self.plot(name="主听位（平滑）", pen=pg.mkPen(COLORS["smooth"], width=2.2))
         self.target = self.plot(
             name="目标曲线", pen=pg.mkPen(COLORS["target"], width=1.8, style=Qt.DashLine)
         )
@@ -566,12 +566,25 @@ class CorrectionPlot(FrequencyPlot):
         self.zero = pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#596170", style=Qt.DashLine))
         self.addItem(self.zero)
         self.curve = self.plot(pen=pg.mkPen(COLORS["corr"], width=2.2))
-        self._cursor_traces = (("EQ 增益", self.curve),)
+        self.addLegend(offset=(-12, -12), labelTextColor="#d5e7f7")
+        self.channel_curves = [self.plot(pen=pg.mkPen(color, width=1.8)) for color in ("#be94f2", "#f4a76b")]
+        self._cursor_traces = (("EQ 增益", self.curve), ("左", self.channel_curves[0]), ("右", self.channel_curves[1]))
 
-    def set_data(self, f, corr_db):
-        f, c = _downsample(f, corr_db)
-        self.curve.setData(f, c)
-        self._default_y = (min(-4, float(np.min(c)) - 1), max(2, float(np.max(c)) + 1)) if len(c) else (-4, 2)
+    def set_data(self, f, corr_db, channels=()):
+        legend = self.plotItem.legend
+        if channels:
+            self.curve.setData([], [])
+            for index, (curve, db) in enumerate(zip(self.channel_curves, channels, strict=True)):
+                curve.setData(*_downsample(f, db))
+                if legend.getLabel(curve) is None:
+                    legend.addItem(curve, ("左声道 EQ", "右声道 EQ")[index])
+        else:
+            self.curve.setData(*_downsample(f, corr_db))
+            for curve in self.channel_curves:
+                curve.setData([], [])
+                legend.removeItem(curve)
+        visible = np.asarray(channels if channels else corr_db)
+        self._default_y = (min(-4, float(visible.min()) - 1), max(2, float(visible.max()) + 1)) if visible.size else (-4, 2)
         if self._auto_scale_y:
             self.setYRange(*self._default_y, padding=0)
 

@@ -29,7 +29,8 @@ def device_choices(devices, hostapis, kind: str, show_all: bool = False):
     """输出优先 WASAPI；输入同时保留 MME 兼容接口，不隐藏可用麦克风。"""
     channel_key = "max_output_channels" if kind == "output" else "max_input_channels"
     candidates = [
-        {"index": i, "name": str(dev["name"]), "hostapi": str(hostapis[dev["hostapi"]]["name"])}
+        {"index": i, "name": str(dev["name"]), "hostapi": str(hostapis[dev["hostapi"]]["name"]),
+         "channels": dev[channel_key]}
         for i, dev in enumerate(devices) if dev[channel_key] > 0
     ]
     if show_all:

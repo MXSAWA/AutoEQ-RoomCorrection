@@ -262,8 +262,11 @@ def build_block(graphic_line: str, preamp_db_value: float, enabled: bool = True)
         f"# RoomEQ updated: {now}",
     ]
     prefix = "" if enabled else "#"
+    filters = [line for line in graphic_line.splitlines() if line.strip()]
+    if filters and filters[0] == "Channel: all":
+        lines.append(prefix + filters.pop(0))
     lines.append(f"{prefix}Preamp: {preamp_db_value:.1f} dB")
-    lines.extend(prefix + line for line in graphic_line.splitlines() if line.strip())
+    lines.extend(prefix + line for line in filters)
     lines.append(MARKER_END)
     return "\n".join(lines) + "\n"
 
@@ -340,7 +343,8 @@ def read_state(path: str | None = None) -> dict:
         return state
     block = m.group(0)
     state["applied"] = True
-    filters = re.findall(r"^#?((?:GraphicEQ:|Filter:\s*ON\s+PK\b)[^\r\n]*)", block, re.MULTILINE)
+    filters = re.findall(r"^#?((?:GraphicEQ:|Filter:[ \t]*ON[ \t]+PK\b)[^\r\n]*"
+                         r"|Channel:[ \t]*(?:all|L|R)[ \t]*)\r?$", block, re.MULTILINE)
     preamp = re.search(r"^#?Preamp:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*dB", block, re.MULTILINE)
     if filters and preamp:
         state["eq"] = {"text": "\n".join(line.strip() for line in filters), "preamp": float(preamp.group(1))}

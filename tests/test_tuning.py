@@ -61,15 +61,46 @@ class TestParametricCalibration(unittest.TestCase):
         natural = dsp.target_curve_db(f, -0.7, 4)
         bright = natural - 25 / (1 + (f / 110) ** 8) + 8 / (1 + (6000 / f) ** 6)
         normal = tuning.plan_auto_tune(f, [natural], 20, 20000, 48000)
-        extended = tuning.plan_auto_tune(f, [bright], 20, 20000, 48000, calibrated=True)
+        extended = tuning.plan_auto_tune(f, [bright] * 3, 20, 20000, 48000, calibrated=True)
+        uncalibrated = tuning.plan_auto_tune(f, [bright] * 3, 20, 20000, 48000)
+        one_point = tuning.plan_auto_tune(f, [bright], 20, 20000, 48000, calibrated=True)
         restricted = tuning.plan_auto_tune(f, [bright], 20, 4000, 48000)
         self.assertGreater(extended.low_hz, normal.low_hz + 40)
         self.assertGreater(normal.bass, 2)
         self.assertEqual(normal.treble, 0)
         self.assertLess(extended.treble, -1)
+        self.assertEqual(uncalibrated.treble, 0)
+        self.assertEqual(one_point.treble, 0)
         self.assertEqual(restricted.treble, 0)
         self.assertLessEqual(restricted.tone_high_hz, 4000)
         self.assertLess(normal.tilt, 0)
+
+    def test_unilateral_resonance_does_not_cut_the_other_side(self):
+        f = self.f
+        natural = dsp.target_curve_db(f, -0.7, 1)
+        left = natural + 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.135) ** 2)
+        combined = dsp.mean_power_db([left, natural])
+        bank = tuning.fit_auto_room_filters(f, [combined] * 3, natural, 40, 300, 5.5, 48000, False,
+                                            [left, natural] * 3)
+        self.assertTrue(bank)
+        self.assertTrue(all(band.channel == "L" for band in bank))
+        self.assertLess(tuning.combined_response(np.array([110]), bank, 48000, "L")[0], -2.5)
+        self.assertEqual(tuning.combined_response(np.array([110]), bank, 48000, "R")[0], 0)
+        shared = tuning.fit_auto_room_filters(f, [left] * 3, natural, 40, 300, 5.5, 48000, False, [left, left] * 3)
+        self.assertIn("all", [band.channel for band in shared])
+
+    def test_left_and_right_filters_use_independent_headroom_and_audition(self):
+        fs = 48000
+        filters = [tuning.PeakFilter(110, 5, 2, "L"), tuning.PeakFilter(110, 5, 2, "R")]
+        self.assertAlmostEqual(tuning.required_preamp([20, 20000], [0, 0], filters, fs), -5)
+        t = np.arange(fs) / fs
+        src = 0.1 * np.sin(2 * np.pi * 110 * t)
+        pair = dsp.prepare_audition_pair(src, fs, fs, filters=filters[:1], include_room=True, room_filters=[])
+        self.assertEqual(set(pair), {False, True})
+        self.assertEqual(pair[True].shape, (fs, 2))
+        applied = pair[True]
+        delta = 20 * np.log10(np.linalg.norm(applied[fs // 2:, 0]) / np.linalg.norm(applied[fs // 2:, 1]))
+        self.assertAlmostEqual(delta, 5, places=2)
 
     def test_auto_tune_prefers_supported_peak_and_leaves_broad_bass_in_place(self):
         f = self.f

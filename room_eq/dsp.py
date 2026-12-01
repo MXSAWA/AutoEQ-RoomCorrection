@@ -221,6 +221,11 @@ def normalize_log_db(f, db, f_lo=300.0, f_hi=2000.0):
     return db - np.median(np.interp(np.log(grid), np.log(f[valid]), db[valid]))
 
 
+def mean_power_db(responses, axis=0):
+    """Energy-average amplitude curves without assuming coherent summation."""
+    return 10 * np.log10(np.mean(10 ** (np.asarray(responses) / 10), axis=axis))
+
+
 def listening_correction(f, measured_db, target_db, max_boost_db=0.0, max_cut_db=-6.0,
                          f_lo=40.0, f_hi=500.0, strength=0.7, deadband_db=0.8,
                          edge_octaves=1.0):
@@ -301,20 +306,26 @@ def spatial_room_response(responses):
     return typical, lower, upper
 
 
-def room_target_db(f, measured_db, tilt, bass, low_limit, *, bass_fc=150, treble_start_hz=1000, trusted=None):
-    """从低频的宽带抬升估计房间增益，尽量避开单一共振峰。"""
-    f = np.asarray(f)
-    target = target_curve_db(f, tilt, bass, bass_fc=bass_fc, treble_start_hz=treble_start_hz)
+def estimate_room_gain(f, measured_db, target, low_limit, trusted=None):
     lo = max(60.0, low_limit * 1.4)
     if lo >= 220 or f[-1] < 220:
-        return target
+        return 0.0
     grid = np.geomspace(lo, 220, 64)
     if trusted is not None:
         grid = grid[np.interp(grid, f, trusted) > 0.999]
         if len(grid) < 32:
-            return target
+            return 0.0
     observed = np.interp(grid, f, measured_db - target)
-    room_gain = float(np.clip(np.quantile(observed * (1 + (grid / 180) ** 2), 0.35), 0, 4))
+    return float(np.clip(np.quantile(observed * (1 + (grid / 180) ** 2), 0.35), 0, 4))
+
+
+def room_target_db(f, measured_db, tilt, bass, low_limit, *, bass_fc=150, treble_start_hz=1000, trusted=None,
+                   room_gain=None):
+    """从低频的宽带抬升估计房间增益，尽量避开单一共振峰。"""
+    f = np.asarray(f)
+    target = target_curve_db(f, tilt, bass, bass_fc=bass_fc, treble_start_hz=treble_start_hz)
+    if room_gain is None:
+        room_gain = estimate_room_gain(f, measured_db, target, low_limit, trusted)
     room_shelf = 1 / (1 + (f / 180) ** 2) - 1 / (1 + (1000 / 180) ** 2)
     return target + room_gain * room_shelf
 
@@ -388,24 +399,28 @@ def programme_loudness_power(data, fs):
     return float(np.mean(blocks[blocks >= 0.1 * np.mean(blocks)]))
 
 
-def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_room=False, perceptual=False):
+def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_room=False, perceptual=False,
+                          room_filters=None):
     """保留声道、补偿 FIR 延迟，并对 A/B 使用相同的峰值余量。"""
     a = np.asarray(resample_fft(data, fs_in, fs_out), dtype=float)
     if a.size == 0 or not np.all(np.isfinite(a)):
         raise ValueError("试听音频为空或包含无效采样")
-    if filters:
+    room_filters = filters if room_filters is None else room_filters
+    if any(filt.channel != "all" for filt in (*filters, *room_filters)) and (a.ndim == 1 or a.shape[1] == 1):
+        a = np.repeat(a.reshape(-1, 1), 2, axis=1)
+    if filters or room_filters:
         from .tuning import filter_audio
 
-        room = filter_audio(a, filters, fs_out)
+        b = filter_audio(a, filters, fs_out)
+        room = b if room_filters == filters else filter_audio(a, room_filters, fs_out)
     else:
-        room = a
-    b = room
+        b = room = a
     if h is not None:
         delay = (len(h) - 1) // 2
         padding = ((0, delay + 1),) + ((0, 0),) * (a.ndim - 1)
         b = apply_fir(np.pad(b, padding), h)[delay:delay + len(a)]
     signals = {False: a, True: b}
-    if include_room and filters:
+    if include_room and room_filters:
         signals["room"] = room
     powers = {mode: programme_loudness_power(samples, fs_out) for mode, samples in signals.items()} if perceptual else {}
     loudness_match = bool(powers) and all(power is not None for power in powers.values())

@@ -241,19 +241,22 @@ class PrepareWorker(QThread):
     ready = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=(), *, perceptual=False):
+    def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=(), *, perceptual=False,
+                 room_filters=None):
         super().__init__(parent)
         self.data = np.asarray(data, dtype=np.float64)
         self.fs_in = float(fs_in)
         self.fs_out = float(fs_out)
         self.h = h
         self.filters = tuple(filters)
+        self.room_filters = tuple(room_filters) if room_filters is not None else None
         self.perceptual = perceptual
 
     def run(self):
         try:
             self.ready.emit(dsp.prepare_audition_pair(
-                self.data, self.fs_in, self.fs_out, self.h, self.filters, include_room=True, perceptual=self.perceptual
+                self.data, self.fs_in, self.fs_out, self.h, self.filters, include_room=True, perceptual=self.perceptual,
+                room_filters=self.room_filters,
             ))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))
