@@ -140,13 +140,20 @@ def fit_room_filters(f, positions, target, low, high, max_cut=5.0, max_filters=5
     return sorted(selected, key=lambda filt: filt.frequency)
 
 
-def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=()):
+def room_boost_limit(calibrated):
+    return 2.0 if calibrated else 1.5
+
+
+def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=(), *, max_boost=None):
     """Allow one small, broad boost when every relevant response supports it."""
     cuts = fit_room_filters(f, positions, target, low, high, max_cut=max_cut, fs=fs)
+    limit = room_boost_limit(calibrated)
+    if max_boost is not None:
+        limit = min(limit, max_boost)
     # Require useful output below the candidate and measured recovery on both shoulders.
     start = max(80, low * 2 ** 0.62)
     stop = min(240, high / 2 ** 0.62, fs * 0.45 / 2 ** 0.62)
-    if len(positions) < 3 or len(cuts) >= 5 or start >= stop:
+    if limit <= 0 or len(positions) < 3 or len(cuts) >= 5 or start >= stop:
         return cuts
 
     grid = np.geomspace(low, min(high, fs * 0.45), 360)
@@ -167,9 +174,11 @@ def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrat
                 or np.max(np.ptp(band, axis=0)) > 2.5
                 or np.any(shoulders.min(axis=0) - median < 0.8)):
             continue
-        gain = min(2.0 if calibrated else 1.5, -float(median.max()) - 0.6)
+        gain = min(limit, -float(median.max()) - 0.6)
         for fraction in (0.6, 1.0):
             filt = PeakFilter(round(float(frequency), 1), round(gain * fraction, 1), 1.05)
+            if not 0 < filt.gain <= limit:
+                continue
             residual = baseline + filt.response(grid, fs)
             before = np.maximum(-baseline[:, core] - 0.6, 0)
             after = np.maximum(-residual[:, core] - 0.6, 0)
