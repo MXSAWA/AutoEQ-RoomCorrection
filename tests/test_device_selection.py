@@ -304,6 +304,37 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertLessEqual(np.max(window.current_eq["gains"]), 0)
             self.assertEqual(window.current_eq["preamp"], 0)
 
+    def test_auto_broad_boost_reaches_configuration_and_can_be_bypassed(self):
+        from room_eq import dsp
+
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            f = np.geomspace(20, 20000, 3200)
+            natural = dsp.target_curve_db(f, -0.7, 3)
+            broad = 4.5 * np.exp(-0.5 * (np.log2(f / 153) / 0.44) ** 2)
+            response = natural - broad
+            point = {"f": f, "raw_db": response, "channel_db": [response, response], "clip": 0.3, "fs": 48000}
+            window.measurement = point
+            window.measure_points = [point] * 3
+            window._recompute()
+            window.btn_auto_tune.click()
+
+            (boost,) = window.current_eq["filters"]
+            self.assertGreater(boost.gain, 0)
+            self.assertIn(boost.apo_line(), window.current_eq["text"])
+            self.assertLessEqual(window.current_eq["preamp"], -boost.gain)
+            self.assertGreater(np.interp(153, f, window.current_eq["corr"]), 0.8)
+            self.assertIn("宽带不足", window.room_filter_table.item(0, 2).toolTip())
+
+            window.room_filter_table.item(0, 0).setCheckState(Qt.Unchecked)
+            window._update_timer.stop()
+            window._recompute()
+            self.assertEqual(window.current_eq["filters"], [])
+            self.assertEqual(window.current_eq["preamp"], 0)
+
     def test_frequency_views_expand_and_keep_linked_horizontal_independent_vertical_ranges(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \
              patch.object(audio, "default_pair", return_value=(None, None)), \

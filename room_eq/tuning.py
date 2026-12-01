@@ -1,4 +1,4 @@
-"""Fit a small set of peak cuts supported by multiple listening positions."""
+"""Fit room EQ supported by multiple listening positions."""
 
 from dataclasses import dataclass
 import re
@@ -40,6 +40,17 @@ def combined_response(f, filters, fs):
         if filt.frequency < fs / 2:
             db += filt.response(f, fs)
     return db
+
+
+def required_preamp(centers, gains, filters, fs):
+    """Estimate headroom from the complete exported EQ and round down to 0.1 dB."""
+    if not filters:
+        return dsp.preamp_db(gains)
+    anchors = np.r_[centers, [p.frequency for p in filters]]
+    grid = np.unique(np.r_[np.geomspace(1, fs / 2, 8192), anchors[anchors < fs / 2]])
+    total = np.interp(np.log(grid), np.log(centers), gains) + combined_response(grid, filters, fs)
+    peak = float(np.max(total))
+    return -np.ceil(peak * 10) / 10 if peak > 1e-7 else 0.0
 
 
 def filter_audio(data, filters, fs):
@@ -104,7 +115,8 @@ def fit_room_filters(f, positions, target, low, high, max_cut=5.0, max_filters=5
     def cost(residual):
         positive = np.maximum(residual - 0.6, 0)
         loss = np.maximum(np.minimum(errors, 0) - residual - 0.5, 0)
-        return float(np.mean(positive ** 2 + 2.5 * loss ** 2))
+        scores = np.mean(positive ** 2 + 2.5 * loss ** 2, axis=1)
+        return float((scores.sum() + scores[0]) / (len(scores) + 1))
 
     total = np.zeros_like(grid)
     selected = []
@@ -126,6 +138,48 @@ def fit_room_filters(f, positions, target, low, high, max_cut=5.0, max_filters=5
         selected.append(filt)
         total += shape
     return sorted(selected, key=lambda filt: filt.frequency)
+
+
+def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=()):
+    """Allow one small, broad boost when every relevant response supports it."""
+    cuts = fit_room_filters(f, positions, target, low, high, max_cut=max_cut, fs=fs)
+    # Require useful output below the candidate and measured recovery on both shoulders.
+    start = max(80, low * 2 ** 0.62)
+    stop = min(240, high / 2 ** 0.62, fs * 0.45 / 2 ** 0.62)
+    if len(positions) < 3 or len(cuts) >= 5 or start >= stop:
+        return cuts
+
+    grid = np.geomspace(low, min(high, fs * 0.45), 360)
+    measured = np.stack([np.interp(grid, f, db) for db in (*positions, *channel_checks)])
+    errors = measured - np.interp(grid, f, target)
+    baseline = errors + combined_response(grid, cuts, fs)
+    best, best_score = None, 0.025
+    for frequency in np.geomspace(start, stop, 30):
+        offset = np.log2(grid / frequency)
+        core = np.abs(offset) <= 0.36
+        shoulders = np.stack([errors[:, np.abs(offset - side) <= 0.05].mean(axis=1)
+                              for side in (-0.55, 0.55)])
+        band = errors[:, core]
+        median = np.median(band, axis=1)
+        # Require a broad deficit in all positions and available channels. Reject
+        # sharp/deep cancellation, seat disagreement, and weak speaker extension.
+        if (band.max() > -1.1 or median.max() > -1.8 or band.min() < -7 or measured[:, core].min() < -8
+                or np.max(np.ptp(band, axis=0)) > 2.5
+                or np.any(shoulders.min(axis=0) - median < 0.8)):
+            continue
+        gain = min(2.0 if calibrated else 1.5, -float(median.max()) - 0.6)
+        for fraction in (0.6, 1.0):
+            filt = PeakFilter(round(float(frequency), 1), round(gain * fraction, 1), 1.05)
+            residual = baseline + filt.response(grid, fs)
+            before = np.maximum(-baseline[:, core] - 0.6, 0)
+            after = np.maximum(-residual[:, core] - 0.6, 0)
+            overshoot = np.maximum(residual - np.maximum(baseline, 0) - 0.5, 0)
+            # Reward consistent improvement and avoid making adjacent peaks louder.
+            score = float(np.min(np.mean(before ** 2 - after ** 2, axis=1)) * np.mean(core)
+                          - 4 * np.max(np.mean(overshoot ** 2, axis=1)) - 0.035 * filt.gain)
+            if score > best_score:
+                best, best_score = filt, score
+    return sorted([*cuts, best], key=lambda filt: filt.frequency) if best else cuts
 
 
 def strongest_dip(f, response, low, high):
@@ -153,8 +207,8 @@ class AutoTunePlan:
     tone_high_hz: float
 
 
-def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False):
-    """Derive a descending target and conservative cuts from normalized responses."""
+def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False, channel_checks=()):
+    """Derive a descending target and conservative adjustments from measured responses."""
     _, supported, upper = dsp.spatial_room_response(responses)
     high = int(min(measured_high, fs * 0.45, f[-1]))
     floor = min(200, max(35, measured_low))
@@ -190,19 +244,27 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
 
     excess = band_values(supported - target, search_low, search_high)
     max_cut = round(float(np.clip(np.quantile(excess, 0.93) * 0.85, 2.5, 5.5)), 1) if len(excess) else 2.5
-    filters = fit_room_filters(f, responses, target, search_low, search_high, max_cut=max_cut, fs=fs)
+    filters = fit_auto_room_filters(f, responses, target, search_low, search_high, max_cut,
+                                    fs, calibrated, channel_checks)
     strength = 0
     if filters:
         grid = np.geomspace(search_low, search_high, 360)
         errors = np.stack([np.interp(grid, f, response - target) for response in responses])
+        normal_bass = (grid <= 200) & (np.percentile(errors, 25, axis=0) < 1.5)
+        boost = next((p for p in filters if p.gain > 0), None)
+        boost_band = np.abs(np.log2(grid / boost.frequency)) <= 0.36 if boost else np.zeros_like(grid, dtype=bool)
 
         def cost(percent):
             scaled = [PeakFilter(p.frequency, round(p.gain * percent / 100, 1), p.q) for p in filters]
             gain = combined_response(grid, scaled, fs)
+            if normal_bass.any() and np.mean(gain[normal_bass]) < -0.75:
+                return float("inf")
             residual = errors + gain
             excess = np.maximum(residual - 0.6, 0)
             loss = np.maximum(np.minimum(errors, 0) - residual - 0.35, 0)
-            return float(np.mean(excess ** 2 + 4 * loss ** 2) + 0.18 * np.mean(np.abs(gain)))
+            shortfall = np.maximum(-residual - 0.6, 0) * boost_band
+            scores = np.mean(excess ** 2 + 4 * loss ** 2 + shortfall ** 2, axis=1)
+            return float((scores.sum() + scores[0]) / (len(scores) + 1) + 0.18 * np.mean(np.abs(gain)))
 
         strength = min((0, 45, 60, 75, 90, 100), key=cost)
 

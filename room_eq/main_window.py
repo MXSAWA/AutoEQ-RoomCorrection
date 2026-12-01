@@ -1441,21 +1441,28 @@ class MainWindow(QMainWindow):
             high = min(high, self.mic_calibration["f"][-1])
         return low, high
 
-    def _spatial_responses(self, fraction):
-        def responses(point):
-            f = point["f"]
-            raw = dsp.apply_mic_calibration(f, point["raw_db"], self.mic_calibration)
-            raw = dsp.normalize_log_db(f, raw)
-            smooth = dsp.smooth_db(f, 10 ** (raw / 20), fraction)
-            return raw, dsp.normalize_log_db(f, smooth)
+    def _spatial_responses(self, fraction, include_channels=False):
+        def responses(freq, db):
+            raw = dsp.apply_mic_calibration(freq, db, self.mic_calibration)
+            raw = dsp.normalize_log_db(freq, raw)
+            smooth = dsp.smooth_db(freq, 10 ** (raw / 20), fraction)
+            return raw, dsp.normalize_log_db(freq, smooth)
 
         f = self.measurement["f"]
-        raw, primary = responses(self.measurement)
+        raw, primary = responses(f, self.measurement["raw_db"])
         spatial = [primary]
+        channel_checks = []
         for point in self.measure_points[1:]:
-            _, db = responses(point)
+            _, db = responses(point["f"], point["raw_db"])
             spatial.append(np.interp(f, point["f"], db))
-        return raw, spatial
+        if include_channels and len(self.measure_points) >= 3:
+            for point in self.measure_points:
+                channels = point.get("channel_db")
+                if channels is not None and len(channels) > 1:
+                    for channel in channels:
+                        _, db = responses(point["f"], channel)
+                        channel_checks.append(np.interp(f, point["f"], db))
+        return raw, spatial, channel_checks
 
     def _auto_tune(self):
         problem = self._auto_tune_issue()
@@ -1463,9 +1470,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(problem, 5000)
             return False
         m = self.measurement
-        _, spatial = self._spatial_responses(6)
+        _, spatial, channel_checks = self._spatial_responses(6, include_channels=True)
         plan = tuning.plan_auto_tune(m["f"], spatial, *self._measured_band(),
-                                    m.get("fs", 48000), calibrated=self.mic_calibration is not None)
+                                    m.get("fs", 48000), calibrated=self.mic_calibration is not None,
+                                    channel_checks=channel_checks)
         self._auto_plan = plan
         self._auto_source = (m, len(self.measure_points), self.mic_calibration)
         self._disabled_room_filters.clear()
@@ -1608,28 +1616,37 @@ class MainWindow(QMainWindow):
             self.room_filter_table.setRowCount(len(filters))
             for row, filt in enumerate(filters):
                 active = filt not in self._disabled_room_filters
+                reason = ("多点均有宽带不足，给予小幅补偿。" if filt.gain > 0
+                          else "多点均有明显峰值，给予局部衰减。")
                 checkbox = QTableWidgetItem()
                 checkbox.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
                 checkbox.setData(Qt.UserRole, filt)
                 checkbox.setCheckState(Qt.Checked if active else Qt.Unchecked)
+                checkbox.setToolTip(reason)
                 self.room_filter_table.setItem(row, 0, checkbox)
                 values = (f"{filt.frequency:.1f}", f"{filt.gain:+.1f}",
                           f"{filt.gain * strength:+.1f}" if active else "0.0", f"{filt.q:.2f}")
                 for column, value in enumerate(values, 1):
                     cell = QTableWidgetItem(value)
                     cell.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                    cell.setToolTip(reason)
                     self.room_filter_table.setItem(row, column, cell)
 
         count = len(self.measure_points)
         self.plot_resp.set_channels(None, None)
         if measurement is None:
-            self.lbl_tuning_diagnostics.setText("测完主听位与左右测点后，这里会显示建议调整的低频峰值。")
+            self.lbl_tuning_diagnostics.setText("测完主听位与左右测点后，这里会显示房间校正建议。")
             return
         f = measurement["f"]
         channel_data = measurement.get("channel_db")
-        lines = [f"有效测点 {count} 个。房间 EQ 至少需要 3 个有效位置。"] if count < 3 else [
-            f"有效测点 {count} 个 · {'找到 ' + str(len(filters)) + ' 个可削减的共同峰值' if filters else '未找到值得削减的共同峰值'}。"
-        ]
+        lines = [f"有效测点 {count} 个。"]
+        if count < 3:
+            lines.append("房间 EQ 至少需要 3 个有效位置。")
+        elif filters:
+            cuts = sum(filt.gain < 0 for filt in filters)
+            lines.append(f"建议削减 {cuts} 个共同峰值，补偿 {len(filters) - cuts} 段宽带不足。")
+        else:
+            lines.append("各测点暂无值得校正的频段。")
         if channel_data is not None and len(channel_data) == 2:
             channels = np.stack([dsp.smooth_db(f, 10 ** (ch / 20), 6) for ch in channel_data])
             offset = channels.mean(axis=0)
@@ -1686,7 +1703,8 @@ class MainWindow(QMainWindow):
         m = self.measurement
         fraction = float(self.cb_smooth.currentData() or 6)
         f = m["f"]
-        raw_db, spatial = self._spatial_responses(fraction)
+        automatic = self._auto_plan is not None
+        raw_db, spatial, channel_checks = self._spatial_responses(fraction, include_channels=automatic)
         primary = spatial[0]
         smooth, supported_peak, _ = dsp.spatial_room_response(spatial)
         self._last_smooth = smooth
@@ -1697,10 +1715,16 @@ class MainWindow(QMainWindow):
         f_hi = min(self.spin_high_limit.value(), usable_hi)
         target = dsp.room_target_db(f, supported_peak, tilt, bass, f_lo)
         fs = m.get("fs", 48000)
-        room_filters = tuning.fit_room_filters(
-            f, spatial if self.measure_points else [], target, f_lo, f_hi,
-            max_cut=-self.spin_maxcut.value(), fs=fs,
-        )
+        if automatic:
+            room_filters = tuning.fit_auto_room_filters(
+                f, spatial, target, f_lo, f_hi, -self.spin_maxcut.value(), fs,
+                self.mic_calibration is not None, channel_checks,
+            )
+        else:
+            room_filters = tuning.fit_room_filters(
+                f, spatial if self.measure_points else [], target, f_lo, f_hi,
+                max_cut=-self.spin_maxcut.value(), fs=fs,
+            )
         dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
         self._update_tuning_report(m, room_filters, dip)
         strength = self.slider_strength.value() / 100
@@ -1750,7 +1774,7 @@ class MainWindow(QMainWindow):
         if np.any(gains) or not lines:
             lines.append(dsp.graphic_eq_text(centers, gains))
         text = "\n".join(lines)
-        preamp = dsp.preamp_db(gains)
+        preamp = tuning.required_preamp(centers, gains, filters, fs)
         self.current_eq = {
             "text": text,
             "preamp": preamp,
@@ -1763,7 +1787,7 @@ class MainWindow(QMainWindow):
         }
         self.plot_corr.set_data(f, corr)
         self.txt_eq.setPlainText(f"Preamp: {preamp:.1f} dB\n{text}")
-        self.lbl_preamp.setText(f"建议前置增益 Preamp: {preamp:.1f} dB")
+        self.lbl_preamp.setText(f"前置增益 {preamp:.1f} dB · 按整套 EQ 的峰值留出余量")
         self.btn_play_b.setEnabled(self.audition_source is not None and quality_ok)
 
     def _save_ref(self):

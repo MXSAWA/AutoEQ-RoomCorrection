@@ -70,6 +70,45 @@ class TestParametricCalibration(unittest.TestCase):
         self.assertGreater(np.interp(55, f, applied), -1)
         self.assertGreater(np.interp(260, f, applied), -1)
 
+    def test_auto_boost_requires_shared_broad_deficit_and_usable_extension(self):
+        f = self.f
+        natural = dsp.target_curve_db(f, -0.7, 3)
+        broad = 4 * np.exp(-0.5 * (np.log2(f / 153) / 0.44) ** 2)
+        narrow = 12 * np.exp(-0.5 * (np.log2(f / 153) / 0.09) ** 2)
+        rolloff = 14 / (1 + (f / 150) ** 6)
+
+        def fit(positions, channel_checks=(), calibrated=False):
+            _, supported, _ = dsp.spatial_room_response(positions)
+            plan = tuning.plan_auto_tune(f, positions, 20, 20000, 48000, calibrated, channel_checks)
+            target = dsp.room_target_db(f, supported, plan.tilt, plan.bass, plan.low_hz)
+            filters = tuning.fit_auto_room_filters(
+                f, positions, target, plan.low_hz, plan.high_hz, plan.max_cut, 48000,
+                calibrated, channel_checks,
+            )
+            return plan, [p for p in filters if p.gain > 0]
+
+        points = [natural - broad, natural - broad * 0.95, natural - broad * 1.05]
+        plan, boosts = fit(points)
+        self.assertGreater(plan.room_strength, 0)
+        self.assertEqual(len(boosts), 1)
+        self.assertAlmostEqual(boosts[0].frequency, 153, delta=21)
+        self.assertLessEqual(boosts[0].gain, 1.5)
+        self.assertLessEqual(fit(points, calibrated=True)[1][0].gain, 2)
+        for positions in ([natural] * 3, points[:2], [points[0], natural, natural],
+                          [natural - narrow] * 3, [natural - rolloff] * 3):
+            self.assertEqual(fit(positions)[1], [])
+        self.assertEqual(fit(points, channel_checks=[natural])[1], [])
+
+    def test_preamp_accounts_for_overlapping_peq_and_graphic_gain(self):
+        centers = np.array([20, 145, 20000])
+        gains = np.array([0, 1.2, 0])
+        boost = tuning.PeakFilter(145, 1.5, 1.05)
+        preamp = tuning.required_preamp(centers, gains, [boost], 48000)
+        self.assertLessEqual(preamp, -2.7)
+        self.assertGreaterEqual(preamp, -2.8)
+        cut = tuning.PeakFilter(145, -1.5, 1.05)
+        self.assertAlmostEqual(tuning.required_preamp(centers, gains, [cut], 48000), -0.8, delta=0.2)
+
     def test_native_peq_preview_matches_predicted_relative_gain(self):
         fs = 48000
         t = np.arange(fs * 2) / fs
