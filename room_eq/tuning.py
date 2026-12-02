@@ -315,6 +315,128 @@ def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrat
     return sorted([*cuts, best], key=lambda filt: filt.frequency) if best else cuts
 
 
+def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=(), *,
+                           max_boost=None, max_filters=6, trusted=None, repeated=False):
+    """Fit the main seat per channel. Nearby seats and repeats qualify peaks."""
+    from scipy.optimize import least_squares
+    from scipy.signal import find_peaks
+
+    high = min(high, fs * 0.45)
+    if len(positions) < 3 or high <= low or not max_filters:
+        return []
+    max_cut = np.floor(max_cut * 10 + 1e-8) / 10
+    grid = np.geomspace(low, high, 360)
+    log_grid = np.log2(grid)
+    usable = np.ones_like(grid, dtype=bool) if trusted is None else np.interp(grid, f, trusted) > 0.999
+    if not usable.any():
+        return []
+    groups = stereo_groups(positions, channel_checks) or (positions,)
+    names = ("L", "R") if len(groups) == 2 else ("all",)
+    errors = np.stack([[np.interp(grid, f, db - target) for db in group] for group in groups])
+    primary = errors[:, 0]
+    protected = np.minimum(primary, 0) - 0.4
+    channel_masks = {name: np.array([name in ("all", ch) for ch in names]) for name in (*names, "all")}
+
+    def residual(response):
+        corrected = primary + response
+        excess = np.maximum(corrected - 0.35, 0)
+        loss = np.maximum(protected - corrected, 0)
+        return np.stack((excess[:, usable], 1.8 * loss[:, usable], 0.19 * response[:, usable]))
+
+    seeds = []
+    for name, traces in zip(names, errors, strict=True):
+        indexes, _ = find_peaks(traces[0], height=2.2, prominence=1.6)
+        for index in indexes:
+            offset = log_grid - log_grid[index]
+            region = np.abs(offset) <= 0.22
+            if grid[index] < low * 1.08 or grid[index] > high / 1.08 or not usable[region].all():
+                continue
+            near = np.abs(offset) <= 1 / 12
+            shoulders = [np.interp(log_grid[index] + step, log_grid, trace)
+                         for trace in traces for step in (-0.28, 0.28)]
+            local_prominence = np.max(traces[:, near], axis=1) - np.max(np.reshape(shoulders, (-1, 2)), axis=1)
+            corroborated = np.any((local_prominence[1:] >= 0.8) & (traces[1:, near].max(axis=1) >= 1.2))
+            if local_prominence[0] >= 1.4 and (corroborated or repeated):
+                seeds.append((name, index))
+
+    candidates = []
+    for name, index in seeds:
+        frequency = round(float(grid[index]), 1)
+        channels = [name]
+        if name == "L" and any(ch == "R" and abs(log_grid[j] - log_grid[index]) <= 1 / 14
+                               and abs(primary[0, index] - primary[1, j]) <= 1 for ch, j in seeds):
+            channels.insert(0, "all")
+        peak = min(max_cut, float(primary[channel_masks[name], index].max()))
+        if peak < 0.5:
+            continue
+        for channel in channels:
+            for q in (1.4, 2.2, 3.5, 5.5, 8.0, 12.0) if frequency < 200 else (1.4, 2.2, 3.5, 5.5):
+                for fraction in (0.55, 0.8, 1):
+                    filt = PeakFilter(frequency, -round(fraction * peak, 1), q, channel)
+                    shape = channel_masks[channel][:, None] * filt.response(grid, fs)
+                    candidates.append((filt, shape))
+
+    def channel_score(response):
+        return np.mean(residual(response) ** 2, axis=(0, 2))
+
+    response = np.zeros_like(primary)
+    selected = []
+    for _ in range(max_filters):
+        before = channel_score(response)
+        best, best_improvement = None, 0.006
+        for filt, shape in candidates:
+            mask = channel_masks[filt.channel]
+            if any(abs(np.log2(filt.frequency / other.frequency)) < 1 / 8
+                   and np.any(mask & channel_masks[other.channel]) for other in selected):
+                continue
+            corrected = response + shape
+            if corrected.min() < -min(9, max_cut + 2):
+                continue
+            improvement = before - channel_score(corrected)
+            if np.all(improvement[mask] > 0) and improvement.sum() > best_improvement:
+                best, best_improvement = (filt, corrected), float(improvement.sum())
+        if best is None:
+            break
+        filt, response = best
+        selected.append(filt)
+
+    if selected:
+        def bank(params):
+            return [PeakFilter(fc, gain, q, filt.channel)
+                    for (fc, gain, q), filt in zip(params.reshape(-1, 3), selected, strict=True)]
+
+        def curve(filters):
+            return np.stack([combined_response(grid, filters, fs, channel) for channel in names])
+
+        def objective(params):
+            shape = curve(bank(params))
+            overflow = np.maximum(-shape - min(9, max_cut + 2), 0)
+            return np.r_[residual(shape).ravel(), (3 * overflow).ravel()]
+
+        initial = [(p.frequency, p.gain, p.q) for p in selected]
+        lower = [(max(low, p.frequency / 1.07), -max_cut, 1.4) for p in selected]
+        upper = [(min(high, p.frequency * 1.07), 0, 12 if p.frequency < 200 else 5.5) for p in selected]
+        refined = least_squares(objective, np.ravel(initial), bounds=(np.ravel(lower), np.ravel(upper)), max_nfev=32)
+        optimized = [PeakFilter(round(p.frequency, 1), round(p.gain, 1), round(p.q, 2), p.channel)
+                     for p in bank(refined.x) if round(p.gain, 1)]
+        adjusted = curve(optimized)
+        original_score = channel_score(response)
+        updated_score = channel_score(adjusted)
+        if (adjusted.min() >= -min(9, max_cut + 2) and updated_score.sum() < original_score.sum()
+                and np.all(updated_score <= original_score + 0.002)):
+            selected, response = optimized, adjusted
+
+    if len(selected) < max_filters and (max_boost is None or max_boost > 0):
+        boosts = fit_auto_room_filters(f, positions, target, low, high, 0, fs, calibrated, channel_checks,
+                                       max_boost=max_boost, max_filters=1, trusted=trusted)
+        if boosts:
+            corrected = (primary + response)[:, usable]
+            lifted = corrected + boosts[0].response(grid[usable], fs)
+            if np.all(np.mean(lifted ** 2, axis=1) < np.mean(corrected ** 2, axis=1)):
+                selected.extend(boosts)
+    return sorted(selected, key=lambda filt: filt.frequency)
+
+
 def strongest_dip(f, response, low, high):
     """Find a local depression below both shoulders, away from band edges."""
     if high <= low * 1.5:
@@ -390,7 +512,7 @@ def fit_upper_peak(f, responses, measured_low, measured_high, trusted=None):
 
 
 def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False, channel_checks=(), trusted=None,
-                   target_shape=None, room_gain=None):
+                   target_shape=None, room_gain=None, repeated=False):
     """Derive a descending target and conservative adjustments from measured responses."""
     _, supported, upper = dsp.spatial_room_response(responses)
     high = int(min(measured_high, fs * 0.45, f[-1]))
@@ -434,46 +556,19 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
     target = dsp.room_target_db(f, supported, tilt, bass, search_low, bass_fc=bass_fc,
                                 treble_start_hz=treble_start, trusted=trusted, room_gain=room_gain)
 
-    excess = band_values(supported - target, search_low, search_high)
-    max_cut = round(float(np.clip(np.quantile(excess, 0.93) * 0.85, 2.5, 5.5)), 1) if len(excess) else 2.5
-    filters = fit_auto_room_filters(f, responses, target, search_low, search_high, max_cut,
-                                    fs, calibrated, channel_checks, trusted=trusted)
+    groups = stereo_groups(responses, channel_checks)
+    main = np.max([group[0] for group in groups], axis=0) if groups else responses[0]
+    excess = band_values(main - target, search_low, search_high)
+    max_cut = round(float(np.clip(np.quantile(excess, 0.97), 3.5, 8)), 1) if len(excess) else 3.5
+    max_filters = 6
+    filters = fit_listening_position(f, responses, target, search_low, search_high, max_cut, fs, calibrated,
+                                     channel_checks, max_filters=max_filters, trusted=trusted, repeated=repeated)
     boost = next((p for p in filters if p.gain > 0), None)
-    strength = 0
-    if filters:
-        grid = np.geomspace(search_low, search_high, 360)
-        groups = stereo_groups(responses, channel_checks)
-        names = ("L", "R") if groups else ("all",)
-        data = groups or (responses,)
-        errors = np.stack([[np.interp(grid, f, response - target) for response in group] for group in data])
-        usable = np.ones_like(grid, dtype=bool)
-        if trusted is not None:
-            usable = np.interp(grid, f, trusted) > 0.999
-        protected = (np.percentile(errors, 25, axis=1) < 1.5) & usable
-        bass_masks = [(grid >= start) & (grid < end) for start, end in BASS_BANDS]
-        boost_band = np.abs(np.log2(grid / boost.frequency)) <= 0.36 if boost else np.zeros_like(grid, dtype=bool)
-
-        def cost(percent):
-            scaled = [replace(p, gain=round(p.gain * percent / 100, 1)) for p in filters]
-            gain = np.stack([combined_response(grid, scaled, fs, name) for name in names])
-            for gain_row, channel_protection in zip(gain, protected, strict=True):
-                for mask in bass_masks:
-                    values = gain_row[mask & channel_protection]
-                    if len(values) >= 6 and np.mean(values) < -0.75:
-                        return float("inf")
-            residual = errors + gain[:, None, :]
-            excess = np.maximum(residual - 0.6, 0)
-            loss = np.maximum(np.minimum(errors, 0) - residual - 0.35, 0)
-            shortfall = np.maximum(-residual - 0.6, 0) * boost_band
-            scores = np.mean((excess ** 2 + 4 * loss ** 2 + shortfall ** 2)[..., usable], axis=2)
-            return float(np.mean((scores.sum(axis=1) + scores[:, 0]) / (scores.shape[1] + 1))
-                         + 0.18 * np.mean(np.abs(gain)))
-
-        strength = min((0, 15, 25, 35, 45, 60, 75, 90, 100), key=cost)
+    strength = 100 if filters else 0
 
     upper_peak = None
     if calibrated and len(responses) >= 3:
         upper_peak = fit_upper_peak(f, (*responses, *channel_checks), measured_low, high, trusted)
     return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, upper_peak, high,
                         room_boost_limit(calibrated) if boost else 0, bass_fc, treble_start,
-                        len(filters))
+                        max_filters)

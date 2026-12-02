@@ -572,6 +572,9 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertTrue(all(filt.channel == "L" for filt in window.current_eq["room_filters"]))
             self.assertEqual(np.interp(110, f, window.current_eq["channel_corr"][1]), 0)
             self.assertIn("80–150 Hz", window.lbl_bass_outcome.text())
+            self.assertIn("主听位预估", window.lbl_tuning_diagnostics.text())
+            self.assertIn("左声道", window.lbl_tuning_diagnostics.text())
+            self.assertIn("右声道", window.lbl_tuning_diagnostics.text())
             manual = tuning.PeakFilter(2200, -2, 1, "R")
             window._manual_filters.append(manual)
             window._recompute()
@@ -586,6 +589,7 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIn("左声道 · 实测变化与当前 EQ 的预期相符", summary)
             self.assertIn("右声道 · 实测变化与当前 EQ 的预期相符", summary)
             self.assertIn("调整频段与目标的偏差", summary)
+            self.assertEqual(summary.count("Hz · 原始 "), 2)
 
     def test_prediction_and_verification_keep_the_original_midrange_reference(self):
         from room_eq import dsp

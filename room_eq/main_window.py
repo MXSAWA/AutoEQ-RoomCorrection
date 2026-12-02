@@ -107,6 +107,7 @@ class MainWindow(QMainWindow):
         self._locked_room_gain = None
         self._auto_plan = None
         self._auto_source = None
+        self._room_fit_cache = None
         self._tuning_hints = {}
         self._seeking = False
         self.audition_source = None
@@ -1727,6 +1728,20 @@ class MainWindow(QMainWindow):
                 current_target = offset is not None and current and current.get("target") is not None and (
                     current["text"], current["preamp"]) == (eq["text"], eq["preamp"])
                 target = np.interp(grid, base["f"], current["target"]) if current_target else None
+                focus = None
+                if target is not None and self._auto_plan is not None:
+                    fit_low = max(low, self.spin_low_limit.value())
+                    fit_high = min(high, self.spin_high_limit.value(), base["fs"] * 0.45)
+                    if fit_high > fit_low:
+                        bins = np.geomspace(fit_low, fit_high, 360)
+                        trusted, _ = self._measurement_evidence(base["f"])
+                        usable_focus = tuning.trusted_bins(bins, after.get("snr"), after["f0"], after["f1"])
+                        if trusted is not None:
+                            usable_focus &= np.interp(bins, base["f"], trusted) > 0.999
+                        if usable_focus.sum() >= 8:
+                            focus = bins[usable_focus]
+                            focus_target = np.interp(focus, base["f"], current["target"])
+                            focus_reference = self._response_reference(12)
                 for channel in channels:
                     before = np.interp(grid, base["f"], self._smoothed_response(base, fraction, channel=channel))
                     predicted = np.interp(
@@ -1749,6 +1764,19 @@ class MainWindow(QMainWindow):
                         ]
                         old, modeled, actual = deviations
                         lines.append(f"调整频段与目标的偏差 · 原始 {old:.1f} / 预估 {modeled:.1f} / 实测 {actual:.1f} dB RMS")
+                    if focus is not None:
+                        # Use identical frequency bins and the original level for all three curves.
+                        responses = (
+                            (base, self._smoothed_response(base, 12, channel=channel)),
+                            (base, self._smoothed_response(base, 12, filters, graphic, channel, balance)),
+                            (after, self._smoothed_response(after, 12, channel=channel) + offset),
+                        )
+                        errors = [np.sqrt(np.mean((np.interp(focus, point["f"], curve)
+                                                   - focus_reference - focus_target) ** 2))
+                                  for point, curve in responses]
+                        old, modeled, actual = errors
+                        lines.append(f"主听位 {fit_low:g}–{fit_high:g} Hz · 原始 {old:.2f} / "
+                                     f"预估 {modeled:.2f} / 实测 {actual:.2f} dB RMS")
                 if any(balance) and stereo:
                     fs = base.get("fs", 48000)
                     left, right = (tuning.combined_response(grid, filters, fs, channel) for channel in channels)
@@ -1905,8 +1933,8 @@ class MainWindow(QMainWindow):
             repeat_db = np.atleast_2d(repeat.get("channel_db", repeat["raw_db"]))
             changes = []
             for original, repeated in zip(base_db, repeat_db, strict=True):
-                first = dsp.smooth_db(f, 10 ** (original / 20), 6)
-                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), 6)
+                first = dsp.smooth_db(f, 10 ** (original / 20), 12)
+                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), 12)
                 changes.append(dsp.normalize_log_db(f, first) -
                                dsp.normalize_log_db(f, np.interp(f, repeat["f"], second)))
             delta = np.max(np.abs(changes), axis=0)
@@ -1952,7 +1980,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(problem, 5000)
             return False
         m = self.measurement
-        _, spatial, channel_checks = self._spatial_responses(6, include_channels=True)
+        _, spatial, channel_checks = self._spatial_responses(12, include_channels=True)
         trusted, _ = self._measurement_evidence(m["f"])
         target_shape = None
         if self.chk_lock_target.isChecked():
@@ -1961,13 +1989,14 @@ class MainWindow(QMainWindow):
         plan = tuning.plan_auto_tune(m["f"], spatial, *self._measured_band(),
                                     m.get("fs", 48000), calibrated=self.mic_calibration is not None,
                                     channel_checks=channel_checks, trusted=trusted, target_shape=target_shape,
-                                    room_gain=self._locked_room_gain)
+                                    room_gain=self._locked_room_gain, repeated=self._repeat_measurement is not None)
         self._auto_plan = plan
+        self._room_fit_cache = None
         self._auto_source = (m, len(self.measure_points), self.mic_calibration, self._repeat_measurement)
         self.btn_advanced.setChecked(True)
         self.btn_tone_options.setChecked(True)
         self._restore_suggestion()
-        self.statusBar().showMessage("建议已填入左侧。可修改参数，或进入 A/B 试听。", 6000)
+        self.statusBar().showMessage("主听位方案已填入左侧。可查看预估误差，或进入 A/B 试听。", 6000)
         return True
 
     def _tuning_controls(self):
@@ -2068,6 +2097,7 @@ class MainWindow(QMainWindow):
             self.spin_upper_gain.setValue(0)
         self.lbl_strength.setText("0%")
         self._auto_plan = self._auto_source = None
+        self._room_fit_cache = None
 
     def _upper_peak_summary(self):
         if self._auto_plan is None:
@@ -2253,6 +2283,8 @@ class MainWindow(QMainWindow):
                 active = filt not in (self._disabled_manual_filters if manual else self._disabled_room_filters)
                 reason = ("多点均有宽带不足，给予小幅补偿。" if filt.gain > 0
                           else "多点均有明显峰值，给予局部衰减。")
+                if self._auto_plan is not None and filt.gain < 0:
+                    reason = "按主听位拟合的削峰。有相邻测点或主听位原位复测支持。"
                 if manual:
                     reason = "手动滤波器，增益可独立编辑。"
                 checkbox = QTableWidgetItem()
@@ -2287,7 +2319,7 @@ class MainWindow(QMainWindow):
         elif filters:
             cuts = sum(filt.gain < 0 and filt.channel == "all" for filt in filters)
             side = sum(filt.channel != "all" for filt in filters)
-            lines.append(f"建议削减 {cuts} 个双声道共同峰值、{side} 个单侧峰值，补偿 {len(filters) - cuts - side} 段宽带不足。")
+            lines.append(f"建议削减 {cuts} 段共同峰值、{side} 段单侧峰值，补偿 {len(filters) - cuts - side} 段宽带不足。")
         else:
             lines.append("各测点暂无值得校正的频段。")
         if channel_data is not None and len(channel_data) == 2:
@@ -2369,18 +2401,35 @@ class MainWindow(QMainWindow):
         f_lo = max(self.spin_low_limit.value(), measured_lo)
         measured_hi = min(point.get("f1", 20000) for point in self.measure_points or [m])
         f_hi = min(self.spin_high_limit.value(), usable_hi)
+        fit_spatial, fit_channels = spatial, channel_checks
+        if self._auto_plan is not None and fraction != 12:
+            _, fit_spatial, fit_channels = self._spatial_responses(12, include_channels=True)
+        _, fit_supported, _ = dsp.spatial_room_response(fit_spatial)
         room_gain = self._locked_room_gain
         if room_gain is None:
             nominal = dsp.target_curve_db(f, tilt, 0, **target_options)
-            room_gain = dsp.estimate_room_gain(f, supported_peak, nominal, f_lo, trusted)
-        target = dsp.room_target_db(f, supported_peak, tilt, bass, f_lo, room_gain=room_gain, **target_options)
+            room_gain = dsp.estimate_room_gain(f, fit_supported, nominal, f_lo, trusted)
+        target = dsp.room_target_db(f, fit_supported, tilt, bass, f_lo, room_gain=room_gain, **target_options)
         fs = m.get("fs", 48000)
-        room_filters = tuning.fit_auto_room_filters(
-            f, spatial if self.measure_points else [], target, f_lo, f_hi, -self.spin_maxcut.value(), fs,
-            self.mic_calibration is not None, channel_checks, max_boost=max_boost,
-            max_filters=int(self.spin_filter_count.value()),
-            trusted=trusted,
-        )
+        max_cut = -self.spin_maxcut.value()
+        max_filters = int(self.spin_filter_count.value())
+        calibrated = self.mic_calibration is not None
+        positions = fit_spatial if self.measure_points else []
+        if self._auto_plan is None:
+            room_filters = tuning.fit_auto_room_filters(
+                f, positions, target, f_lo, f_hi, max_cut, fs, calibrated, fit_channels,
+                max_boost=max_boost, max_filters=max_filters, trusted=trusted,
+            )
+        else:
+            settings = (f_lo, f_hi, max_cut, max_boost, max_filters, tilt, bass, room_gain, *target_options.values())
+            if self._room_fit_cache is None or self._room_fit_cache[0] != settings:
+                room_filters = tuning.fit_listening_position(
+                    f, positions, target, f_lo, f_hi, max_cut, fs, calibrated, fit_channels,
+                    max_boost=max_boost, max_filters=max_filters, trusted=trusted,
+                    repeated=self._repeat_measurement is not None,
+                )
+                self._room_fit_cache = (settings, room_filters)
+            room_filters = self._room_fit_cache[1]
         dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
         self._update_tuning_report(m, room_filters, dip)
         strength = self.slider_strength.value() / 100
@@ -2401,6 +2450,7 @@ class MainWindow(QMainWindow):
         )
         self.current_eq["target"] = target
         self.current_eq["room_gain"] = room_gain
+        self._show_main_fit(target, f_lo, f_hi, trusted)
         groups = tuning.stereo_groups(spatial, channel_checks)
         self._show_bass_report(f, groups or (spatial,), target, f_lo, usable_hi, trusted, evidence, fs)
         self.plot_resp.set_data(f, raw_db, primary, target)
@@ -2500,6 +2550,34 @@ class MainWindow(QMainWindow):
         self.lbl_bass_outcome.setText("\n".join(rows))
         self.lbl_bass_outcome.setToolTip("按固定频段报告对数频率平均变化。— 表示可用频点不足。数字前置增益另计。")
         self.lbl_bass_outcome.show()
+
+    def _show_main_fit(self, target, low, high, trusted):
+        point = self.measurement
+        high = min(high, point.get("fs", 48000) * 0.45)
+        if self._auto_plan is None or len(self.measure_points) < 3 or high <= low:
+            return
+        f = point["f"]
+        data = point.get("channel_db")
+        stereo = data is not None and len(data) == 2
+        eq = self.current_eq
+        if not stereo and (any(eq["balance_db"]) or any(p.channel != "all" for p in eq["filters"])):
+            return
+        grid = np.geomspace(low, high, 360)
+        if trusted is not None:
+            grid = grid[np.interp(grid, f, trusted) > 0.999]
+        if len(grid) < 8:
+            return
+        desired = np.interp(grid, f, target) + self._response_reference(12)
+        graphic = eq["centers"], eq["gains"]
+        summary = [f"主听位预估 · {low:g}–{high:g} Hz · 与目标的偏差"]
+        for channel in ("L", "R") if stereo else ("all",):
+            original = self._smoothed_response(point, 12, channel=channel)
+            predicted = self._smoothed_response(point, 12, eq["filters"], graphic, channel, eq["balance_db"])
+            before, after = (np.sqrt(np.mean((np.interp(grid, f, curve) - desired) ** 2))
+                             for curve in (original, predicted))
+            label = {"L": "左声道", "R": "右声道", "all": "测量通道"}[channel]
+            summary.append(f"{label} {before:.2f} → {after:.2f} dB RMS")
+        self.lbl_tuning_diagnostics.setText(self.lbl_tuning_diagnostics.text() + "\n" + "\n".join(summary))
 
     def _display_eq(self, f, tone, band, quality_ok, filters=(), manual_filters=(), fs=48000, *, upper_filter=None):
         anchors = [value for value in band if 20 <= value <= 20000]
@@ -3097,7 +3175,7 @@ class MainWindow(QMainWindow):
                 room_text = "三点测量后可计算房间校正"
             elif plan.room_strength:
                 high = min(plan.high_hz, plan.tone_high_hz)
-                room_text = f"建议 {plan.low_hz}–{high:g} Hz，滤波增益 {plan.room_strength}%"
+                room_text = f"主听位拟合 {plan.low_hz}–{high:g} Hz，滤波增益 {plan.room_strength}%"
             else:
                 room_text = "建议保留当前低频"
             auto_text = (

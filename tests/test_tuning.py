@@ -118,6 +118,39 @@ class TestParametricCalibration(unittest.TestCase):
         delta = 20 * np.log10(np.linalg.norm(applied[fs // 2:, 0]) / np.linalg.norm(applied[fs // 2:, 1]))
         self.assertAlmostEqual(delta, 5, places=2)
 
+    def test_main_seat_fit_corrects_channels_at_their_own_frequencies(self):
+        f = self.f
+        fs = 48000
+        left_peak = -tuning.PeakFilter(106.8, -6, 5.2).response(f, fs)
+        right_peak = -tuning.PeakFilter(139.2, -5, 4.8).response(f, fs)
+        left = [left_peak, left_peak * 0.4, np.zeros_like(f)]
+        right = [right_peak, np.zeros_like(f), right_peak * 0.45]
+        combined = [dsp.mean_power_db(pair) for pair in zip(left, right, strict=True)]
+        filters = tuning.fit_listening_position(
+            f, combined, np.zeros_like(f), 40, 300, 8, fs, False,
+            [curve for pair in zip(left, right, strict=True) for curve in pair],
+        )
+        self.assertEqual({p.channel for p in filters}, {"L", "R"})
+        mask = (f >= 40) & (f <= 300)
+        for channel, original in zip(("L", "R"), (left_peak, right_peak), strict=True):
+            corrected = original + tuning.combined_response(f, filters, fs, channel)
+            self.assertLess(np.linalg.norm(corrected[mask]), 0.25 * np.linalg.norm(original[mask]))
+
+    def test_main_seat_repeat_can_confirm_an_isolated_peak_but_not_a_null(self):
+        f = self.f
+        clean = np.zeros_like(f)
+        peak = -tuning.PeakFilter(92.6, -7, 6.1).response(f, 48000)
+        null = tuning.PeakFilter(172, -17, 8).response(f, 48000)
+        readings = [peak + null, clean, clean]
+        args = (f, readings, clean, 40, 300, 8, 48000, False)
+        self.assertEqual(tuning.fit_listening_position(*args), [])
+        filters = tuning.fit_listening_position(*args, repeated=True)
+        self.assertEqual(len(filters), 1)
+        filt = filters[0]
+        self.assertAlmostEqual(filt.frequency, 92.6, delta=1)
+        self.assertLess(filt.gain, -6)
+        self.assertEqual(tuning.fit_listening_position(*args, repeated=True, trusted=f > 120), [])
+
     def test_auto_tune_prefers_supported_peak_and_leaves_broad_bass_in_place(self):
         f = self.f
         natural = dsp.target_curve_db(f, -0.7, 4)
