@@ -329,7 +329,9 @@ def room_target_db(f, measured_db, tilt, bass, low_limit, *, bass_fc=150, treble
     f = np.asarray(f)
     target = target_curve_db(f, tilt, bass, bass_fc=bass_fc, treble_start_hz=treble_start_hz)
     if room_gain is None:
-        room_gain = estimate_room_gain(f, measured_db, target, low_limit, trusted)
+        # Estimate the measured bass baseline before adding the requested offset.
+        base = target_curve_db(f, tilt, 0, bass_fc=bass_fc, treble_start_hz=treble_start_hz)
+        room_gain = estimate_room_gain(f, measured_db, base, low_limit, trusted)
     room_shelf = 1 / (1 + (f / 180) ** 2) - 1 / (1 + (1000 / 180) ** 2)
     return target + room_gain * room_shelf
 

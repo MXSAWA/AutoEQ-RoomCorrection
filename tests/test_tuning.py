@@ -64,11 +64,13 @@ class TestParametricCalibration(unittest.TestCase):
         extended = tuning.plan_auto_tune(f, [bright] * 3, 20, 20000, 48000, calibrated=True)
         restricted = tuning.plan_auto_tune(f, [bright], 20, 4000, 48000)
         self.assertGreater(extended.low_hz, normal.low_hz + 40)
-        self.assertGreater(normal.bass, 2)
+        self.assertEqual(normal.bass, 1.5)
+        self.assertLess(extended.bass, normal.bass)
+        self.assertEqual(tuning.plan_auto_tune(f, [natural], 150, 20000, 48000).bass, 0)
         self.assertIsNone(normal.upper_peak)
         self.assertIsNone(extended.upper_peak)
         self.assertLessEqual(restricted.tone_high_hz, 4000)
-        self.assertLess(normal.tilt, 0)
+        self.assertEqual((normal.tilt, normal.treble_start_hz, normal.bass_fc), (-0.5, 3000, 150))
 
     def test_auto_upper_cut_requires_a_shared_trusted_peak_and_preserves_top_octave(self):
         f = self.f

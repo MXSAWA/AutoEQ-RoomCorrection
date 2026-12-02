@@ -347,6 +347,9 @@ def protected_bass_band(f, supported, target, low, high):
 
 BASS_BANDS = ((40, 80), (80, 150), (150, 200))
 UPPER_PEAK_MAX_CUT = 1.5
+DEFAULT_TARGET_TILT = -0.5
+DEFAULT_TREBLE_START = 3000
+AUTO_BASS_OFFSET = 1.5
 
 
 def fit_upper_peak(f, responses, measured_low, measured_high, trusted=None):
@@ -408,20 +411,14 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
     search_low = max(low, measured_low)
     search_high = min(control_high, high)
 
-    tilt = -0.7
-    if calibrated and measured_low <= 800 and high >= 7500:
-        middle = band_values(supported, 800, 1600)
-        top = band_values(supported, 3800, 7500)
-        if len(middle) and len(top):
-            slope = (np.median(top) - np.median(middle)) / np.log2(5300 / 1130)
-            tilt = round(float(np.clip(slope, -1.2, -0.6)), 1)
+    tilt = DEFAULT_TARGET_TILT
+    treble_start = DEFAULT_TREBLE_START
     bass_fc = int(np.clip(10 * round(1.4 * search_low / 10), 150, 220))
-    treble_start = 1000
-    base = dsp.target_curve_db(f, tilt, 0, bass_fc=bass_fc, treble_start_hz=treble_start)
-    bass_weight = dsp.target_curve_db(f, tilt, 1, bass_fc=bass_fc, treble_start_hz=treble_start) - base
-    usable_bass = band_values((supported - base) / np.maximum(bass_weight, 0.1),
-                              max(65, search_low * 1.12), 175)
-    bass = round(float(np.clip(np.quantile(usable_bass, 0.35), 0, 6)), 1) if len(usable_bass) else 0.0
+    bass = 0.0
+    usable_bass = band_values(supported, max(65, search_low * 1.12), 175)
+    if len(usable_bass):
+        # The full offset is available at 90 Hz and below. Fade it to zero by 145 Hz.
+        bass = round(float(AUTO_BASS_OFFSET * np.clip((145 - search_low) / 55, 0, 1)), 1)
     if target_shape is not None:
         tilt, bass, bass_fc, treble_start = target_shape
     target = dsp.room_target_db(f, supported, tilt, bass, search_low, bass_fc=bass_fc,

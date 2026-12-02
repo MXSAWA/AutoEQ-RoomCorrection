@@ -34,6 +34,15 @@ class TestSpatialTuning(unittest.TestCase):
         after = dsp.listening_correction(f, shelf, target, strength=0.9)
         self.assertGreater(np.interp(90, f, after) - np.interp(90, f, before), 1.3)
 
+    def test_bass_offset_adds_to_the_measured_baseline(self):
+        f = self.f
+        shelf = 3 / (1 + (f / 180) ** 2)
+        low = dsp.room_target_db(f, shelf, -0.5, 0, 40, treble_start_hz=3000)
+        high = dsp.room_target_db(f, shelf, -0.5, 1.5, 40, treble_start_hz=3000)
+        expected = dsp.target_curve_db(f, 0, 1.5)
+        np.testing.assert_allclose(high - low, expected, atol=1e-12)
+        self.assertGreater(np.interp(80, f, high - low), 1)
+
     def test_tone_controls_change_wide_bands_and_protect_low_extension(self):
         f = np.array([20, 40, 80, 160, 1150, 2300, 4600, 10000, 20000])
         presence = dsp.tone_adjustment_db(f, 0, 3.5, 0, 80, 20000)

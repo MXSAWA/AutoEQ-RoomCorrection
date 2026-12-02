@@ -307,12 +307,13 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(target_box)
         tg = target_box.layout()
         self.spin_tilt, self.spin_bass, self.spin_bass_fc, self.spin_treble_start = self._numeric_controls(tg, (
-            ("目标斜率", -1.5, 1.5, -0.7, 0.1, " dB/oct",
+            ("目标斜率", -1.5, 1.5, tuning.DEFAULT_TARGET_TILT, 0.1, " dB/oct",
              "以 1 kHz 为参考。负值让曲线从低频向高频下降。"),
             ("低频目标偏移", 0, 6, 0, 0.1, " dB",
              "在估算的实测低频基线上增加目标电平。调整结果可在 EQ 增益图查看。"),
             ("低频架转折", 60, 300, 150, 5, " Hz", "控制低频目标偏移从哪个频段开始过渡。"),
-            ("高频下降起点", 1000, 6000, 1000, 100, " Hz", "1 kHz 到该频率之间保留平缓目标，之后按目标斜率下降。"),
+            ("高频下降起点", 1000, 6000, tuning.DEFAULT_TREBLE_START, 100, " Hz",
+             "1 kHz 到该频率之间保留平缓目标，之后按目标斜率下降。"),
         ))
         for control in (self.spin_bass_fc, self.spin_treble_start):
             control.setDecimals(0)
@@ -2189,7 +2190,7 @@ class MainWindow(QMainWindow):
             self.lbl_bass_outcome.clear()
             self.lbl_bass_outcome.hide()
             self._update_tuning_report(None, [])
-            f = np.geomspace(20, 20000, 1000)
+            f = np.unique(np.r_[np.geomspace(20, 20000, 1000), 1000, self.spin_treble_start.value()])
             empty = np.array([])
             self.plot_resp.set_data(empty, empty, empty, empty)
             target = dsp.target_curve_db(f, tilt, bass, **target_options)
@@ -2226,7 +2227,7 @@ class MainWindow(QMainWindow):
         f_hi = min(self.spin_high_limit.value(), usable_hi)
         room_gain = self._locked_room_gain
         if room_gain is None:
-            nominal = dsp.target_curve_db(f, tilt, bass, **target_options)
+            nominal = dsp.target_curve_db(f, tilt, 0, **target_options)
             room_gain = dsp.estimate_room_gain(f, supported_peak, nominal, f_lo, trusted)
         target = dsp.room_target_db(f, supported_peak, tilt, bass, f_lo, room_gain=room_gain, **target_options)
         fs = m.get("fs", 48000)
@@ -2942,7 +2943,8 @@ class MainWindow(QMainWindow):
                 room_text = "建议保留当前低频"
             auto_text = (
                 f"智能建议 · {count_text} · {room_text}。\n"
-                f"目标斜率 {plan.tilt:+.1f} dB/oct · 低频目标偏移 {plan.bass:+.1f} dB。\n"
+                f"目标 {plan.tilt:+.1f} dB/oct · 低频目标 {plan.bass:+.1f} dB · "
+                f"{plan.treble_start_hz / 1000:g} kHz 起降。\n"
                 f"{'中高频削峰 · ' if plan.upper_peak else ''}{self._upper_peak_summary()}"
             )
         self.lbl_auto_plan.setText(auto_text)
