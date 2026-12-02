@@ -10,6 +10,13 @@ from . import dsp
 MIN_BAND_SNR = 14.0
 
 
+def usable_sweep_bands(snr, low, high):
+    if snr is None:
+        return 0
+    centers, values = snr
+    return np.count_nonzero((centers >= low) & (centers <= high) & (values >= MIN_BAND_SNR))
+
+
 def trusted_bins(f, snr, low, high):
     if snr is None:
         return np.ones_like(f, dtype=bool)

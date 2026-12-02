@@ -127,6 +127,40 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.btn_work_add.text(), "测右侧测点")
             self.assertEqual(window.point_cards[1][1].text(), "已完成")
 
+    def test_standalone_level_check_reports_each_channel_without_replacing_points(self):
+        devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]
+        with patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value={"installed": False}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            point = {"setup": window._measurement_setup(), "channels": 2}
+            window.measurement = point
+            window.measure_points = [point]
+            with patch.object(window, "_begin_measure") as begin:
+                window.btn_check_level.click()
+                params = begin.call_args.args[0]
+            self.assertTrue(params["check_only"])
+            window._active_measurement = params
+            window._set_measuring(True)
+            self.assertFalse(window.btn_check_level.isEnabled())
+            window._on_level_check_started(1, 2)
+            self.assertIn("右声道（2/2）", window.lbl_sweep_phase.text())
+            window._on_level_check_ready({
+                "passed": False,
+                "readings": [
+                    {"peak": 0.1, "noise_rms": 0.0001, "issue": ""},
+                    {"peak": 0.001, "noise_rms": 0.001, "issue": "weak"},
+                ],
+            })
+            self.assertFalse(window._measuring)
+            self.assertEqual(window.measure_points, [point])
+            self.assertIn("左 · 峰值 -20.0", window.lbl_level_check_status.text())
+            self.assertIn("右 · 峰值 -60.0", window.lbl_level_check_status.text())
+            self.assertIn("信号过弱", window.lbl_level_check_status.text())
+            window.slider_level.setValue(55)
+            self.assertFalse(window.lbl_level_check_status.text())
+
     def test_mme_selection_survives_compact_refresh_and_restart(self):
         devices = [
             {"name": "Speakers", "hostapi": 1, "max_output_channels": 2, "max_input_channels": 0},

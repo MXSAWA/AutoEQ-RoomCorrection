@@ -57,8 +57,6 @@ from .workers import (
     PrepareWorker,
 )
 
-MIN_RECORDING_PEAK = 0.02
-MAX_RECORDING_PEAK = 0.98
 APO_DOWNLOAD = "https://sourceforge.net/projects/equalizerapo/files/"
 
 MEASUREMENT_POINTS = (
@@ -86,6 +84,7 @@ class MainWindow(QMainWindow):
         self._restore_eq = None
         self._measure_pending = False
         self._active_measurement = None
+        self._last_level_setup = None
         self.current_eq = None
         self._verify_eq = None
         self.rta_stream = None
@@ -182,7 +181,7 @@ class MainWindow(QMainWindow):
         self.work_progress = QProgressBar()
         self.work_progress.setFixedWidth(127)
         strip_layout.addWidget(self.work_progress)
-        self.btn_work_cancel = QPushButton("取消扫频")
+        self.btn_work_cancel = QPushButton("取消测量")
         self.btn_work_cancel.clicked.connect(self._cancel_measure)
         strip_layout.addWidget(self.btn_work_cancel)
         self.measure_strip.hide()
@@ -872,6 +871,37 @@ class MainWindow(QMainWindow):
         auto_layout.addWidget(self.lbl_auto_plan, 1)
         layout.addWidget(auto_panel)
 
+        measurement_status = QHBoxLayout()
+        self.btn_check_level = QPushButton("检查电平")
+        self.btn_check_level.setToolTip("在当前麦克风位置播放短测试信号。首次检查请先降低音箱音量。")
+        self.btn_check_level.clicked.connect(self._start_level_check)
+        measurement_status.addWidget(self.btn_check_level, 0, Qt.AlignTop)
+        captions = QVBoxLayout()
+        self.lbl_work_activity = QLabel()
+        self.lbl_work_activity.setObjectName("workActivity")
+        self.lbl_work_activity.setWordWrap(True)
+        captions.addWidget(self.lbl_work_activity)
+        self.lbl_level_check_status = QLabel()
+        self.lbl_level_check_status.setObjectName("levelCheckStatus")
+        self.lbl_level_check_status.setWordWrap(True)
+        self.lbl_level_check_status.hide()
+        captions.addWidget(self.lbl_level_check_status)
+        measurement_status.addLayout(captions, 1)
+        layout.addLayout(measurement_status)
+
+        self.btn_work_measure = QPushButton("测主听位")
+        self.btn_work_measure.clicked.connect(self._start_measure)
+        self.btn_work_measure.setToolTip("先检查录音电平，合格后自动开始正式扫频。")
+        self.btn_work_add = QPushButton("添加左右测点")
+        self.btn_work_add.clicked.connect(lambda: self._start_measure(extra_point=True))
+        self.btn_work_demo = QPushButton("加载演示")
+        self.btn_work_demo.clicked.connect(self._toggle_demo)
+        self.btn_work_response = QPushButton("查看左右曲线")
+        self.btn_work_response.clicked.connect(lambda: self.tabs.setCurrentWidget(tab_resp))
+        layout.addWidget(ActionGrid((
+            self.btn_work_measure, self.btn_work_add, self.btn_work_response, self.btn_work_demo,
+        )))
+
         points = QGridLayout()
         points.setSpacing(8)
         for column in range(6):
@@ -897,22 +927,6 @@ class MainWindow(QMainWindow):
                 points.addWidget(card, 1, (index - 3) * 3, 1, 3)
         layout.addLayout(points)
 
-        self.btn_work_measure = QPushButton("测主听位")
-        self.btn_work_measure.clicked.connect(self._start_measure)
-        self.btn_work_add = QPushButton("添加左右测点")
-        self.btn_work_add.clicked.connect(lambda: self._start_measure(extra_point=True))
-        self.btn_work_demo = QPushButton("加载演示")
-        self.btn_work_demo.clicked.connect(self._toggle_demo)
-        self.btn_work_response = QPushButton("查看左右曲线")
-        self.btn_work_response.clicked.connect(lambda: self.tabs.setCurrentWidget(tab_resp))
-        layout.addWidget(ActionGrid((
-            self.btn_work_measure, self.btn_work_add, self.btn_work_response, self.btn_work_demo,
-        )))
-
-        self.lbl_work_activity = QLabel()
-        self.lbl_work_activity.setObjectName("workActivity")
-        self.lbl_work_activity.setWordWrap(True)
-        layout.addWidget(self.lbl_work_activity)
         filters = QFrame()
         filters.setObjectName("filterPanel")
         filter_layout = QVBoxLayout(filters)
@@ -1091,13 +1105,15 @@ class MainWindow(QMainWindow):
         ):
             widget.setEnabled(not active)
         self.chk_stereo_measure.setEnabled(not active)
+        self.btn_rta.setEnabled(not active)
+        self._enable_audition_modes()
         self.btn_mic_cal.setEnabled(not active)
         self.btn_clear_mic_cal.setEnabled(not active)
         self._refresh_apo_ui()
         self.measure_strip.setVisible(active)
         self.btn_work_cancel.setEnabled(active)
         self.lbl_meas_status.setVisible(not active)
-        self.lbl_work_activity.setVisible(not active)
+        self.lbl_work_activity.setVisible(not active and not self.lbl_level_check_status.text())
         if active:
             self._on_measure_progress(0)
         else:
@@ -1145,9 +1161,11 @@ class MainWindow(QMainWindow):
         if params is None:
             return
         index = params["point_index"]
-        point = MEASUREMENT_POINTS[index][0]
-        location = f"验证 · {point}" if params.get("verify") else f"第 {index + 1} 点 · {point}"
-        message = f"麦克风位置：{location}。{phase}"
+        message = phase
+        if index is not None:
+            point = MEASUREMENT_POINTS[index][0]
+            location = f"验证 · {point}" if params.get("verify") else f"第 {index + 1} 点 · {point}"
+            message = f"麦克风位置：{location}。{phase}"
         if no_move:
             message += " 保持麦克风不动。"
         self.lbl_meas_status.setText(message)
@@ -1158,6 +1176,63 @@ class MainWindow(QMainWindow):
     def _on_measure_progress(self, value):
         self.work_progress.setValue(value)
         self.response_overview.set_sweep_progress(value / 100)
+
+    def _show_level_check_status(self, text, state=""):
+        label = self.lbl_level_check_status
+        label.setText(text)
+        label.setVisible(bool(text))
+        self.lbl_work_activity.setVisible(not self._measuring and not text)
+        if state != label.property("state"):
+            label.setProperty("state", state)
+            label.style().unpolish(label)
+            label.style().polish(label)
+
+    def _on_level_check_started(self, index, total):
+        if not self.btn_work_cancel.isEnabled():
+            return
+        channel = ("左声道", "右声道")[index] if total == 2 else "单路输出"
+        self._set_measure_activity(f"正在检查电平 · {channel}（{index + 1}/{total}）。")
+
+    def _on_level_check_ready(self, result):
+        params = self._active_measurement
+        if params is None:
+            return
+        ends_capture = params.get("check_only") or not result["passed"]
+        if not self.btn_work_cancel.isEnabled():
+            if ends_capture:
+                self._on_measure_failed("电平检查已取消")
+            return
+        self._last_level_setup = params["setup"]
+        readings = result["readings"]
+        channels = ("左", "右") if len(readings) == 2 else ("单路",)
+        advice = {
+            "clipped": "削波。请降低扫频电平或麦克风输入音量。",
+            "weak": "信号过弱。请检查音箱输出和麦克风输入音量。",
+            "noisy": "信噪比不足。请暂停其他声音、降低环境噪声后重试。",
+            "invalid": "录音异常。请刷新设备或重新连接麦克风。",
+        }
+        lines = []
+        for name, reading in zip(channels, readings, strict=True):
+            peak, noise = reading["peak"], reading["noise_rms"]
+            levels = [f"{20 * np.log10(level):.1f}" if level > 0 and np.isfinite(level) else "—"
+                      for level in (peak, noise)]
+            detail = f"{name} · 峰值 {levels[0]} / 底噪 {levels[1]} dBFS"
+            issue = reading["issue"]
+            lines.append(f"{detail} · {advice[issue]}" if issue else detail)
+        passed = result["passed"]
+        message = "电平检查通过" if passed else "电平检查未通过"
+        if not passed and (params.get("extra_point") or params.get("repeat_primary") or params.get("verify")):
+            lines.append("如果调整了扫频电平、音箱音量或麦克风增益，请从主听位重新采集。")
+        self._show_level_check_status(message + "\n" + "\n".join(lines), "ok" if passed else "failed")
+        if ends_capture:
+            self._verify_eq = None
+            self._set_measuring(False)
+            self.lbl_meas_status.setText(message)
+            self.statusBar().showMessage(message, 6000)
+            self._restore_previous_eq()
+        else:
+            self.btn_work_cancel.setText("取消测量")
+            self._set_measure_activity("电平已通过，即将开始正式扫频。")
 
     def _on_sweep_started(self, index, total):
         if not self.btn_work_cancel.isEnabled():
@@ -1187,17 +1262,40 @@ class MainWindow(QMainWindow):
             self.slider_level.value(), self.chk_stereo_measure.isChecked(),
         )
 
-    def _start_measure(self, extra_point=False, *, repeat_primary=False):
+    def _capture_settings(self):
         self._update_apo_status()
         if self._measuring or self._eq_busy or self._restore_eq is not None:
-            return
+            return None
         if self.measure_worker is not None and self.measure_worker.isRunning():
-            return
+            return None
         out, inp = self._sel_out(), self._sel_in()
         if out is None or inp is None:
             QMessageBox.warning(self, "提示", "请先选择输出（音箱）和输入（麦克风）设备。")
+            return None
+        return {
+            "out": out,
+            "in": inp,
+            "out_spec": self._sel_out_spec(),
+            "in_spec": self._sel_in_spec(),
+            "duration": self.spin_duration.value(),
+            "f0": self.spin_f0.value(),
+            "f1": self.spin_f1.value(),
+            "amplitude": self.slider_level.value() / 100.0,
+            "tail": 1.5,
+            "stereo": self.chk_stereo_measure.isChecked(),
+            "setup": self._measurement_setup(),
+        }
+
+    def _start_level_check(self):
+        params = self._capture_settings()
+        if params is not None:
+            self._start_capture({**params, "check_only": True, "point_index": None})
+
+    def _start_measure(self, extra_point=False, *, repeat_primary=False):
+        params = self._capture_settings()
+        if params is None:
             return
-        setup = self._measurement_setup()
+        setup = params["setup"]
         point_index = 0
         if repeat_primary and (not self.measure_points or self.measurement.get("setup") != setup):
             self.statusBar().showMessage("请先在当前设备和扫频设置下完成主听位测量。", 5000)
@@ -1217,35 +1315,28 @@ class MainWindow(QMainWindow):
         )
         if QMessageBox.question(
             self, f"准备测量 · {label}",
-            f"{placement}\n{preparation}\n扫频结束前请保持麦克风不动。"
+            f"{placement}\n{preparation}\n电平检查通过后会自动扫频，请保持麦克风不动。"
             + ("\n保持首次主听位的摆位和音量。本次用于检查重复性。"
                if repeat_primary else "\n开始这次测量后，将建立一组新的测点。"
                if self.measure_points and not extra_point else ""),
             QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
         ) != QMessageBox.Ok:
             return
-        self._stop_play()
-        self._stop_rta()
-        params = {
-            "out": out,
-            "in": inp,
-            "out_spec": self._sel_out_spec(),
-            "in_spec": self._sel_in_spec(),
-            "duration": self.spin_duration.value(),
-            "f0": self.spin_f0.value(),
-            "f1": self.spin_f1.value(),
-            "amplitude": self.slider_level.value() / 100.0,
-            "tail": 1.5,
-            "stereo": self.chk_stereo_measure.isChecked(),
+        params.update({
             "extra_point": extra_point,
             "repeat_primary": repeat_primary,
             "point_index": point_index,
-            "setup": setup,
-        }
+        })
+        self._start_capture(params)
+
+    def _start_capture(self, params):
+        self._stop_play()
+        self._stop_rta()
         # 如果系统 EQ 正开着，先关掉再测：否则测到的响应里已经包含了旧校正，
         # 新生成的校正会叠加在旧校正上，越调越歪。
         if (
-            self._apo_state.get("eq") is not None
+            not params.get("verify")
+            and self._apo_state.get("eq") is not None
             and self._apo_state.get("installed")
             and self._apo_state.get("applied")
             and self._apo_state.get("enabled")
@@ -1257,12 +1348,17 @@ class MainWindow(QMainWindow):
     def _begin_measure(self, params: dict):
         params = {**params, "noise_preroll": 0.75}
         self._measure_pending = False
+        self._last_level_setup = None
+        self._show_level_check_status("")
         self._active_measurement = params
         self._set_measuring(True)
-        self._set_measure_activity("正在准备扫频。")
+        self.btn_work_cancel.setText("取消检查")
+        self._set_measure_activity("正在准备电平检查。")
         worker = MeasurementWorker(params["out"], params["in"], params, self)
         self.measure_worker = worker
         worker.progress.connect(self._on_measure_progress)
+        worker.level_check_started.connect(self._on_level_check_started)
+        worker.level_check_ready.connect(self._on_level_check_ready)
         worker.sweep_started.connect(self._on_sweep_started)
         worker.processing.connect(self._on_measure_processing)
         worker.result_ready.connect(self._on_measure_finished)
@@ -1270,14 +1366,8 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _start_verify_measure(self):
-        self._update_apo_status()
-        if self._measuring or self._eq_busy or self._restore_eq is not None:
-            return
-        if self.measure_worker is not None and self.measure_worker.isRunning():
-            return
-        out, inp = self._sel_out(), self._sel_in()
-        if out is None or inp is None:
-            QMessageBox.warning(self, "提示", "请先选择输出（音箱）和输入（麦克风）设备。")
+        params = self._capture_settings()
+        if params is None:
             return
         if not self._apo_state.get("enabled") or not self._apo_state.get("eq"):
             QMessageBox.information(
@@ -1291,29 +1381,12 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "需要有效的主听位基准", reason)
             return
         if QMessageBox.question(
-            self, "验证前复位麦克风", "将麦克风放回第一次测量的主听音位，保持原来的方向，再开始验证。",
+            self, "验证前复位麦克风", "将麦克风放回第一次测量的主听位并保持原朝向。电平检查通过后会自动开始复测。",
             QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
         ) != QMessageBox.Ok:
             return
         self._verify_eq = dict(self._apo_state["eq"])
-        self._stop_rta()
-        self._stop_play()
-        params = {
-            "out": out,
-            "in": inp,
-            "out_spec": self._sel_out_spec(),
-            "in_spec": self._sel_in_spec(),
-            "duration": self.spin_duration.value(),
-            "f0": self.spin_f0.value(),
-            "f1": self.spin_f1.value(),
-            "amplitude": self.slider_level.value() / 100.0,
-            "tail": 1.5,
-            "verify": True,
-            "point_index": 0,
-            "stereo": self.chk_stereo_measure.isChecked(),
-            "setup": self._measurement_setup(),
-        }
-        self._begin_measure(params)
+        self._start_capture({**params, "verify": True, "point_index": 0})
 
     def _disable_eq_before_measure(self, params: dict):
         self._measure_pending = True
@@ -1346,8 +1419,8 @@ class MainWindow(QMainWindow):
             self.lbl_meas_status.setText(f"无法关闭原有 {APP_NAME} 校正。")
             QMessageBox.warning(self, "测量未开始", f"先关闭原有 {APP_NAME} 校正再测量。\n{detail}")
             return
-        self._set_measure_activity("旧 EQ 已关闭，即将开始扫频。")
-        QTimer.singleShot(300, lambda: self._begin_measure(params) if self._measure_pending else None)
+        self._set_measure_activity("旧 EQ 已关闭，即将检查电平。")
+        QTimer.singleShot(300, lambda: self._begin_measure(params) if self._active_measurement is params else None)
 
     def _cancel_measure(self):
         if self._measure_pending:
@@ -1359,7 +1432,7 @@ class MainWindow(QMainWindow):
             return
         if self.measure_worker is not None and self.measure_worker.isRunning():
             self.btn_work_cancel.setEnabled(False)
-            self._set_measure_activity("正在停止扫频。", no_move=False)
+            self._set_measure_activity("正在停止测试信号。", no_move=False)
             self.measure_worker.cancel()
 
     def _on_measure_finished(self, result: dict):
@@ -1379,6 +1452,7 @@ class MainWindow(QMainWindow):
             if not valid or result.get("channels") != self.measurement.get("channels") or result.get("fs") != self.measurement.get("fs"):
                 detail = problem or "声道数或采样率与主听位不同。请检查设备。"
                 message = f"{point}未通过。{detail}"
+                self._show_level_check_status("")
                 self.lbl_meas_status.setText(message)
                 self.lbl_work_activity.setText(message)
                 self.statusBar().showMessage(message)
@@ -1395,6 +1469,7 @@ class MainWindow(QMainWindow):
         if not generated:
             self._recompute()
         if problem:
+            self._show_level_check_status("")
             self.lbl_meas_status.setText(problem)
             self.lbl_work_activity.setText(problem)
         else:
@@ -1427,6 +1502,8 @@ class MainWindow(QMainWindow):
         if not issue:
             self._repeat_measurement = result
             self._recompute()
+        else:
+            self._show_level_check_status("")
         message = issue or "主听位重复性已更新。可重新生成智能建议。"
         self.lbl_meas_status.setText(message)
         self.lbl_work_activity.setText(message)
@@ -1441,16 +1518,14 @@ class MainWindow(QMainWindow):
         detail = f" 各声道峰值 {levels} dBFS。" if levels else ""
         if not np.isfinite(peak):
             return "录音数据异常，请重新测量。"
-        if peak > MAX_RECORDING_PEAK:
+        if peak > audio.MAX_RECORDING_PEAK:
             return "录音削波。请降低扫频电平或麦克风输入音量后重测。" + detail
         snr = result.get("snr")
         if snr is not None:
-            centers, values = snr
-            usable = (centers >= result.get("f0", 20)) & (centers <= result.get("f1", 20000))
             # A single clean bin is insufficient to distinguish a sweep from room noise.
-            if np.count_nonzero(usable & (values >= tuning.MIN_BAND_SNR)) < 3:
+            if tuning.usable_sweep_bands(snr, result.get("f0", 20), result.get("f1", 20000)) < 3:
                 return "可用扫频频段太少。请降低环境噪声或提高录音电平后重测。" + detail
-        elif peak < MIN_RECORDING_PEAK:
+        elif peak < audio.MIN_RECORDING_PEAK:
             return "录音电平过低。请提高麦克风输入音量后重测。" + detail
         return ""
 
@@ -1475,7 +1550,9 @@ class MainWindow(QMainWindow):
             problem = "扫频期间系统 EQ 已变化，请重新复测。"
         if problem:
             self._clear_verification()
+            self._show_level_check_status("")
             self.lbl_meas_status.setText(problem)
+            self.lbl_work_activity.setText(problem)
             self.statusBar().showMessage("复测未通过")
             QMessageBox.warning(self, "复测未通过", problem)
             return
@@ -1568,6 +1645,12 @@ class MainWindow(QMainWindow):
 
     def _on_measure_failed(self, message: str):
         self._verify_eq = None
+        if message.startswith("电平检查"):
+            if self._active_measurement is not None:
+                self._last_level_setup = self._active_measurement["setup"]
+            self._show_level_check_status(message, "" if "已取消" in message else "failed")
+        else:
+            self._show_level_check_status("")
         self._restore_previous_eq()
         self._set_measuring(False)
         self.lbl_meas_status.setText(message)
@@ -2297,6 +2380,8 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- RTA
 
     def _toggle_rta(self):
+        if self._measuring:
+            return
         if self.rta_stream is not None:
             self._stop_rta()
             return
@@ -2457,7 +2542,7 @@ class MainWindow(QMainWindow):
             return 48000
 
     def _play(self, use_eq: bool | str):
-        if self.audition_source is None:
+        if self._measuring or self.audition_source is None:
             return
         self._update_apo_status()
         if self._apo_state.get("enabled"):
@@ -2610,7 +2695,7 @@ class MainWindow(QMainWindow):
         self.play_timer.stop()
 
     def _enable_audition_modes(self):
-        has_source = self.audition_source is not None
+        has_source = not self._measuring and self.audition_source is not None
         can_play_b = has_source and (self.current_eq is None or self.current_eq.get("quality_ok", True))
         has_eq = can_play_b and self.current_eq is not None
         self.btn_play_a.setEnabled(has_source)
@@ -2768,6 +2853,10 @@ class MainWindow(QMainWindow):
             if enabled else "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
         )
         self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
+        self.btn_check_level.setEnabled(self.btn_work_measure.isEnabled())
+        if self._last_level_setup is not None and self._last_level_setup != self._measurement_setup():
+            self._last_level_setup = None
+            self._show_level_check_status("")
         self.btn_repeat_main.setEnabled(
             self.btn_work_measure.isEnabled() and bool(self.measure_points)
             and self.measurement.get("setup") == self._measurement_setup()

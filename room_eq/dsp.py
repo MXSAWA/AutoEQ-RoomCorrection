@@ -143,11 +143,15 @@ def normalize_db(f: np.ndarray, db: np.ndarray, f_lo: float = 100.0, f_hi: float
     return db - ref
 
 
+def sweep_noise_sample(rec, fs, lead):
+    return rec[int(0.15 * fs) : lead - int(0.08 * fs)]
+
+
 def sweep_snr(rec, fs, lead, sweep_samples):
     """Estimate per-third-octave SNR from the silent lead and the sweep recording."""
     from scipy.signal import welch
 
-    noise = rec[int(0.15 * fs) : lead - int(0.08 * fs)]
+    noise = sweep_noise_sample(rec, fs, lead)
     signal = rec[lead : lead + sweep_samples]
     if len(noise) < fs * 0.25 or len(signal) < len(noise):
         return None

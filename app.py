@@ -49,6 +49,9 @@ QLabel#sectionTitle { font-size: 14px; font-weight: 600; color: #e3effc; }
 QLabel#hint { color: #9bb2cb; }
 QLabel#workActivity { color: #bee3ea; background: #102337; border: 1px solid #203b53;
     border-radius: 8px; padding: 7px 10px; }
+QLabel#levelCheckStatus { color: #9bb2cb; }
+QLabel#levelCheckStatus[state="ok"] { color: #80efcf; }
+QLabel#levelCheckStatus[state="failed"] { color: #ffb797; }
 QLabel#eqBadge { background: #15243a; color: #a5bed6; border: 1px solid #334d65;
     border-radius: 15px; padding: 6px 11px; }
 QLabel#eqBadge[state="on"] { background: #10352f; color: #81f6d5; border-color: #2a6e65; }

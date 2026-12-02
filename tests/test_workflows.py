@@ -23,6 +23,7 @@ class TestWorkflows(unittest.TestCase):
                 _set_measuring=Mock(), plot_resp=Mock(), _recompute=Mock(),
                 lbl_meas_status=Mock(), chk_auto_apply=Mock(), current_eq={"text": "EQ"},
                 lbl_work_activity=Mock(), _recording_issue=MainWindow._recording_issue,
+                _show_level_check_status=Mock(),
                 _disabled_room_filters=set(),
                 _apo_state={"installed": True, "attached": 1}, _run_apply=Mock(),
                 _restore_previous_eq=Mock(), statusBar=Mock(return_value=Mock()),
@@ -53,7 +54,7 @@ class TestWorkflows(unittest.TestCase):
 
     def test_audition_blocks_double_eq(self):
         window = SimpleNamespace(
-            audition_source={"data": [0.0]}, _apo_state={"enabled": True},
+            audition_source={"data": [0.0]}, _apo_state={"enabled": True}, _measuring=False,
             _update_apo_status=Mock(),
         )
         with patch("room_eq.main_window.QMessageBox.information") as message:
@@ -63,6 +64,7 @@ class TestWorkflows(unittest.TestCase):
     def test_failed_measurement_restores_previous_eq(self):
         window = SimpleNamespace(
             _restore_previous_eq=Mock(), _set_measuring=Mock(), lbl_work_activity=Mock(),
+            _show_level_check_status=Mock(),
             lbl_meas_status=Mock(), statusBar=Mock(return_value=Mock()),
         )
         MainWindow._on_measure_failed(window, "测量已取消")

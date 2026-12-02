@@ -10,6 +10,9 @@ import sounddevice as sd
 
 from . import dsp
 
+MIN_RECORDING_PEAK = 0.02
+MAX_RECORDING_PEAK = 0.98
+
 
 class MeasurementCancelled(Exception):
     """用户取消测量。"""

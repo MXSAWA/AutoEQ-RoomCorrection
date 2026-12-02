@@ -68,7 +68,7 @@ class TestStereoMeasurement(unittest.TestCase):
     def test_separate_sweeps_keep_sample_rate_and_check_both_input_levels(self):
         fs = 16000
         sweep = dsp.exponential_sweep(fs, 40, 5000, duration=0.3)
-        params = {"f0": 40, "f1": 5000, "stereo": True, "extra_point": True, "point_index": 2}
+        params = {"f0": 40, "f1": 5000, "duration": 8, "stereo": True, "extra_point": True, "point_index": 2}
         worker = MeasurementWorker(1, 2, params)
         results, errors, calls = [], [], []
         worker.result_ready.connect(results.append)
@@ -78,6 +78,8 @@ class TestStereoMeasurement(unittest.TestCase):
 
         def measure(_out, _inp, settings, **kwargs):
             calls.append(dict(settings))
+            if settings["duration"] == 1.5:
+                return self.level_recording(settings, fs, level=0.005)
             level = 0.4 if settings["channel"] == 0 else 0.001
             return fs, level * np.pad(sweep, (40, fs * 2)), sweep
 
@@ -85,13 +87,63 @@ class TestStereoMeasurement(unittest.TestCase):
              patch.object(audio, "measure", side_effect=measure):
             worker.run()
         self.assertEqual(errors, [])
-        self.assertEqual([call["channel"] for call in calls], [0, 1])
+        self.assertEqual([(call["duration"], call["channel"]) for call in calls],
+                         [(1.5, 0), (1.5, 1), (8, 0), (8, 1)])
         self.assertEqual(reported_channels, [(0, 2), (1, 2)])
-        self.assertEqual(calls[1]["samplerate"], fs)
+        self.assertTrue(all(call["samplerate"] == fs for call in calls[1:]))
         self.assertEqual(results[0]["channels"], 2)
         self.assertLess(results[0]["clip"], 0.02)
         self.assertTrue(results[0]["extra_point"])
         self.assertEqual(results[0]["point_index"], 2)
+
+    @staticmethod
+    def level_recording(settings, fs, level, noise_rms=1e-6):
+        sweep = dsp.exponential_sweep(fs, settings["f0"], settings["f1"], settings["duration"])
+        delay = round(0.11 * fs)
+        lead = round(settings["noise_preroll"] * fs)
+        tail = round(settings["tail"] * fs)
+        rec = np.pad(sweep * level, (lead + delay, tail - delay))
+        rec += np.random.default_rng(17).normal(0, noise_rms, len(rec))
+        return fs, rec, sweep
+
+    def test_level_check_stops_before_formal_sweep_on_bad_channel(self):
+        for gain, noise, expected in ((0, 0, "weak"), (2, 1e-6, "clipped"), (0, 0.025, "noisy")):
+            with self.subTest(expected=expected):
+                params = {"f0": 40, "f1": 5000, "duration": 8, "stereo": True}
+                worker = MeasurementWorker(1, 2, params)
+                checks, results, errors = [], [], []
+                worker.level_check_ready.connect(checks.append)
+                worker.result_ready.connect(results.append)
+                worker.error.connect(errors.append)
+
+                def measure(_out, _inp, settings, **kwargs):
+                    if settings["channel"] == 0:
+                        return self.level_recording(settings, 16000, level=0.4)
+                    return self.level_recording(settings, 16000, gain, noise)
+
+                with patch.object(audio.sd, "query_devices", return_value={"max_output_channels": 2}), \
+                     patch.object(audio, "measure", side_effect=measure) as record:
+                    worker.run()
+                self.assertEqual(errors, [])
+                self.assertEqual(results, [])
+                self.assertEqual(record.call_count, 2)
+                self.assertFalse(checks[0]["passed"])
+                self.assertEqual([reading["issue"] for reading in checks[0]["readings"]], ["", expected])
+
+    def test_standalone_level_check_accepts_quiet_clean_audio_without_sweeping(self):
+        params = {"f0": 40, "f1": 5000, "check_only": True, "duration": 8}
+        worker = MeasurementWorker(1, 2, params)
+        checks, results = [], []
+        worker.level_check_ready.connect(checks.append)
+        worker.result_ready.connect(results.append)
+        with patch.object(audio.sd, "query_devices", return_value={"max_output_channels": 2}), \
+             patch.object(audio, "measure", side_effect=lambda _, __, settings, **kwargs:
+                           self.level_recording(settings, 16000, 0.005)) as record:
+            worker.run()
+        self.assertTrue(checks[0]["passed"])
+        self.assertLess(checks[0]["readings"][0]["peak"], audio.MIN_RECORDING_PEAK)
+        self.assertEqual(record.call_count, 1)
+        self.assertEqual(results, [])
 
 
 class TestListeningCorrection(unittest.TestCase):

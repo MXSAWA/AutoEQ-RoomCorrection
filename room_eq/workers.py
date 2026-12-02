@@ -15,6 +15,8 @@ from . import apo, audio, dsp, tuning
 
 class MeasurementWorker(QThread):
     progress = Signal(int)
+    level_check_started = Signal(int, int)
+    level_check_ready = Signal(object)
     sweep_started = Signal(int, int)
     processing = Signal()
     result_ready = Signal(object)
@@ -26,13 +28,55 @@ class MeasurementWorker(QThread):
         self.in_idx = in_idx
         self.params = dict(params)
         self._cancel = threading.Event()
+        self._checking_level = True
 
     def cancel(self):
         self._cancel.set()
 
     def _on_progress(self, pos: int, total: int):
         progress = (self._sweep_index + pos / max(total, 1)) / self._sweep_count
-        self.progress.emit(int(round(100 * progress)))
+        if not self.params.get("check_only"):
+            progress = 0.2 * progress if self._checking_level else 0.2 + 0.8 * progress
+        self.progress.emit(round(100 * progress))
+
+    def _check_levels(self, params):
+        probe = {**params, "duration": 1.5, "noise_preroll": 0.75, "tail": 0.6}
+        readings = []
+        for self._sweep_index in range(self._sweep_count):
+            if self._cancel.is_set():
+                raise audio.MeasurementCancelled()
+            probe["channel"] = self._sweep_index
+            self.level_check_started.emit(self._sweep_index, self._sweep_count)
+            fs, recording, sweep = self._record_channel(probe)
+            probe["samplerate"] = fs
+            params["samplerate"] = fs
+            readings.append(self._level_reading(recording, fs, len(sweep), probe))
+        if self._cancel.is_set():
+            raise audio.MeasurementCancelled()
+        return readings
+
+    @staticmethod
+    def _level_reading(recording, fs, sweep_length, params):
+        lead = round(params["noise_preroll"] * fs)
+        peak = float(np.max(np.abs(recording)))
+        noise = dsp.sweep_noise_sample(recording, fs, lead)
+        noise_rms = float(np.sqrt(np.mean(np.square(noise, dtype=np.float64))))
+        issue = ""
+        if not np.isfinite(peak):
+            issue = "invalid"
+        elif peak > audio.MAX_RECORDING_PEAK:
+            issue = "clipped"
+        else:
+            # Keep part of the tail in the check to cover input latency.
+            snr = dsp.sweep_snr(recording, fs, lead, sweep_length + round(0.35 * fs))
+            usable = tuning.usable_sweep_bands(snr, params["f0"], min(params["f1"], fs * 0.475))
+            if usable < 3:
+                issue = "weak" if peak < audio.MIN_RECORDING_PEAK else "noisy"
+        return {
+            "peak": peak,
+            "noise_rms": noise_rms,
+            "issue": issue,
+        }
 
     def run(self):
         try:
@@ -44,6 +88,12 @@ class MeasurementWorker(QThread):
             max_channels = sd.query_devices(out_idx)["max_output_channels"]
             self._sweep_count = 2 if params.get("stereo") and max_channels >= 2 else 1
             params["output_channels"] = self._sweep_count
+            readings = self._check_levels(params)
+            passed = all(not reading["issue"] for reading in readings)
+            self.level_check_ready.emit({"readings": readings, "passed": passed})
+            if params.get("check_only") or not passed:
+                return
+            self._checking_level = False
             responses, peaks, noise_checks = [], [], []
             for self._sweep_index in range(self._sweep_count):
                 if self._cancel.is_set():
@@ -72,7 +122,7 @@ class MeasurementWorker(QThread):
             combined_db = 10 * np.log10(np.mean(np.square(responses), axis=0) + 1e-24)
             db = dsp.normalize_db(f, combined_db)
             channel_db = 20 * np.log10(np.asarray(responses) + 1e-12) - (combined_db[0] - db[0])
-            clip = max(peaks) if max(peaks) > 0.98 else min(peaks)
+            clip = max(peaks) if max(peaks) > audio.MAX_RECORDING_PEAK else min(peaks)
             snr = None
             if len(noise_checks) == self._sweep_count:
                 snr = (noise_checks[0][0], np.min([values for _, values in noise_checks], axis=0))
@@ -98,9 +148,10 @@ class MeasurementWorker(QThread):
                 }
             )
         except audio.MeasurementCancelled:
-            self.error.emit("测量已取消")
+            self.error.emit("电平检查已取消" if self._checking_level else "测量已取消")
         except Exception as exc:  # noqa: BLE001 - 后台线程需要兜底并回报
-            self.error.emit(f"测量失败：{exc}")
+            phase = "电平检查" if self._checking_level else "测量"
+            self.error.emit(f"{phase}失败：{exc}")
 
     def _record_channel(self, params):
         for attempt in range(3):
