@@ -77,15 +77,83 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(reopened.sidebar_scroll.horizontalScrollBar().maximum(), 0)
 
             reopened.panel_splitter.setSizes([10000, 0])
+            reopened.workflow_steps["apply"].click()
             self.app.processEvents()
             bench = reopened.tabs.widget(0)
             self.assertEqual(bench.horizontalScrollBar().maximum(), 0)
-            self.assertGreater(reopened.btn_work_verify.y(), reopened.btn_try_room.y())
+            self.assertTrue(reopened.btn_apply.isVisible())
+            self.assertTrue(reopened.btn_work_verify.isVisible())
             bench.ensureWidgetVisible(reopened.btn_work_verify)
             button_corner = reopened.btn_work_verify.rect().bottomRight()
             self.assertTrue(bench.viewport().rect().contains(
                 reopened.btn_work_verify.mapTo(bench.viewport(), button_corner)
             ))
+
+    def test_workbench_recommends_next_action_and_opens_the_correct_pages(self):
+        devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]
+        hosts = [{"name": "Windows WASAPI"}]
+        state = {"installed": True, "attached": 1, "enabled": False}
+        with patch.object(audio, "list_devices", return_value=(devices, hosts)), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value=state), \
+             patch.object(apo, "match_endpoint", return_value={"eapo": True}), \
+             patch.object(apo, "helper_ready", return_value=True):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            self.assertEqual(window.btn_work_next.text(), "测主听位")
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Ok), \
+                 patch.object(window, "_begin_measure") as begin:
+                window.btn_work_next.click()
+                self.assertEqual(begin.call_args.args[0]["point_index"], 0)
+            f = np.geomspace(20, 20000, 2400)
+            peak = 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.15) ** 2)
+            point = {
+                "f": f, "raw_db": peak, "clip": 0.3, "fs": 48000,
+                "f0": 20, "f1": 20000, "setup": window._measurement_setup(),
+            }
+            window.measurement = point
+            window.measure_points = [point]
+            window._recompute()
+            self.assertEqual(window.btn_work_next.text(), "测左侧测点")
+            self.assertEqual(window.btn_auto_tune.text(), "预览目标曲线")
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Ok), \
+                 patch.object(window, "_begin_measure") as begin:
+                window.btn_work_next.click()
+                self.assertEqual(begin.call_args.args[0]["point_index"], 1)
+            window.measure_points.append(dict(point))
+            window._recompute()
+            self.assertEqual(window.btn_work_next.text(), "测右侧测点")
+            window.measure_points.append(dict(point))
+            window._recompute()
+            self.assertEqual(window.btn_work_next.text(), "一键智能调音")
+            window.btn_work_next.click()
+            self.assertTrue(window.workflow_steps["plan"].isChecked())
+            self.assertEqual(window.btn_work_next.text(), "前往 A/B 试听")
+            window.btn_work_next.click()
+            self.assertEqual(window.tabs.tabText(window.tabs.currentIndex()), "A/B 试听")
+            window.btn_finish_audition.click()
+            self.assertEqual(window.tabs.currentWidget(), window.workbench_scroll)
+            self.assertTrue(window.workflow_steps["apply"].isChecked())
+            self.assertEqual(window.btn_work_next.text(), "应用到系统")
+
+            window.spin_tone_high.setValue(-2)
+            window._recompute_pending()
+            self.assertEqual(window.btn_work_next.text(), "前往 A/B 试听")
+            window.btn_work_next.click()
+            window.btn_finish_audition.click()
+            eq = window.current_eq
+            state.update(enabled=True, eq={"text": eq["text"], "preamp": eq["preamp"]})
+            window._update_apo_status()
+            self.assertEqual(window.btn_work_next.text(), "复测已应用 EQ")
+            with patch.object(window, "_report_verification"):
+                window._verify_eq = state["eq"]
+                window._finish_verify_measure(point)
+            self.assertEqual(window.btn_work_next.text(), "查看复测对照")
+            window.btn_work_next.click()
+            self.assertEqual(window.tabs.currentWidget(), window.response_scroll)
+            window.slider_level.setValue(window.slider_level.value() - 1)
+            self.assertEqual(window.btn_work_next.text(), "重测主听位")
+            self.assertFalse(window.btn_work_verify.isEnabled())
 
     def test_workbench_separates_microphone_position_from_sweep_channel(self):
         devices = [{

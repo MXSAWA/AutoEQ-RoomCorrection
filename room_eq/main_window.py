@@ -94,6 +94,8 @@ class MainWindow(QMainWindow):
         self.prepare_worker = None
         self._play_cache = {}
         self._prepare_token = 0
+        self._reviewed_preview = None
+        self._next_work_action = None
         self.mic_calibration = None
         self.measure_points = []
         self._repeat_measurement = None
@@ -336,7 +338,6 @@ class MainWindow(QMainWindow):
         left_layout.insertWidget(1, plan_box)
         pg = plan_box.layout()
         self.btn_sidebar_auto = QPushButton("一键智能调音")
-        self.btn_sidebar_auto.setObjectName("primary")
         self.btn_sidebar_auto.clicked.connect(self._auto_tune)
         pg.addWidget(self.btn_sidebar_auto)
         self.lbl_sidebar_plan = QLabel()
@@ -454,6 +455,7 @@ class MainWindow(QMainWindow):
 
         # ---- 系统 EQ ----
         box_apo = self._group("系统 EQ")
+        self.system_eq_box = box_apo
         left_layout.addWidget(box_apo)
         ag = box_apo.layout()
         self.lbl_apo = QLabel("检测中…")
@@ -491,7 +493,6 @@ class MainWindow(QMainWindow):
         self.btn_toggle.clicked.connect(self._toggle_eq)
         self.btn_toggle.setEnabled(False)
         header_layout.addWidget(self.btn_toggle)
-        header_layout.addWidget(self.btn_apply)
         persistent_hint = QLabel("退出 AutoEQ 后，系统 EQ 会继续生效。要恢复原声，请点顶部「停用系统 EQ」。")
         persistent_hint.setObjectName("hint")
         persistent_hint.setWordWrap(True)
@@ -643,6 +644,15 @@ class MainWindow(QMainWindow):
         ab_layout = QVBoxLayout(tab_ab)
         ab_layout.setContentsMargins(14, 10, 14, 10)
         ab_layout.setSpacing(12)
+        navigation = QHBoxLayout()
+        back = QPushButton("返回工作台")
+        back.clicked.connect(lambda: self.tabs.setCurrentWidget(self.workbench_scroll))
+        self.btn_finish_audition = QPushButton("前往应用与复测")
+        self.btn_finish_audition.clicked.connect(self._finish_audition)
+        navigation.addWidget(back)
+        navigation.addStretch(1)
+        navigation.addWidget(self.btn_finish_audition)
+        ab_layout.addLayout(navigation)
         player_card = QFrame()
         player_card.setObjectName("workspaceHero")
         player_card_layout = QVBoxLayout(player_card)
@@ -825,7 +835,7 @@ class MainWindow(QMainWindow):
         self.time_domain.back_button.clicked.connect(lambda: self.tabs.setCurrentWidget(self.response_scroll))
         self.tabs.addTab(self.time_domain, "时域诊断")
         self.tabs.currentChanged.connect(self._refresh_time_domain)
-        self._build_tuning_workspace(self.response_scroll, tab_ab)
+        self._build_tuning_workspace(self.response_scroll, audition_scroll)
         for index in range(self.tabs.count()):
             self.tabs.widget(index).setProperty("workspacePage", True)
 
@@ -850,6 +860,47 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 14, 14, 12)
         layout.setSpacing(9)
 
+        self.workbench_scroll = QScrollArea()
+        self.workbench_scroll.setWidgetResizable(True)
+        self.workbench_scroll.viewport().setProperty("workspacePage", True)
+        self.workbench_scroll.setWidget(workbench)
+        self._audition_page = tab_ab
+        self.workflow_steps = {}
+        self.workflow_pages = {}
+        for stage, name in (("measure", "测量"), ("plan", "生成方案"), ("audition", "A/B 试听"), ("apply", "应用与复测")):
+            button = QPushButton(name)
+            button.setObjectName("workflowStep")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
+            self.workflow_steps[stage] = button
+        layout.addWidget(ActionGrid(self.workflow_steps.values()))
+
+        next_card = QFrame()
+        next_card.setObjectName("workspaceHero")
+        next_row = QHBoxLayout(next_card)
+        next_row.setContentsMargins(12, 9, 12, 9)
+        self.lbl_work_next = QLabel()
+        self.lbl_work_next.setObjectName("sectionTitle")
+        self.lbl_work_next.setWordWrap(True)
+        self.lbl_work_next.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        next_row.addWidget(self.lbl_work_next, 1)
+        self.btn_work_next = QPushButton()
+        self.btn_work_next.setObjectName("primary")
+        self.btn_work_next.clicked.connect(self._run_next_work_action)
+        next_row.addWidget(self.btn_work_next)
+        layout.addWidget(next_card)
+
+        for stage in ("measure", "plan", "apply"):
+            page = QWidget()
+            page_layout = QVBoxLayout(page)
+            page_layout.setContentsMargins(0, 0, 0, 0)
+            page_layout.setSpacing(9)
+            self.workflow_pages[stage] = page
+            layout.addWidget(page, 1)
+        measure_page = self.workflow_pages["measure"].layout()
+        plan_page = self.workflow_pages["plan"].layout()
+        apply_page = self.workflow_pages["apply"].layout()
+
         hero = QFrame()
         hero.setObjectName("workspaceHero")
         hero_layout = QHBoxLayout(hero)
@@ -858,7 +909,7 @@ class MainWindow(QMainWindow):
         intro = QVBoxLayout()
         intro.setSpacing(6)
         intro.addStretch()
-        title = QLabel("房间测量与校正")
+        title = QLabel("测点与实测响应")
         title.setObjectName("workspaceTitle")
         intro.addWidget(title)
         self.lbl_work_count = QLabel()
@@ -879,14 +930,12 @@ class MainWindow(QMainWindow):
         self.response_overview = ResponseOverview()
         chart.addWidget(self.response_overview)
         hero_layout.addLayout(chart, 6)
-        layout.addWidget(hero, 1)
 
         auto_panel = QFrame()
         auto_panel.setObjectName("filterPanel")
         auto_layout = QHBoxLayout(auto_panel)
         auto_layout.setContentsMargins(11, 8, 11, 8)
         self.btn_auto_tune = QPushButton("一键智能调音")
-        self.btn_auto_tune.setObjectName("primary")
         self.btn_auto_tune.clicked.connect(self._auto_tune)
         auto_layout.addWidget(self.btn_auto_tune)
         self.lbl_auto_plan = QLabel()
@@ -894,7 +943,7 @@ class MainWindow(QMainWindow):
         self.lbl_auto_plan.setWordWrap(True)
         self.lbl_auto_plan.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         auto_layout.addWidget(self.lbl_auto_plan, 1)
-        layout.addWidget(auto_panel)
+        plan_page.addWidget(auto_panel)
 
         measurement_status = QHBoxLayout()
         self.btn_check_level = QPushButton("检查电平")
@@ -912,7 +961,7 @@ class MainWindow(QMainWindow):
         self.lbl_level_check_status.hide()
         captions.addWidget(self.lbl_level_check_status)
         measurement_status.addLayout(captions, 1)
-        layout.addLayout(measurement_status)
+        measure_page.addLayout(measurement_status)
 
         self.btn_work_measure = QPushButton("测主听位")
         self.btn_work_measure.clicked.connect(self._start_measure)
@@ -923,9 +972,10 @@ class MainWindow(QMainWindow):
         self.btn_work_demo.clicked.connect(self._toggle_demo)
         self.btn_work_response = QPushButton("查看左右曲线")
         self.btn_work_response.clicked.connect(lambda: self.tabs.setCurrentWidget(tab_resp))
-        layout.addWidget(ActionGrid((
-            self.btn_work_measure, self.btn_work_add, self.btn_work_response, self.btn_work_demo,
-        )))
+        measure_actions = QHBoxLayout()
+        for button in (self.btn_work_measure, self.btn_work_add, self.btn_work_demo):
+            measure_actions.addWidget(button, 1)
+        measure_page.addLayout(measure_actions)
 
         points = QGridLayout()
         points.setSpacing(8)
@@ -950,7 +1000,8 @@ class MainWindow(QMainWindow):
                 points.addWidget(card, 0, index * 2, 1, 2)
             else:
                 points.addWidget(card, 1, (index - 3) * 3, 1, 3)
-        layout.addLayout(points)
+        measure_page.addLayout(points)
+        measure_page.addWidget(hero, 1)
 
         filters = QFrame()
         filters.setObjectName("filterPanel")
@@ -974,17 +1025,68 @@ class MainWindow(QMainWindow):
         self.btn_work_verify = QPushButton("复测已应用 EQ")
         self.btn_work_verify.clicked.connect(self._start_verify_measure)
         filter_layout.addWidget(ActionGrid((
-            self.btn_try_room, self.btn_reset_room, self.btn_work_audition, self.btn_work_verify,
+            self.btn_work_response, self.btn_work_audition, self.btn_try_room, self.btn_reset_room,
         )))
-        layout.addWidget(filters)
+        plan_page.addWidget(filters)
+        plan_page.addStretch(1)
+
+        apply_box = self._group("系统应用")
+        self.lbl_work_apply_status = QLabel()
+        self.lbl_work_apply_status.setObjectName("hint")
+        self.lbl_work_apply_status.setWordWrap(True)
+        apply_box.layout().addWidget(self.lbl_work_apply_status)
+        self.btn_work_system_settings = QPushButton("查看系统 EQ 设置")
+        self.btn_work_system_settings.clicked.connect(lambda: self.sidebar_scroll.ensureWidgetVisible(self.system_eq_box))
+        apply_box.layout().addWidget(ActionGrid((self.btn_apply, self.btn_work_system_settings)))
+        apply_page.addWidget(apply_box)
+        verify_box = self._group("应用后复测")
+        self.lbl_work_verify_status = QLabel()
+        self.lbl_work_verify_status.setObjectName("hint")
+        self.lbl_work_verify_status.setWordWrap(True)
+        verify_box.layout().addWidget(self.lbl_work_verify_status)
+        self.btn_work_verify_result = QPushButton("查看复测对照")
+        self.btn_work_verify_result.clicked.connect(lambda: self.tabs.setCurrentWidget(tab_resp))
+        verify_box.layout().addWidget(ActionGrid((self.btn_work_verify, self.btn_work_verify_result)))
+        apply_page.addWidget(verify_box)
+        apply_page.addStretch(1)
 
         workbench.setProperty("workspacePage", True)
-        workbench_scroll = QScrollArea()
-        workbench_scroll.setWidgetResizable(True)
-        workbench_scroll.viewport().setProperty("workspacePage", True)
-        workbench_scroll.setWidget(workbench)
-        self.tabs.insertTab(0, workbench_scroll, "调音工作台")
-        self.tabs.setCurrentWidget(workbench_scroll)
+        self.tabs.insertTab(0, self.workbench_scroll, "调音工作台")
+        self._open_workbench_stage("measure")
+
+    def _open_workbench_stage(self, stage):
+        if stage == "audition":
+            self.workflow_steps[stage].setChecked(False)
+            self.tabs.setCurrentWidget(self._audition_page)
+            return
+        self.tabs.setCurrentWidget(self.workbench_scroll)
+        for name, page in self.workflow_pages.items():
+            page.setVisible(name == stage)
+            self.workflow_steps[name].setChecked(name == stage)
+        self.workbench_scroll.verticalScrollBar().setValue(0)
+
+    def _run_next_work_action(self):
+        if self._next_work_action is not None:
+            stage, button = self._next_work_action
+            if stage != "audition":
+                self._open_workbench_stage(stage)
+            button.click()
+
+    def _preview_review_key(self):
+        if not self.current_eq or not self.current_eq.get("quality_ok", True):
+            return None
+        eq = self.current_eq
+        return id(self.measurement), self._sel_out(), eq["text"], eq["preamp"]
+
+    def _finish_audition(self):
+        if self._update_timer.isActive():
+            self._recompute_pending()
+        if not self._can_export():
+            return
+        self._stop_play()
+        self._reviewed_preview = self._preview_review_key()
+        self._open_workbench_stage("apply")
+        self._refresh_apo_ui()
 
     def _sync_plot_frequency(self, target, bounds):
         if self._syncing_plot_x:
@@ -1177,9 +1279,11 @@ class MainWindow(QMainWindow):
         if completed >= len(MEASUREMENT_POINTS):
             self.lbl_work_activity.setText("本组 5 个测点已完成，可以试听和复测。")
             return
-        label, placement = MEASUREMENT_POINTS[completed]
-        prefix = "可选补测" if completed >= 3 else "下一步"
-        self.lbl_work_activity.setText(f"{prefix} · {label}。{placement}")
+        if completed < 3:
+            self.lbl_work_activity.setText("同一组测点请保持扫频设置、音箱音量和麦克风高度一致。")
+        else:
+            label, placement = MEASUREMENT_POINTS[completed]
+            self.lbl_work_activity.setText(f"可选补测 · {label}。{placement}")
 
     def _set_measure_activity(self, phase, *, no_move=True):
         params = self._active_measurement
@@ -1576,6 +1680,7 @@ class MainWindow(QMainWindow):
             problem = "扫频期间系统 EQ 已变化，请重新复测。"
         if problem:
             self._clear_verification()
+            self._refresh_apo_ui()
             self._show_level_check_status("")
             self.lbl_meas_status.setText(problem)
             self.lbl_work_activity.setText(problem)
@@ -1586,6 +1691,7 @@ class MainWindow(QMainWindow):
         fraction = float(self.cb_smooth.currentData() or 6)
         self.plot_resp.set_verify(result["f"], self._verified_response(fraction, self._response_reference(fraction)))
         self._refresh_time_domain()
+        self._refresh_apo_ui()
         self.statusBar().showMessage("复测完成")
         self._report_verification(captured_eq)
 
@@ -2969,6 +3075,8 @@ class MainWindow(QMainWindow):
         auto_issue = self._auto_tune_issue()
         self.btn_auto_tune.setEnabled(available and not auto_issue)
         self.btn_auto_tune.setToolTip(auto_issue or "根据频响生成校正设置，可试听或继续手动微调。")
+        self.btn_auto_tune.setText("预览目标曲线" if 0 < completed < 3 and not demo_loaded else "一键智能调音")
+        self.btn_sidebar_auto.setText(self.btn_auto_tune.text())
         self.btn_sidebar_auto.setEnabled(self.btn_auto_tune.isEnabled())
         self.btn_sidebar_auto.setToolTip(self.btn_auto_tune.toolTip())
         self.btn_restore_suggestion.setEnabled(available)
@@ -2976,8 +3084,12 @@ class MainWindow(QMainWindow):
         if auto_issue:
             auto_text = auto_issue
         elif self._auto_plan is None:
-            auto_text = ("演示频响可生成目标与 EQ 预览。" if demo_loaded
-                         else "根据有效测点推荐目标曲线、房间校正和宽带 EQ。")
+            if demo_loaded:
+                auto_text = "演示频响可生成目标与 EQ 预览。"
+            elif completed < 3:
+                auto_text = "当前可预览目标曲线。完成主听位和左右三个测点后生成房间校正。"
+            else:
+                auto_text = "根据有效测点推荐目标曲线、房间校正和宽带 EQ。"
         else:
             plan = self._auto_plan
             count_text = "演示" if demo_loaded else f"{completed} 点"
@@ -3008,15 +3120,107 @@ class MainWindow(QMainWindow):
         self.btn_work_response.setEnabled(True)
         self.btn_try_room.setEnabled(bool(self._room_filters) and available)
         self.btn_reset_room.setEnabled(self.slider_strength.value() != 0 and available)
-        next_measure = self.btn_work_add if 0 < completed < 3 and self.btn_work_add.isEnabled() else self.btn_work_measure
-        for button in (self.btn_work_measure, self.btn_work_add, self.btn_work_audition):
-            primary = available and (button is self.btn_work_audition and self._auto_plan is not None
-                                     or completed < 3 and self._auto_plan is None and button is next_measure)
-            if button.property("nextAction") != primary:
-                button.setProperty("nextAction", primary)
-                button.style().unpolish(button)
-                button.style().polish(button)
         self._update_measurement_guide()
+        self._update_workflow(available, installed, mounted, ready, enabled, saved, apply_issue, verify_issue)
+
+    def _update_workflow(self, available, installed, mounted, ready, enabled, saved, apply_issue, verify_issue):
+        preview = self._preview_review_key()
+        saved_key = (saved["text"], saved["preamp"]) if saved else None
+        same_as_saved = bool(preview and preview[2:] == saved_key)
+        verify = self.verify_curve
+        verify_key = (verify.get("applied_eq_text"), verify.get("applied_preamp_db")) if verify else None
+        reviewed = preview is not None and preview == self._reviewed_preview
+        applied = same_as_saved and enabled and mounted
+        verified = applied and verify_key == saved_key
+        self.btn_finish_audition.setEnabled(available and self._can_export())
+        self.btn_finish_audition.setToolTip("" if self._can_export() else "取得有效的实际设备预览后可进入应用步骤。")
+        self.btn_work_verify_result.setEnabled(bool(verify))
+
+        if applied:
+            apply_status = "当前方案正在系统中生效。可用右上角的「停用系统 EQ」恢复原声。"
+        elif same_as_saved and not enabled:
+            apply_status = "当前方案已保存，系统 EQ 处于停用状态。"
+        else:
+            apply_status = apply_issue or "已就绪。点击「应用到系统」写入当前预览。"
+        self.lbl_work_apply_status.setText(apply_status)
+        if verified:
+            verify_status = "已完成复测。可打开频响图对照原始、预估和复测。"
+        elif self.btn_work_verify.isEnabled():
+            verify_status = "把麦克风放回主听位并保持原来的音量，然后复测。"
+        else:
+            verify_status = verify_issue or "先启用已应用的系统 EQ，再到主听位复测。"
+        self.lbl_work_verify_status.setText(verify_status)
+
+        selected = self.measurement or {}
+        points = len(self.measure_points)
+        eq = self.current_eq or {}
+        has_adjustment = bool(eq.get("filters") or np.any(eq.get("gains", ())) or any(eq.get("balance_db", ())))
+        stage, button = "measure", None
+        if not available:
+            tip = "正在检查电平或测量。" if self._measuring else "正在更新系统 EQ。"
+        elif selected.get("demo"):
+            stage = "audition" if self._auto_plan is not None else "plan"
+            button = self.btn_work_audition if stage == "audition" else self.btn_auto_tune
+            tip = "演示模式。可查看方案、频响和试听效果。"
+        elif not self.btn_work_measure.isEnabled():
+            button = self.btn_refresh
+            tip = "先在左侧选择音箱和麦克风。设备列表为空时可刷新。"
+        elif not points or selected.get("setup") != self._measurement_setup():
+            button = self.btn_work_measure
+            tip = ("设备或扫频设置已改变，请重新测量主听位。"
+                   if points else "把麦克风放到主听位的耳朵高度，开始前会自动检查电平。")
+        elif points < 3:
+            button = self.btn_work_add
+            tip = f"已完成 {points}/3 个测点。{MEASUREMENT_POINTS[points][1]}"
+        elif verified:
+            stage, button = "apply", self.btn_work_verify_result
+            tip = "当前方案已应用并复测。查看三条曲线的对照。"
+        elif applied:
+            stage = "apply"
+            if self.btn_work_verify.isEnabled():
+                button = self.btn_work_verify
+                tip = "当前方案已生效。把麦克风放回主听位，复测实际变化。"
+            else:
+                button = self.btn_work_response
+                tip = verify_issue
+        elif self._auto_plan is None:
+            stage, button = "plan", self.btn_auto_tune
+            tip = "核心测点已完成。现在根据实测生成校正方案。"
+        elif not has_adjustment:
+            if enabled and mounted and self.btn_toggle.isEnabled():
+                stage, button = "apply", self.btn_toggle
+                tip = "当前建议保留原声。可停用之前应用的系统 EQ。"
+            else:
+                stage, button = "plan", self.btn_work_response
+                tip = "当前建议保留原声。可查看实测频响和目标曲线。"
+        elif not reviewed:
+            stage, button = "audition", self.btn_work_audition
+            tip = "校正方案已就绪。用同一段音乐对比原声 A 和完整方案 B。"
+        else:
+            stage = "apply"
+            if same_as_saved and not enabled and self.btn_toggle.isEnabled():
+                button = self.btn_toggle
+            elif not installed:
+                button = self.btn_install
+            elif not mounted:
+                button = self.btn_selector
+            elif not ready and self.btn_setup.isEnabled():
+                button = self.btn_setup
+            else:
+                button = self.btn_apply if not apply_issue else self.btn_work_system_settings
+            tip = apply_status
+        self.lbl_work_next.setText(tip)
+        self._next_work_action = (stage, button) if button is not None and button.isEnabled() else None
+        self.btn_work_next.setEnabled(self._next_work_action is not None)
+        self.btn_work_next.setText(button.text() if self._next_work_action else "请稍候")
+        self.btn_work_measure.setVisible(button is not self.btn_work_measure)
+        self.btn_work_add.setVisible(0 < points < len(MEASUREMENT_POINTS) and button is not self.btn_work_add)
+        for name, step in self.workflow_steps.items():
+            recommended = self._next_work_action is not None and name == stage
+            if step.property("recommended") != recommended:
+                step.setProperty("recommended", recommended)
+                step.style().unpolish(step)
+                step.style().polish(step)
 
     def _recheck_apo(self):
         apo.invalidate_cache()
@@ -3099,8 +3303,15 @@ class MainWindow(QMainWindow):
             self._restore_eq = None
         apo.invalidate_cache()
         self._update_apo_status()
+        if result.get("ok") and self.verify_curve:
+            saved = self._apo_state.get("eq")
+            verified = self.verify_curve
+            if not saved or (saved["text"], saved["preamp"]) != (
+                verified.get("applied_eq_text"), verified.get("applied_preamp_db")
+            ):
+                self._clear_verification()
+                self._refresh_apo_ui()
         if result.get("ok"):
-            self._clear_verification()
             message = result.get("message", "已应用")
             self.statusBar().showMessage(message, 6000)
             if result.get("path"):
