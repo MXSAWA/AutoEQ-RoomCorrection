@@ -189,6 +189,27 @@ class TestStereoMeasurement(unittest.TestCase):
         self.assertEqual(record.call_count, 1)
         self.assertEqual(results, [])
 
+    def test_reused_level_check_goes_directly_to_sweeps_but_collects_formal_snr(self):
+        params = {"f0": 40, "f1": 5000, "duration": 3, "stereo": True, "skip_level_check": True,
+                  "noise_preroll": 0.75, "tail": 1.5}
+        worker = MeasurementWorker(1, 2, params)
+        checks, results, errors = [], [], []
+        worker.level_check_ready.connect(checks.append)
+        worker.result_ready.connect(results.append)
+        worker.error.connect(errors.append)
+
+        def record(_out, _in, settings, **_kwargs):
+            self.assertEqual(settings["duration"], 3)
+            return self.level_recording(settings, 16000, 0.12)
+
+        with patch.object(audio.sd, "query_devices", return_value={"max_output_channels": 2}), \
+             patch.object(audio, "measure", side_effect=record) as measure:
+            worker.run()
+        self.assertEqual(checks, [])
+        self.assertEqual(errors, [])
+        self.assertEqual(measure.call_count, 2)
+        self.assertIsNotNone(results[0]["snr"])
+
 
 class TestListeningCorrection(unittest.TestCase):
     def setUp(self):

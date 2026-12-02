@@ -79,7 +79,7 @@ class TestDeviceSelection(unittest.TestCase):
             reopened.panel_splitter.setSizes([10000, 0])
             reopened.workflow_steps["apply"].click()
             self.app.processEvents()
-            bench = reopened.tabs.widget(0)
+            bench = reopened.workbench_scroll
             self.assertEqual(bench.horizontalScrollBar().maximum(), 0)
             self.assertTrue(reopened.btn_apply.isVisible())
             self.assertTrue(reopened.btn_work_verify.isVisible())
@@ -88,6 +88,16 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertTrue(bench.viewport().rect().contains(
                 reopened.btn_work_verify.mapTo(bench.viewport(), button_corner)
             ))
+            self.assertEqual([reopened.tabs.tabText(i) for i in range(reopened.tabs.count())], [
+                "调音工作台", "响应与校正", "时域分析", "实时频谱", "A/B 试听", "EQ 配置", "使用说明",
+            ])
+            tab_bar = reopened.tabs.tabBar()
+            self.assertTrue(tab_bar.rect().contains(tab_bar.tabRect(reopened.tabs.count() - 1)))
+            with patch.object(reopened.update_dialog, "raise_"), patch.object(reopened.update_dialog, "activateWindow"):
+                reopened.btn_updates.click()
+            self.assertTrue(reopened.update_dialog.isVisible())
+            self.assertIs(reopened.tabs.currentWidget(), bench)
+            reopened.update_dialog.hide()
 
     def test_workbench_recommends_next_action_and_opens_the_correct_pages(self):
         devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]
@@ -144,6 +154,8 @@ class TestDeviceSelection(unittest.TestCase):
             eq = window.current_eq
             state.update(enabled=True, eq={"text": eq["text"], "preamp": eq["preamp"]})
             window._update_apo_status()
+            self.assertFalse(window.btn_apply.isEnabled())
+            self.assertEqual(window.btn_apply.text(), "已应用到系统")
             self.assertEqual(window.btn_work_next.text(), "复测已应用 EQ")
             with patch.object(window, "_report_verification"):
                 window._verify_eq = state["eq"]
@@ -151,8 +163,14 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.btn_work_next.text(), "查看复测对照")
             window.btn_work_next.click()
             self.assertEqual(window.tabs.currentWidget(), window.response_scroll)
+            legend = window.plot_resp.plotItem.legend
+            self.assertEqual(legend.getLabel(window.plot_resp.verify).text, "复测（当前方案）")
+            window.spin_tone_high.setValue(-1)
+            window._recompute_pending()
+            self.assertEqual(legend.getLabel(window.plot_resp.verify).text, "复测（当时方案）")
             window.slider_level.setValue(window.slider_level.value() - 1)
             self.assertEqual(window.btn_work_next.text(), "重测主听位")
+            self.assertEqual(window.point_cards[0][1].text(), "旧设置")
             self.assertFalse(window.btn_work_verify.isEnabled())
 
     def test_workbench_separates_microphone_position_from_sweep_channel(self):
@@ -227,6 +245,41 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIn("右 · 峰值 -60.0", window.lbl_level_check_status.text())
             self.assertIn("信号过弱", window.lbl_level_check_status.text())
             window.slider_level.setValue(55)
+            self.assertFalse(window.lbl_level_check_status.text())
+
+    def test_passed_level_check_is_reused_until_settings_or_recording_quality_change(self):
+        devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]
+        with patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value={"installed": False}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            self.assertFalse(window._capture_settings()["skip_level_check"])
+            with patch.object(window, "_begin_measure") as begin:
+                window.btn_check_level.click()
+                window._active_measurement = begin.call_args.args[0]
+            window._set_measuring(True)
+            window._on_level_check_ready({
+                "passed": True, "readings": [{"peak": 0.1, "noise_rms": 0.0001, "issue": ""}] * 2,
+            })
+            self.assertTrue(window._capture_settings()["skip_level_check"])
+            self.assertEqual(window.btn_check_level.text(), "重查电平")
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.Ok) as question, \
+                 patch.object(window, "_begin_measure") as begin:
+                window.btn_work_next.click()
+                self.assertTrue(begin.call_args.args[0]["skip_level_check"])
+                self.assertIn("直接开始", question.call_args.args[2])
+            point = {"setup": window._measurement_setup(), "channels": 2}
+            window.measurement = point
+            window.measure_points = [point]
+            previous_verify = {"applied_eq_text": "Previous"}
+            window.verify_curve = previous_verify
+            window._on_measure_finished({"clip": 1.0, "point_index": 0})
+            self.assertIs(window.measurement, point)
+            self.assertIs(window.verify_curve, previous_verify)
+            self.assertFalse(window._capture_settings()["skip_level_check"])
+            self.assertIn("录音削波", window.lbl_level_check_status.text())
+            window.slider_level.setValue(45)
             self.assertFalse(window.lbl_level_check_status.text())
 
     def test_mme_selection_survives_compact_refresh_and_restart(self):
@@ -650,9 +703,12 @@ class TestDeviceSelection(unittest.TestCase):
             window.btn_time_domain.click()
             self.assertIs(window.tabs.currentWidget(), panel)
             self.assertIs(panel.charts.currentWidget(), panel.empty)
+            self.assertFalse(panel.view.isEnabled())
             window._run_demo()
             self.assertEqual(panel.point.currentText(), "演示测点")
             self.assertIs(panel.charts.currentWidget(), panel.decay_plot)
+            self.assertTrue(panel.view.isEnabled())
+            self.assertFalse(panel.channel.isEnabled())
             initial = panel.decay_image.image.copy()
             self.assertEqual(initial.shape, (33, 144))
             self.assertFalse(panel.stage.model().item(2).isEnabled())
@@ -689,7 +745,7 @@ class TestDeviceSelection(unittest.TestCase):
             window = MainWindow(settings=MemorySettings())
             self.addCleanup(window.close)
             window.show()
-            window.tabs.setCurrentIndex(1)
+            window.tabs.setCurrentWidget(window.response_scroll)
             window.resize(1280, 820)
             self.app.processEvents()
             sizes = [(plot.width(), plot.height()) for plot in (window.plot_resp, window.plot_corr)]
@@ -709,8 +765,9 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertLess(window.plot_resp.height(), start_height)
 
     def test_bass_audition_does_not_require_room_measurement(self):
-        with patch.object(audio, "list_devices", return_value=([], [])), \
-             patch.object(audio, "default_pair", return_value=(None, None)), \
+        devices = [{"name": "Test speaker", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 0}]
+        with patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, None)), \
              patch.object(apo, "read_state", return_value={"installed": False}):
             window = MainWindow(settings=MemorySettings())
             self.addCleanup(window.close)
@@ -725,15 +782,16 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertAlmostEqual(np.interp(45, eq["f"], eq["corr"]), 0)
 
     def test_dragging_stereo_position_updates_preview_without_stopping_playback(self):
-        with patch.object(audio, "list_devices", return_value=([], [])), \
-             patch.object(audio, "default_pair", return_value=(None, None)), \
+        devices = [{"name": "Test speaker", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 0}]
+        with patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, None)), \
              patch.object(apo, "read_state", return_value={"installed": False}):
             window = MainWindow(settings=MemorySettings())
             self.addCleanup(window.close)
             window._load_test_signal()
             window.resize(920, 560)
             window.show()
-            window.tabs.setCurrentIndex(3)
+            window.tabs.setCurrentWidget(window._audition_page)
             self.app.processEvents()
             pad = window.stereo_pad
             self.assertFalse(pad.isVisible())
@@ -780,6 +838,28 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(pad.position(), (0, 0))
             self.assertNotIn("Copy:", window.current_eq["text"])
             self.assertNotIn("Filter: ON PK Fc 7100.0 Hz", window.current_eq["text"])
+
+    def test_mono_output_can_play_original_with_a_channel_specific_preview(self):
+        devices = [{"name": "Mono speaker", "hostapi": 0, "max_output_channels": 1, "max_input_channels": 0}]
+        with patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, None)), \
+             patch.object(apo, "read_state", return_value={"installed": False}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            window._load_test_signal()
+            samples = window.audition_source["data"]
+            window.audition_source["data"] = np.column_stack((samples, samples / 2))
+            window._manual_filters.append(tuning.PeakFilter(110, -2, 2, "L"))
+            window._recompute()
+            self.assertTrue(window.btn_play_a.isEnabled())
+            self.assertFalse(window.btn_play_b.isEnabled())
+            with patch.object(audio, "resolve_device", return_value=0), \
+                 patch.object(window, "_output_samplerate", return_value=48000), \
+                 patch("room_eq.main_window.PrepareWorker") as worker:
+                window.btn_play_a.click()
+                np.testing.assert_allclose(worker.call_args.args[0], 0.75 * samples)
+                self.assertEqual(worker.call_args.kwargs["filters"], ())
+                window.prepare_worker = None
 
     def test_stopped_background_preparation_does_not_autoplay(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \

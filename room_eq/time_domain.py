@@ -130,6 +130,7 @@ class TimeDomainPanel(QWidget):
                 self.channel.addItems(names)
                 self.channel.setCurrentIndex(max(0, min(channel, len(names) - 1)))
         self.point.setEnabled(bool(self._points))
+        self.channel.setEnabled(len(impulses) > 1)
         self._render()
 
     def _render(self):
@@ -139,6 +140,7 @@ class TimeDomainPanel(QWidget):
             cursor.hide()
         impulse_view = self.view.currentIndex() == 1
         channel_index = self.channel.currentIndex()
+        self.view.setEnabled(channel_index >= 0)
         self.stage.setEnabled(not impulse_view and channel_index >= 0)
         self.window_ms.setEnabled(not impulse_view and channel_index >= 0)
         if channel_index < 0:

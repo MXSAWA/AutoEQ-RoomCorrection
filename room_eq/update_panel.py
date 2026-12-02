@@ -95,6 +95,7 @@ class UpdatePanel(QWidget):
 
         self.notes = QPlainTextEdit()
         self.notes.setReadOnly(True)
+        self.notes.setMinimumHeight(140)
         self.notes.setPlaceholderText("发布说明")
         self.notes.hide()
         layout.addWidget(self.notes, 1)

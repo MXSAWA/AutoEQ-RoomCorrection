@@ -28,14 +28,15 @@ class MeasurementWorker(QThread):
         self.in_idx = in_idx
         self.params = dict(params)
         self._cancel = threading.Event()
-        self._checking_level = True
+        self._checking_level = bool(params.get("check_only") or not params.get("skip_level_check"))
+        self._includes_level_check = self._checking_level
 
     def cancel(self):
         self._cancel.set()
 
     def _on_progress(self, pos: int, total: int):
         progress = (self._sweep_index + pos / max(total, 1)) / self._sweep_count
-        if not self.params.get("check_only"):
+        if self._includes_level_check and not self.params.get("check_only"):
             progress = 0.2 * progress if self._checking_level else 0.2 + 0.8 * progress
         self.progress.emit(round(100 * progress))
 
@@ -88,11 +89,12 @@ class MeasurementWorker(QThread):
             max_channels = sd.query_devices(out_idx)["max_output_channels"]
             self._sweep_count = 2 if params.get("stereo") and max_channels >= 2 else 1
             params["output_channels"] = self._sweep_count
-            readings = self._check_levels(params)
-            passed = all(not reading["issue"] for reading in readings)
-            self.level_check_ready.emit({"readings": readings, "passed": passed})
-            if params.get("check_only") or not passed:
-                return
+            if self._checking_level:
+                readings = self._check_levels(params)
+                passed = all(not reading["issue"] for reading in readings)
+                self.level_check_ready.emit({"readings": readings, "passed": passed})
+                if params.get("check_only") or not passed:
+                    return
             self._checking_level = False
             responses, impulses, peaks, noise_checks = [], [], [], []
             for self._sweep_index in range(self._sweep_count):

@@ -617,10 +617,13 @@ class ResponsePlot(FrequencyPlot):
             curve.setData(freqs, db)
 
     def set_data(self, f, raw_db, smooth_db, target_db):
-        f1, r = _downsample(f, raw_db)
-        f2, s = _downsample(f, smooth_db)
-        self.raw.setData(f1, r)
-        self.smooth.setData(f2, s)
+        legend = self.plotItem.legend
+        for curve, values in ((self.raw, raw_db), (self.smooth, smooth_db)):
+            curve.setData(*_downsample(f, values))
+            if not len(values):
+                legend.removeItem(curve)
+            elif legend.getLabel(curve) is None:
+                legend.addItem(curve, curve.name())
         self.set_target(f, target_db)
 
     def set_target(self, f, db):
@@ -647,13 +650,17 @@ class ResponsePlot(FrequencyPlot):
         f, d = _downsample(f, db)
         self.ref.setData(f, d)
 
-    def set_verify(self, f, db):
+    def set_verify(self, f, db, label="复测"):
         if f is None or db is None or len(db) == 0:
             self.verify.setData([], [])
             self.plotItem.legend.removeItem(self.verify)
             return
-        if self.plotItem.legend.getLabel(self.verify) is None:
-            self.plotItem.legend.addItem(self.verify, "校正后实测（验证）")
+        legend = self.plotItem.legend
+        current = legend.getLabel(self.verify)
+        if current is None:
+            legend.addItem(self.verify, label)
+        elif current.text != label:
+            current.setText(label)
         f, d = _downsample(f, db)
         self.verify.setData(f, d)
 

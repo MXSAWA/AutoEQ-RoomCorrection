@@ -62,6 +62,7 @@ QFrame#measureStrip { background: #132d40; border: 1px solid #347071; border-rad
 QLabel#pointName { font-weight: 600; color: #e5f1fc; }
 QLabel#pointState { color: #97afc8; font-size: 12px; }
 QLabel#pointState[state="active"], QLabel#pointState[state="complete"] { color: #80efcf; }
+QLabel#pointState[state="stale"] { color: #ffc48c; }
 QScrollArea#sidebarScroll { background: transparent; border: none; }
 QSplitter#panelSplitter::handle:horizontal {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
@@ -114,8 +115,8 @@ QDoubleSpinBox { padding-left: 4px; padding-right: 22px; }
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { subcontrol-origin: padding; width: 21px; }
 QComboBox QAbstractItemView { background: #14263b; selection-background-color: #255366; }
 QTabWidget::pane { background: #101b2e; border: 1px solid #263b53; border-radius: 13px; top: 0; }
-QTabBar::tab { background: #111e31; color: #9eb8d2; padding: 8px 9px;
-    border: 1px solid #22354e; border-radius: 8px; margin: 0 4px 6px 0; }
+QTabBar::tab { background: #111e31; color: #9eb8d2; padding: 8px 5px;
+    border: 1px solid #22354e; border-radius: 8px; margin: 0 2px 6px 0; }
 QTabBar::tab:selected { background: #173748; color: #87f2da; border-color: #3e817f; font-weight: 600; }
 QTabBar::tab:hover { color: #e5fbff; border-color: #52839a; }
 QSlider::groove:horizontal { height: 4px; background: #2a405b; border-radius: 2px; }
@@ -218,21 +219,22 @@ def main() -> int:
         print("SELFTEST", "OK" if ok else "FAIL", f"icon={icon_ok}")
         return 0 if ok else 1
 
-    if splash is None:
+    def show_main_window():
         window.show()
-    else:
-        def show_main_window():
-            window.show()
-            window.activateWindow()
+        window.activateWindow()
+        if splash is not None:
             splash.close()
+        if ota_result in ("success", "failed"):
+            window.update_panel.show_result(ota_result, ota_log)
+            window.show_updates()
+        else:
+            QTimer.singleShot(4000, window.update_panel, window.update_panel.startup_check)
 
+    if splash is None:
+        show_main_window()
+    else:
         splash.finished.connect(show_main_window)
         splash.play()
-    if ota_result in ("success", "failed"):
-        window.update_panel.show_result(ota_result, ota_log)
-        window.tabs.setCurrentWidget(window.update_panel)
-    else:
-        QTimer.singleShot(4000, window.update_panel, window.update_panel.startup_check)
     return app.exec()
 
 

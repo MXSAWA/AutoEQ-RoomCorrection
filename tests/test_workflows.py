@@ -23,7 +23,7 @@ class TestWorkflows(unittest.TestCase):
                 _set_measuring=Mock(), plot_resp=Mock(), _recompute=Mock(),
                 lbl_meas_status=Mock(), chk_auto_apply=Mock(), current_eq={"text": "EQ"},
                 lbl_work_activity=Mock(), _recording_issue=MainWindow._recording_issue,
-                _show_level_check_status=Mock(),
+                _invalidate_level_check=Mock(),
                 _disabled_room_filters=set(),
                 _apo_state={"installed": True, "attached": 1}, _run_apply=Mock(),
                 _restore_previous_eq=Mock(), statusBar=Mock(return_value=Mock()),
@@ -31,6 +31,7 @@ class TestWorkflows(unittest.TestCase):
             window.chk_auto_apply.isChecked.return_value = True
             MainWindow._on_measure_finished(window, {"clip": peak})
             window._run_apply.assert_not_called()
+            window._invalidate_level_check.assert_called_once()
             window._restore_previous_eq.assert_called_once()
 
     def test_apply_uses_background_path(self):
