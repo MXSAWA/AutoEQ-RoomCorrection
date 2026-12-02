@@ -67,29 +67,48 @@ class TestParametricCalibration(unittest.TestCase):
         self.assertEqual(normal.bass, 1.5)
         self.assertLess(extended.bass, normal.bass)
         self.assertEqual(tuning.plan_auto_tune(f, [natural], 150, 20000, 48000).bass, 0)
-        self.assertIsNone(normal.upper_peak)
-        self.assertIsNone(extended.upper_peak)
         self.assertLessEqual(restricted.tone_high_hz, 4000)
         self.assertEqual((normal.tilt, normal.treble_start_hz, normal.bass_fc), (-0.5, 3000, 150))
 
-    def test_auto_upper_cut_requires_a_shared_trusted_peak_and_preserves_top_octave(self):
+    def test_full_range_filters_correct_multiple_bands_and_can_target_one_speaker(self):
         f = self.f
-        natural = dsp.target_curve_db(f, -0.7, 4)
-        peak = 5 * np.exp(-0.5 * (np.log2(f / 4200) / 0.16) ** 2)
-        curves = [natural + fraction * peak for fraction in (1.0, 0.9, 1.1)]
-        plan = tuning.plan_auto_tune(f, curves, 20, 20000, 48000, calibrated=True)
-        filt = plan.upper_peak
-        self.assertIsNotNone(filt)
-        self.assertAlmostEqual(filt.frequency, 4200, delta=150)
-        self.assertLess(filt.gain, -1)
-        self.assertGreaterEqual(filt.gain, -tuning.UPPER_PEAK_MAX_CUT)
-        self.assertLess(np.max(np.abs(filt.response(np.array([10000.0, 16000.0]), 48000))), 0.1)
-        self.assertIsNone(tuning.plan_auto_tune(f, curves, 20, 20000, 48000).upper_peak)
-        self.assertIsNone(tuning.plan_auto_tune(f, curves[:2], 20, 20000, 48000, calibrated=True).upper_peak)
-        for evidence in ({"trusted": (f < 3600) | (f > 4800)}, {"channel_checks": [curves[0], natural] * 3}):
-            with self.subTest(evidence=evidence.keys()):
-                skipped = tuning.plan_auto_tune(f, curves, 20, 20000, 48000, calibrated=True, **evidence)
-                self.assertIsNone(skipped.upper_peak)
+        target = dsp.target_curve_db(f, -0.5, 1.5, treble_start_hz=3000)
+
+        def bell(center, gain, spread):
+            return gain * np.exp(-0.5 * (np.log2(f / center) / spread) ** 2)
+
+        left = bell(780, 4.2, 0.37) + bell(4200, 3.3, 0.2) + bell(12000, 4.4, 0.27)
+        right = bell(780, 3.6, 0.37) - bell(1750, 3.2, 0.38) + bell(12000, 3.8, 0.27)
+        pairs = [(target + left * scale, target + right * scale) for scale in (1, 0.9, 1.08)]
+        positions = [dsp.mean_power_db(pair) for pair in pairs]
+        channel_checks = [response for pair in pairs for response in pair]
+        args = (f, positions, target, 350, 20000, 48000)
+        filters = tuning.fit_spectral_filters(*args, True, channel_checks)
+        self.assertTrue(any(p.frequency < 1000 and p.q <= 1.65 for p in filters))
+        self.assertTrue(any(1450 < p.frequency < 2200 and p.gain > 0 and p.channel == "R" for p in filters))
+        self.assertTrue(any(3500 < p.frequency < 5000 and p.channel == "L" for p in filters))
+        self.assertTrue(any(p.frequency > 10000 for p in filters))
+        for channel, response in (("L", left), ("R", right)):
+            corrected = response + tuning.combined_response(f, filters, 48000, channel)
+            band = f >= 350
+            self.assertLess(np.linalg.norm(corrected[band]), 0.6 * np.linalg.norm(response[band]))
+        limited = tuning.fit_spectral_filters(*args, False, channel_checks)
+        self.assertTrue(limited)
+        self.assertTrue(all(-1 <= p.gain < 0 for p in limited))
+        restricted = tuning.fit_spectral_filters(*args, True, channel_checks, trusted=f < 7000)
+        self.assertTrue(restricted)
+        self.assertTrue(all(p.frequency < 7000 for p in restricted))
+
+    def test_spectral_filters_skip_reflections_deep_null_and_out_of_range_peaks(self):
+        f = self.f
+        natural = np.zeros_like(f)
+        narrow_null = -15 * np.exp(-0.5 * (np.log2(f / 2900) / 0.045) ** 2)
+        reflected = 7 * np.exp(-0.5 * (np.log2(f / 4800) / 0.16) ** 2)
+        upper = 6 * np.exp(-0.5 * (np.log2(f / 12500) / 0.2) ** 2)
+        curves = [narrow_null + upper + reflected, narrow_null + upper, narrow_null + upper]
+        filters = tuning.fit_spectral_filters(f, curves, natural, 350, 8500, 48000, True)
+        self.assertEqual(filters, [])
+        self.assertEqual(tuning.fit_spectral_filters(f, curves[:2], natural, 350, 20000, 48000, True), [])
 
     def test_unilateral_resonance_does_not_cut_the_other_side(self):
         f = self.f
@@ -161,7 +180,6 @@ class TestParametricCalibration(unittest.TestCase):
         three = tuning.plan_auto_tune(f, points, 20, 20000, 48000)
         self.assertEqual(one.room_strength, 0)
         self.assertGreater(three.room_strength, 0)
-        self.assertIsNone(three.upper_peak)
         _, supported, _ = dsp.spatial_room_response(points)
         target = dsp.room_target_db(f, supported, three.tilt, three.bass, three.low_hz)
         bands = tuning.fit_room_filters(f, points, target, three.low_hz, three.high_hz, three.max_cut)

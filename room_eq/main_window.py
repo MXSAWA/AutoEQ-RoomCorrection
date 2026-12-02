@@ -101,6 +101,7 @@ class MainWindow(QMainWindow):
         self._repeat_measurement = None
         self._position_traces = ()
         self._room_filters = []
+        self._spectral_filters = []
         self._disabled_room_filters = set()
         self._manual_filters = []
         self._disabled_manual_filters = set()
@@ -108,6 +109,7 @@ class MainWindow(QMainWindow):
         self._auto_plan = None
         self._auto_source = None
         self._room_fit_cache = None
+        self._spectral_fit_cache = None
         self._tuning_hints = {}
         self._seeking = False
         self.audition_source = None
@@ -419,7 +421,7 @@ class MainWindow(QMainWindow):
         self.lbl_mic_cal.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         eg.addWidget(self.lbl_mic_cal)
 
-        self.btn_tone_options = QPushButton("宽带 EQ  ＋")
+        self.btn_tone_options = QPushButton("全频 EQ  ＋")
         self.btn_tone_options.setCheckable(True)
         self.btn_tone_options.setProperty("disclosure", True)
         left_layout.addWidget(self.btn_tone_options)
@@ -429,13 +431,14 @@ class MainWindow(QMainWindow):
         self.btn_tone_options.toggled.connect(tone_box.setVisible)
         self.btn_tone_options.toggled.connect(self._update_tuning_panel)
         wg = tone_box.layout()
-        self.spin_tone_low, self.spin_tone_high, self.spin_upper_gain = self._numeric_controls(wg, (
+        self.spin_tone_low, self.spin_tone_high, self.spin_spectral_strength = self._numeric_controls(wg, (
             ("低频增益", -6, 6, 0, 0.1, " dB",
              "宽带低频回放增益。提升会在保护频率及实测低频截止附近逐渐退出。"),
             ("高频增益", -6, 3, 0, 0.1, " dB", "宽带高频回放增益，主要影响约 6.5 kHz 以上。"),
-            ("中高频削峰", -tuning.UPPER_PEAK_MAX_CUT, 0, 0, 0.1, " dB",
-             "调整一键调音找到的中高频峰的削减量。设为 0 dB 可旁路这段滤波。"),
+            ("中高频校正比例", 0, 100, 0, 5, "%",
+             "缩放全频智能调音生成的中高频滤波器。设为 0% 可单独旁路这部分。"),
         ))
+        self.spin_spectral_strength.setDecimals(0)
         self.lbl_auto_upper = QLabel()
         self.lbl_auto_upper.setObjectName("hint")
         self.lbl_auto_upper.setWordWrap(True)
@@ -1612,7 +1615,7 @@ class MainWindow(QMainWindow):
         auto = (
             generated
             and bool(self.current_eq.get("room_filters", self.current_eq["filters"])
-                     or self.current_eq.get("upper_filter") or np.any(self.current_eq["gains"]))
+                     or self.current_eq.get("spectral_filters") or np.any(self.current_eq["gains"]))
             and self._apo_state.get("attached") == 1
             and not self._system_apply_issue()
         )
@@ -1731,7 +1734,7 @@ class MainWindow(QMainWindow):
                 focus = None
                 if target is not None and self._auto_plan is not None:
                     fit_low = max(low, self.spin_low_limit.value())
-                    fit_high = min(high, self.spin_high_limit.value(), base["fs"] * 0.45)
+                    fit_high = min(high, self._auto_plan.tone_high_hz, base["fs"] * 0.45)
                     if fit_high > fit_low:
                         bins = np.geomspace(fit_low, fit_high, 360)
                         trusted, _ = self._measurement_evidence(base["f"])
@@ -1992,11 +1995,14 @@ class MainWindow(QMainWindow):
                                     room_gain=self._locked_room_gain, repeated=self._repeat_measurement is not None)
         self._auto_plan = plan
         self._room_fit_cache = None
+        self._spectral_fit_cache = None
         self._auto_source = (m, len(self.measure_points), self.mic_calibration, self._repeat_measurement)
         self.btn_advanced.setChecked(True)
         self.btn_tone_options.setChecked(True)
         self._restore_suggestion()
-        self.statusBar().showMessage("主听位方案已填入左侧。可查看预估误差，或进入 A/B 试听。", 6000)
+        message = ("全频方案已填入左侧。可查看各频段调整，或进入 A/B 试听。"
+                   if len(self.measure_points) >= 3 else "目标预览已填入左侧。完成三个测点可生成全频校正。")
+        self.statusBar().showMessage(message, 6000)
         return True
 
     def _tuning_controls(self):
@@ -2004,7 +2010,7 @@ class MainWindow(QMainWindow):
             self.spin_tilt, self.spin_bass, self.spin_bass_fc, self.spin_treble_start,
             self.spin_low_limit, self.spin_high_limit, self.spin_maxcut, self.spin_maxboost,
             self.spin_filter_count, self.slider_strength, self.cb_smooth,
-            self.spin_tone_low, self.spin_tone_high, self.spin_upper_gain, self.cb_points,
+            self.spin_tone_low, self.spin_tone_high, self.spin_spectral_strength, self.cb_points,
         )
 
     def _lock_target(self, enabled):
@@ -2017,7 +2023,7 @@ class MainWindow(QMainWindow):
             plan.tilt, plan.bass, plan.bass_fc, plan.treble_start_hz,
             plan.low_hz, plan.high_hz, -plan.max_cut, plan.max_boost,
             plan.max_filters, plan.room_strength, plan.smooth_fraction,
-            0, 0, plan.upper_peak.gain if plan.upper_peak else 0, plan.graphic_points,
+            0, 0, 100 if len(self.measure_points) >= 3 else 0, plan.graphic_points,
         )
 
     def _restore_suggestion(self):
@@ -2043,10 +2049,12 @@ class MainWindow(QMainWindow):
     def _update_tuning_panel(self, *_):
         room = f"房间校正 · {self.spin_low_limit.value():g}–{self.spin_high_limit.value():g} Hz"
         self.btn_advanced.setText(room + ("  −" if self.btn_advanced.isChecked() else "  ＋"))
-        tone = f"宽带 EQ · 低 {self.spin_tone_low.value():+.1f} / 高 {self.spin_tone_high.value():+.1f} dB"
+        tone = "全频 EQ"
+        if self._spectral_filters:
+            tone += f" · 中高频 {self.spin_spectral_strength.value():g}%"
         self.btn_tone_options.setText(tone + ("  −" if self.btn_tone_options.isChecked() else "  ＋"))
-        self.spin_upper_gain.setEnabled(bool(self._auto_plan and self._auto_plan.upper_peak))
-        self.lbl_auto_upper.setText(self._upper_peak_summary())
+        self.spin_spectral_strength.setEnabled(bool(self._spectral_filters))
+        self.lbl_auto_upper.setText(self._spectral_summary())
         controls = self._tuning_controls()
         suggested = self._suggested_values() if self._auto_plan else (None,) * len(controls)
         changes = []
@@ -2070,7 +2078,7 @@ class MainWindow(QMainWindow):
                 control.setProperty("tuningEdited", changed)
                 control.style().unpolish(control)
                 control.style().polish(control)
-        changed_filters = any(filt in self._disabled_room_filters for filt in self._room_filters)
+        changed_filters = any(filt in self._disabled_room_filters for filt in (*self._room_filters, *self._spectral_filters))
         if changed_filters:
             changes.append("滤波器启停")
         if self.measurement is None:
@@ -2091,23 +2099,33 @@ class MainWindow(QMainWindow):
         if (measurement is self.measurement and count == len(self.measure_points)
                 and calibration is self.mic_calibration and repeat is self._repeat_measurement):
             return
-        with QSignalBlocker(self.slider_strength), QSignalBlocker(self.spin_maxboost), QSignalBlocker(self.spin_upper_gain):
+        with QSignalBlocker(self.slider_strength), QSignalBlocker(self.spin_maxboost), QSignalBlocker(self.spin_spectral_strength):
             self.slider_strength.setValue(0)
             self.spin_maxboost.setValue(0)
-            self.spin_upper_gain.setValue(0)
+            self.spin_spectral_strength.setValue(0)
         self.lbl_strength.setText("0%")
         self._auto_plan = self._auto_source = None
         self._room_fit_cache = None
+        self._spectral_fit_cache = None
 
-    def _upper_peak_summary(self):
+    def _spectral_summary(self):
         if self._auto_plan is None:
-            return "一键调音会检查中高频。"
-        peak = self._auto_plan.upper_peak
-        if peak is not None:
-            return f"{peak.frequency / 1000:.2f} kHz · {self.spin_upper_gain.value():+.1f} dB · Q {peak.q:g}"
-        if len(self.measure_points) < 3 or self.mic_calibration is None:
-            return "中高频保留原声。自动削峰需要三个测点和匹配的麦克风校准文件。"
-        return "中高频保留原声。有效测量中没有发现多点一致的峰。"
+            return "一键调音会检查整个有效测量频段。"
+        if len(self.measure_points) < 3:
+            return "中高频校正需要三个有效测点。"
+        if not self._spectral_filters:
+            return ("中高频保留原声。未检测到可可靠校正的频段。" if self.mic_calibration
+                    else "中高频保留原声。导入麦克风校准文件可启用宽带修正。")
+        active = (self.current_eq or {}).get("spectral_filters", ())
+        if not active:
+            return "中高频自动校正已旁路。"
+        labels = {"all": "", "L": " 左", "R": " 右"}
+        changes = []
+        for filt in active:
+            frequency = f"{filt.frequency:.0f} Hz" if filt.frequency < 1000 else f"{filt.frequency / 1000:.2f} kHz"
+            changes.append(f"{frequency} {filt.gain:+.1f} dB{labels[filt.channel]}")
+        mode = " · 未校准，仅削峰" if self.mic_calibration is None else ""
+        return f"中高频校正 · {len(active)} 段{mode}\n" + " · ".join(changes)
 
     def _apply_bass_target_preset(self):
         offset = self.cb_bass_target.currentData()
@@ -2273,18 +2291,27 @@ class MainWindow(QMainWindow):
         if opened:
             QTimer.singleShot(0, self, lambda: self.response_scroll.ensureWidgetVisible(self.room_filter_table, 0, 8))
 
-    def _update_tuning_report(self, measurement, filters, dip=None):
+    def _update_tuning_report(self, measurement, filters, dip=None, *, spectral=()):
         self._room_filters = filters
+        self._spectral_filters = spectral
         strength = self.slider_strength.value() / 100
-        table_filters = [(filt, False) for filt in filters] + [(filt, True) for filt in self._manual_filters]
+        spectral_strength = self.spin_spectral_strength.value() / 100
+        table_filters = [
+            *((filt, "room", strength) for filt in filters),
+            *((filt, "spectral", spectral_strength) for filt in spectral),
+            *((filt, "manual", 1) for filt in self._manual_filters),
+        ]
         with QSignalBlocker(self.room_filter_table):
             self.room_filter_table.setRowCount(len(table_filters))
-            for row, (filt, manual) in enumerate(table_filters):
+            for row, (filt, kind, scale) in enumerate(table_filters):
+                manual = kind == "manual"
                 active = filt not in (self._disabled_manual_filters if manual else self._disabled_room_filters)
                 reason = ("多点均有宽带不足，给予小幅补偿。" if filt.gain > 0
                           else "多点均有明显峰值，给予局部衰减。")
                 if self._auto_plan is not None and filt.gain < 0:
                     reason = "按主听位拟合的削峰。有相邻测点或主听位原位复测支持。"
+                if kind == "spectral":
+                    reason = "全频智能调音。主听位和邻近测点都支持这段中高频修正。"
                 if manual:
                     reason = "手动滤波器，增益可独立编辑。"
                 checkbox = QTableWidgetItem()
@@ -2294,7 +2321,7 @@ class MainWindow(QMainWindow):
                 checkbox.setCheckState(Qt.Checked if active else Qt.Unchecked)
                 checkbox.setToolTip(reason)
                 self.room_filter_table.setItem(row, 0, checkbox)
-                applied = filt.gain * (1 if manual else strength)
+                applied = filt.gain * scale
                 channel = {"all": "两边", "L": "左", "R": "右"}[filt.channel]
                 values = (f"{filt.frequency:.1f}", "手动" if manual else f"{filt.gain:+.1f}",
                           f"{applied:+.1f}" if active else "0.0", f"{filt.q:.2f}", channel)
@@ -2321,7 +2348,9 @@ class MainWindow(QMainWindow):
             side = sum(filt.channel != "all" for filt in filters)
             lines.append(f"建议削减 {cuts} 段共同峰值、{side} 段单侧峰值，补偿 {len(filters) - cuts - side} 段宽带不足。")
         else:
-            lines.append("各测点暂无值得校正的频段。")
+            lines.append("有效频带内暂无值得校正的低频峰谷。")
+        if spectral:
+            lines.append(f"中高频 · 找到 {len(spectral)} 段修正，可在滤波器明细逐段试听。")
         if channel_data is not None and len(channel_data) == 2:
             channels = np.stack([dsp.smooth_db(f, 10 ** (ch / 20), 6) for ch in channel_data])
             offset = channels.mean(axis=0)
@@ -2430,27 +2459,40 @@ class MainWindow(QMainWindow):
                 )
                 self._room_fit_cache = (settings, room_filters)
             room_filters = self._room_fit_cache[1]
+        tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if self._auto_plan else measured_hi
+        spectral = ()
+        if self._auto_plan is not None and len(positions) >= 3:
+            # Keep the spectral bank stable when auditioning different strengths.
+            spectral_key = (f_hi, tone_hi, tilt, bass, room_gain, *target_options.values(), tuple(room_filters))
+            if self._spectral_fit_cache is None or self._spectral_fit_cache[0] != spectral_key:
+                spectral = tuning.fit_spectral_filters(
+                    f, positions, target, f_hi, tone_hi, fs, calibrated, fit_channels,
+                    trusted=trusted, base_filters=room_filters,
+                )
+                self._spectral_fit_cache = spectral_key, spectral
+            spectral = self._spectral_fit_cache[1]
         dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
-        self._update_tuning_report(m, room_filters, dip)
+        self._update_tuning_report(m, room_filters, dip, spectral=spectral)
         strength = self.slider_strength.value() / 100
         active_filters = [
             replace(filt, gain=round(filt.gain * strength, 1))
             for filt in room_filters if filt not in self._disabled_room_filters and round(filt.gain * strength, 1)
         ]
+        spectral_strength = self.spin_spectral_strength.value() / 100
+        active_spectral = [
+            replace(filt, gain=round(filt.gain * spectral_strength, 1))
+            for filt in spectral if filt not in self._disabled_room_filters and round(filt.gain * spectral_strength, 1)
+        ]
         tone_lo = max(f_lo, dsp.bass_extension_hz(f, supported_peak, min(f_lo, 200), trusted))
-        tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if self._auto_plan else measured_hi
         tone = self._tone_eq(f, tone_lo, tone_hi)
-        upper_peak = self._auto_plan.upper_peak if self._auto_plan else None
-        upper_gain = self.spin_upper_gain.value()
-        upper_filter = replace(upper_peak, gain=upper_gain) if upper_peak and upper_gain else None
         self._display_eq(
             f, tone, (tone_lo, tone_hi),
             quality_ok=not self._recording_issue(m) and usable_hi > measured_lo,
-            filters=active_filters, manual_filters=manual_filters, upper_filter=upper_filter, fs=fs,
+            filters=active_filters, manual_filters=manual_filters, spectral_filters=active_spectral, fs=fs,
         )
         self.current_eq["target"] = target
         self.current_eq["room_gain"] = room_gain
-        self._show_main_fit(target, f_lo, f_hi, trusted)
+        self._show_main_fit(target, f_lo, tone_hi, trusted)
         groups = tuning.stereo_groups(spatial, channel_checks)
         self._show_bass_report(f, groups or (spatial,), target, f_lo, usable_hi, trusted, evidence, fs)
         self.plot_resp.set_data(f, raw_db, primary, target)
@@ -2478,8 +2520,8 @@ class MainWindow(QMainWindow):
                 if f_hi > f_lo else "测量频带未覆盖房间校正区间")
         gain_range = np.asarray(self.current_eq["channel_corr"])
         summary = f"{count} · {room} · {len(active_filters)} 段房间 PEQ"
-        if upper_filter:
-            summary += f" · 中高频 {upper_filter.frequency / 1000:.2f} kHz {upper_filter.gain:+.1f} dB"
+        if active_spectral:
+            summary += f" · {len(active_spectral)} 段中高频 PEQ"
         if manual_filters:
             summary += f" · {len(manual_filters)} 段手动 PEQ"
         summary += f" · 总 EQ {min(0, gain_range.min()):+.1f} 至 {max(0, gain_range.max()):+.1f} dB。"
@@ -2579,7 +2621,7 @@ class MainWindow(QMainWindow):
             summary.append(f"{label} {before:.2f} → {after:.2f} dB RMS")
         self.lbl_tuning_diagnostics.setText(self.lbl_tuning_diagnostics.text() + "\n" + "\n".join(summary))
 
-    def _display_eq(self, f, tone, band, quality_ok, filters=(), manual_filters=(), fs=48000, *, upper_filter=None):
+    def _display_eq(self, f, tone, band, quality_ok, filters=(), manual_filters=(), fs=48000, *, spectral_filters=()):
         anchors = [value for value in band if 20 <= value <= 20000]
         centers, _ = dsp.graphic_points(f, tone, int(self.cb_points.currentData() or 61))
         centers = np.unique(np.round(np.r_[centers, anchors], 3))
@@ -2589,9 +2631,7 @@ class MainWindow(QMainWindow):
         # 将导出的频点作为统一依据，试听、预估与 APO 配置使用同一条曲线。
         x, y = self._preview_stereo_position()
         elevation = tuning.elevation_filters(y)
-        audition_filters = [*filters, *manual_filters]
-        if upper_filter is not None:
-            audition_filters.append(upper_filter)
+        audition_filters = [*filters, *spectral_filters, *manual_filters]
         full = [*audition_filters, *elevation]
         graphic_gain = np.interp(log_f, np.log(centers), gains)
         balance = tuning.stereo_balance_db(x)
@@ -2615,7 +2655,7 @@ class MainWindow(QMainWindow):
             "filters": full,
             "audition_filters": audition_filters,
             "room_filters": filters,
-            "upper_filter": upper_filter,
+            "spectral_filters": spectral_filters,
             "f": f,
             "corr": corr,
             "channel_corr": channel_corr,
@@ -3167,7 +3207,7 @@ class MainWindow(QMainWindow):
             elif completed < 3:
                 auto_text = "当前可预览目标曲线。完成主听位和左右三个测点后生成房间校正。"
             else:
-                auto_text = "根据有效测点推荐目标曲线、房间校正和宽带 EQ。"
+                auto_text = "根据有效测点生成目标曲线，以及低频和中高频校正。"
         else:
             plan = self._auto_plan
             count_text = "演示" if demo_loaded else f"{completed} 点"
@@ -3182,7 +3222,7 @@ class MainWindow(QMainWindow):
                 f"智能建议 · {count_text} · {room_text}。\n"
                 f"目标 {plan.tilt:+.1f} dB/oct · 低频目标 {plan.bass:+.1f} dB · "
                 f"{plan.treble_start_hz / 1000:g} kHz 起降。\n"
-                f"{'中高频削峰 · ' if plan.upper_peak else ''}{self._upper_peak_summary()}"
+                f"{self._spectral_summary()}"
             )
         self.lbl_auto_plan.setText(auto_text)
         self.btn_work_demo.setText("退出演示" if demo_loaded else "加载演示")

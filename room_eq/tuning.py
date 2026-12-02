@@ -458,7 +458,6 @@ class AutoTunePlan:
     bass: float
     max_cut: float
     room_strength: int
-    upper_peak: PeakFilter | None
     tone_high_hz: float
     max_boost: float
     bass_fc: int
@@ -478,45 +477,119 @@ def protected_bass_band(f, supported, target, low, high):
 
 
 BASS_BANDS = ((40, 80), (80, 150), (150, 200))
-UPPER_PEAK_MAX_CUT = 1.5
 DEFAULT_TARGET_TILT = -0.5
 DEFAULT_TREBLE_START = 3000
 AUTO_BASS_OFFSET = 1.5
 
 
-def fit_upper_peak(f, responses, measured_low, measured_high, trusted=None):
-    """Find one presence-region peak that is higher than both shoulders in every trace."""
-    shoulder = 2 ** 0.45
-    low = max(2200, measured_low * shoulder, f[0] * shoulder)
-    high = min(6500, measured_high / shoulder, f[-1] / shoulder)
-    if high <= low:
-        return None
-    candidates = np.geomspace(low, high, 180)
-    common = np.full(len(candidates), np.inf)
-    offsets = (-1 / 12, 0, 1 / 12)
-    for response in responses:
-        center = np.mean([np.interp(candidates * 2 ** offset, f, response) for offset in offsets], axis=0)
-        left = np.interp(candidates / shoulder, f, response)
-        right = np.interp(candidates * shoulder, f, response)
-        common = np.minimum(common, center - np.maximum(left, right))
-    if trusted is not None:
-        bad_bins = np.r_[0, np.cumsum(~np.asarray(trusted, dtype=bool))]
-        start = np.searchsorted(f, candidates / shoulder, side="left")
-        stop = np.searchsorted(f, candidates * shoulder, side="right")
-        common[bad_bins[stop] != bad_bins[start]] = -np.inf
-    index = int(np.argmax(common))
-    if not np.isfinite(common[index]) or common[index] < 2.5:
-        return None
-    gain = min(UPPER_PEAK_MAX_CUT, 0.35 * common[index])
-    return PeakFilter(round(float(candidates[index]), 1), -round(float(gain), 1), 3.5)
+def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channel_checks=(), *,
+                         trusted=None, base_filters=(), max_filters=6):
+    """Correct persistent tonal errors above the room-EQ range."""
+    high = min(high, 20000, fs * 0.45, f[-1])
+    low = max(low, f[0], 200)
+    if len(positions) < 3 or high <= low * 1.35 or not max_filters:
+        return []
+    grid = np.geomspace(low, high, 360)
+    octave = np.log2(grid)
+    usable = np.ones(len(grid), dtype=bool) if trusted is None else np.interp(grid, f, trusted) > 0.999
+    if usable.sum() < 12:
+        return []
+    untrusted = ~usable
+    has_untrusted = untrusted.any()
+    groups = stereo_groups(positions, channel_checks) or (positions,)
+    names = ("L", "R") if len(groups) == 2 else ("all",)
+    masks = {name: np.array([name in ("all", ch) for ch in names]) for name in (*names, "all")}
+    original = np.array([[np.interp(grid, f, curve - target) for curve in group] for group in groups])
+    base = np.array([combined_response(grid, base_filters, fs, name) for name in names])
+    errors = original + base[:, None, :]
+    candidates = []
+    for index in range(0, len(grid), 5):
+        center = grid[index]
+        offset = octave - octave[index]
+        for q, half_width in ((0.65, 0.38), (1, 0.30), (1.65, 0.21), (2.6, 0.14), (3.8, 0.11)):
+            if center < low * 2 ** (half_width / 2) or center > high / 2 ** half_width:
+                continue
+            core = np.abs(offset) <= half_width
+            if not usable[core].all():
+                continue
+            values = errors[..., core]
+            median = np.median(values, axis=-1)
+            cuts = np.maximum(0, np.quantile(values, 0.2, axis=-1).min(axis=1) - 0.55)
+            lifts = np.maximum(0, -np.quantile(values, 0.8, axis=-1).max(axis=1) - 0.7)
+
+            shoulders_offset = max(half_width * 1.4, 0.36)
+            shoulder_bins = np.array([np.argmin(np.abs(offset + shoulders_offset)),
+                                      np.argmin(np.abs(offset - shoulders_offset))])
+            shoulders_fit = (low * 2 ** shoulders_offset <= center <= high / 2 ** shoulders_offset
+                             and usable[shoulder_bins].all())
+            if not calibrated:
+                # An uncalibrated microphone can support a local cut, but not a
+                # broad tonal judgment about the speaker or any automatic lift.
+                if not shoulders_fit or q < 1.65:
+                    continue
+                prominent = (median - errors[..., shoulder_bins].max(axis=-1)).min(axis=1)
+                cuts = np.where(prominent >= 1.2, np.minimum(cuts, 1.0), 0)
+                lifts.fill(0)
+            else:
+                cuts = np.minimum(cuts, 2.5)
+                if not shoulders_fit or q > 1.65:
+                    lifts.fill(0)
+                else:
+                    recovery = (errors[..., shoulder_bins].min(axis=-1) - median).min(axis=1)
+                    deep = values.min(axis=(1, 2)) < -7
+                    lifts = np.where((recovery >= 0.6) & ~deep, np.minimum(lifts, 1.0), 0)
+
+            for name, mask in masks.items():
+                for cap in (-cuts[mask].min(), lifts[mask].min()):
+                    if abs(cap) < 0.5:
+                        continue
+                    for proportion in (0.6, 1.0):
+                        gain = round(float(cap) * proportion, 1)
+                        filt = PeakFilter(round(float(center), 1), gain, q, name)
+                        shape = mask[:, None] * filt.response(grid, fs)
+                        candidates.append((filt, shape, mask))
+
+    def score(change):
+        residual = errors + change[:, None, :]
+        # Ignore the first fraction of a dB and make already-small errors
+        # expensive to worsen. The main position carries most of the weight.
+        error = np.minimum(np.maximum(np.abs(residual) - 0.4, 0), 8)
+        excess = np.maximum(np.abs(residual) - np.maximum(np.abs(errors), 0.75), 0)
+        cost = np.mean((error ** 2 + 2 * excess ** 2)[..., usable], axis=-1)
+        return 0.75 * cost[:, 0] + 0.25 * np.mean(cost, axis=1)
+
+    selected = []
+    change = np.zeros_like(base)
+    before = score(change)
+    max_cut = 4.0 if calibrated else 1.5
+    for _ in range(max_filters):
+        best, improvement = None, 0.012
+        for filt, shape, mask in candidates:
+            if any(abs(np.log2(filt.frequency / p.frequency)) < 1 / 6 and np.any(mask & masks[p.channel])
+                   for p in selected):
+                continue
+            corrected = change + shape
+            if corrected.min() < -max_cut or corrected.max() > 1.5:
+                continue
+            if has_untrusted and np.max(np.abs(corrected[:, untrusted])) > 0.8:
+                continue
+            after = score(corrected)
+            difference = before - after
+            if np.all(difference[mask] > 0) and difference.sum() > improvement:
+                best, improvement = (filt, corrected, after), float(difference.sum())
+        if best is None:
+            break
+        filt, change, before = best
+        selected.append(filt)
+    return sorted(selected, key=lambda filt: filt.frequency)
 
 
 def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False, channel_checks=(), trusted=None,
                    target_shape=None, room_gain=None, repeated=False):
     """Derive a descending target and conservative adjustments from measured responses."""
     _, supported, upper = dsp.spatial_room_response(responses)
-    high = int(min(measured_high, fs * 0.45, f[-1]))
-    floor = min(200, max(35, measured_low))
+    high = int(min(measured_high, 20000, fs * 0.45, f[-1]))
+    floor = min(200, max(20, measured_low))
     extension = floor
     if measured_low <= 140 and high >= 260:
         extension = dsp.bass_extension_hz(f, supported, floor, trusted)
@@ -566,9 +639,6 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
     boost = next((p for p in filters if p.gain > 0), None)
     strength = 100 if filters else 0
 
-    upper_peak = None
-    if calibrated and len(responses) >= 3:
-        upper_peak = fit_upper_peak(f, (*responses, *channel_checks), measured_low, high, trusted)
-    return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, upper_peak, high,
+    return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, high,
                         room_boost_limit(calibrated) if boost else 0, bass_fc, treble_start,
                         max_filters)

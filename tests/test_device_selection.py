@@ -426,7 +426,7 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.spin_treble_start.value(), 3000)
             self.assertIn("3 kHz 起降", window.lbl_auto_plan.text())
             self.assertEqual(window.spin_tone_high.value(), 0)
-            self.assertFalse(window.spin_upper_gain.isEnabled())
+            self.assertFalse(window.spin_spectral_strength.isEnabled())
             self.assertIn("中高频保留原声", window.lbl_auto_plan.text())
             self.assertEqual(window.slider_strength.value(), window._auto_plan.room_strength)
             self.assertGreater(window.slider_strength.value(), 0)
@@ -447,7 +447,7 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.spin_bass_fc.value(), window._auto_plan.bass_fc)
             self.assertTrue(window.btn_restore_suggestion.isHidden())
 
-    def test_auto_upper_peak_is_reported_and_can_be_bypassed_without_room_gain_changes(self):
+    def test_full_range_filters_are_reported_and_can_be_bypassed_without_room_gain_changes(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \
              patch.object(audio, "default_pair", return_value=(None, None)), \
              patch.object(apo, "read_state", return_value={}):
@@ -456,25 +456,32 @@ class TestDeviceSelection(unittest.TestCase):
             f = np.geomspace(20, 20000, 2400)
             low = 10 * np.exp(-0.5 * (np.log2(f / 110) / 0.15) ** 2)
             upper = 5 * np.exp(-0.5 * (np.log2(f / 4200) / 0.16) ** 2)
-            point = {"f": f, "raw_db": low + upper, "clip": 0.3, "fs": 48000}
+            treble = 5 * np.exp(-0.5 * (np.log2(f / 12500) / 0.28) ** 2)
+            point = {"f": f, "raw_db": low + upper + treble, "clip": 0.3, "fs": 48000}
             window.mic_calibration = {"f": f, "db": np.zeros_like(f)}
             window.measurement = point
             window.measure_points = [point] * 3
             self.assertTrue(window._auto_tune())
             eq = window.current_eq
-            filt = eq["upper_filter"]
-            self.assertIn("中高频削峰", window.lbl_auto_plan.text())
-            self.assertIn(f"{filt.frequency / 1000:.2f} kHz", window.lbl_auto_upper.text())
-            self.assertEqual(window.spin_upper_gain.value(), filt.gain)
+            self.assertTrue(any(p.frequency > 10000 for p in eq["spectral_filters"]))
+            self.assertIn("中高频校正", window.lbl_auto_plan.text())
+            self.assertEqual(window.spin_spectral_strength.value(), 100)
             self.assertEqual(window.spin_tone_high.value(), 0)
-            self.assertIn(filt, eq["audition_filters"])
-            self.assertNotIn(filt, eq["room_filters"])
-            self.assertIn(filt, tuning.parse_filters(eq["text"]))
-            window.spin_upper_gain.setValue(0)
+            for filt in eq["spectral_filters"]:
+                self.assertIn(filt, eq["audition_filters"])
+                self.assertNotIn(filt, eq["room_filters"])
+                self.assertIn(filt, tuning.parse_filters(eq["text"]))
+            high_filter = max(eq["spectral_filters"], key=lambda p: p.frequency)
+            self.assertIn(f"{high_filter.frequency / 1000:.2f} kHz", window.lbl_auto_upper.text())
+            row = len(eq["room_filters"])
+            window.room_filter_table.item(row, 0).setCheckState(Qt.Unchecked)
             window._recompute()
-            self.assertIsNone(window.current_eq["upper_filter"])
+            self.assertEqual(window.current_eq["spectral_filters"], eq["spectral_filters"][1:])
+            window.spin_spectral_strength.setValue(0)
+            window._recompute()
+            self.assertEqual(window.current_eq["spectral_filters"], [])
             self.assertEqual(window.current_eq["room_filters"], eq["room_filters"])
-            self.assertIn("中高频削峰", window.lbl_sidebar_plan.text())
+            self.assertIn("中高频校正比例", window.lbl_sidebar_plan.text())
 
     def test_auto_broad_boost_reaches_configuration_and_can_be_bypassed(self):
         from room_eq import dsp
