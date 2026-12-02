@@ -121,6 +121,27 @@ def magnitude_response(ir: np.ndarray, fs: float, nfft: int | None = None):
     return f, np.abs(h)
 
 
+def spectral_decay(impulse, fs, origin, frequencies, times_ms, *, window_ms=320):
+    """Measure spectra of successive windows referenced to the original impulse peak."""
+    rise = round(0.010 * fs)
+    span = round(window_ms * fs / 1000)
+    fade = span // 3
+    leading = np.hanning(2 * rise + 1)[:rise]
+    trailing = np.hanning(2 * fade + 1)[fade + 1:]
+    window = np.r_[leading, np.ones(span - fade), trailing]
+    shifts = np.rint(np.asarray(times_ms) * fs / 1000).astype(int)
+    starts = origin + shifts
+    padding = max(0, starts.max() + span - len(impulse))
+    data = np.pad(impulse, (rise, padding))
+    # Padding cancels the left ramp offset, so time zero keeps the direct peak.
+    segments = np.lib.stride_tricks.sliding_window_view(data, len(window))[starts]
+    nfft = next_pow2(len(window))
+    bins = np.fft.rfftfreq(nfft, 1 / fs)
+    magnitude = np.abs(np.fft.rfft(segments * window, n=nfft, axis=1))
+    sampled = np.stack([np.interp(frequencies, bins, row) for row in magnitude])
+    return 20 * np.log10(np.maximum(sampled, 1e-12))
+
+
 def smooth_db(f: np.ndarray, mag: np.ndarray, fraction: float = 6.0) -> np.ndarray:
     """分数倍频程平滑（对功率求均值），fraction=6 表示 1/6 oct。"""
     power = np.maximum(np.asarray(mag, dtype=np.float64), 0.0) ** 2
@@ -427,9 +448,7 @@ def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_ro
     else:
         b = room = a
     if h is not None:
-        delay = (len(h) - 1) // 2
-        padding = ((0, delay + 1),) + ((0, 0),) * (a.ndim - 1)
-        b = apply_fir(np.pad(b, padding), h)[delay:delay + len(a)]
+        b = apply_aligned_fir(b, h)
     signals = {False: a, True: b}
     if include_room and room_filters:
         signals["room"] = room
@@ -558,6 +577,19 @@ def apply_fir(x: np.ndarray, h: np.ndarray) -> np.ndarray:
         end = min(start + nfft, out.shape[0])
         out[start:end] += conv[: end - start]
     return out[:n]
+
+
+def graphic_eq_fir(centers, gains, fs):
+    taps = 8193
+    grid = np.fft.rfftfreq(taps, 1 / fs)
+    tone = np.interp(np.log(np.maximum(grid, 1e-9)), np.log(centers), gains)
+    return fir_from_response(grid, tone, fs=fs, ntaps=taps)
+
+
+def apply_aligned_fir(samples, kernel):
+    delay = (len(kernel) - 1) // 2
+    padding = ((0, delay + 1),) + ((0, 0),) * (samples.ndim - 1)
+    return apply_fir(np.pad(samples, padding), kernel)[delay:delay + len(samples)]
 
 
 def test_signal(kind: str, fs: float, duration: float = 10.0, freq: float = 1000.0, seed: int = 12345):

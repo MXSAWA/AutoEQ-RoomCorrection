@@ -65,6 +65,34 @@ class TestSpatialTuning(unittest.TestCase):
         self.assertIn("预期相符", dsp.describe_verification(expected, expected, shared_reference=True))
         self.assertIn("明显小于预期", dsp.describe_verification(expected, np.zeros(60), shared_reference=True))
 
+    def test_decay_windows_preserve_impulse_timing_and_track_a_damped_mode(self):
+        fs = 16000
+        origin = 80
+        time = np.arange(fs) / fs
+        frequency = np.array([100.0])
+        delays = [0, 50, 150, 250]
+        mode = np.pad(np.cos(2 * np.pi * 100 * time) * np.exp(-time / 0.15), (origin, 0))
+        decay = dsp.spectral_decay(mode, fs, origin, frequency, delays).ravel()
+        np.testing.assert_allclose(np.diff(decay[1:]), -20 * 0.1 / (0.15 * np.log(10)), atol=0.03)
+        impulse = np.zeros_like(mode)
+        impulse[origin] = 1
+        decay = dsp.spectral_decay(impulse, fs, origin, frequency, delays).ravel()
+        self.assertAlmostEqual(decay[0], 0)
+        self.assertLess(decay[1:].max(), -80)
+
+    def test_predicted_impulse_matches_the_selected_channel_peq(self):
+        fs = 48000
+        samples = np.zeros(fs)
+        samples[240] = 1
+        filt = tuning.PeakFilter(110, -4, 2, "L")
+        eq = {"filters": [filt], "gains": np.zeros(2), "balance_db": (0, 0)}
+        left = tuning.predict_impulse(samples, eq, fs, "L")
+        right = tuning.predict_impulse(samples, eq, fs, "R")
+        np.testing.assert_array_equal(right, samples)
+        measured = 20 * np.log10(abs(np.fft.rfft(left)[110]))
+        self.assertAlmostEqual(measured, -4, places=6)
+        self.assertTrue((left[:240] == 0).all())
+
 
 class TestStereoMeasurement(unittest.TestCase):
     def test_sweep_noise_gate_distinguishes_quiet_and_noisy_bands(self):
@@ -106,6 +134,7 @@ class TestStereoMeasurement(unittest.TestCase):
         self.assertEqual(reported_channels, [(0, 2), (1, 2)])
         self.assertTrue(all(call["samplerate"] == fs for call in calls[1:]))
         self.assertEqual(results[0]["channels"], 2)
+        self.assertEqual(len(results[0]["impulses"]), 2)
         self.assertTrue(np.isfinite(results[0]["capture_reference_db"]))
         self.assertLess(results[0]["clip"], 0.02)
         self.assertTrue(results[0]["extra_point"])

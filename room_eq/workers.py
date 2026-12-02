@@ -94,7 +94,7 @@ class MeasurementWorker(QThread):
             if params.get("check_only") or not passed:
                 return
             self._checking_level = False
-            responses, peaks, noise_checks = [], [], []
+            responses, impulses, peaks, noise_checks = [], [], [], []
             for self._sweep_index in range(self._sweep_count):
                 if self._cancel.is_set():
                     raise audio.MeasurementCancelled()
@@ -117,7 +117,9 @@ class MeasurementWorker(QThread):
                 # 保留声道间相对电平。window_ir 的峰值归一化仅用于加窗，
                 # 这里恢复卷积幅度后按能量合成，避免相干叠加产生假凹陷。
                 peak = float(np.max(np.abs(ir)))
-                f, mag = dsp.magnitude_response(dsp.window_ir(ir, fs) * peak, fs)
+                impulse = dsp.window_ir(ir, fs) * peak
+                f, mag = dsp.magnitude_response(impulse, fs)
+                impulses.append(impulse.astype(np.float32))
                 responses.append(mag)
             combined_db = 10 * np.log10(np.mean(np.square(responses), axis=0) + 1e-24)
             db = dsp.normalize_db(f, combined_db)
@@ -134,6 +136,7 @@ class MeasurementWorker(QThread):
                     "raw_db": db,
                     "capture_reference_db": reference_db,
                     "channel_db": channel_db,
+                    "impulses": impulses,
                     "channel_peaks": peaks,
                     "snr": snr,
                     "clip": clip,

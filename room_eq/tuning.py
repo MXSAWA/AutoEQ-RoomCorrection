@@ -105,7 +105,7 @@ def parse_balance_db(text):
     return 0.0, 0.0
 
 
-def filter_audio(data, filters, fs):
+def filter_audio(data, filters, fs, *, channel="all"):
     """Run the same peaking sections used by APO on each audition channel."""
     from scipy.signal import sosfilt
 
@@ -116,7 +116,17 @@ def filter_audio(data, filters, fs):
 
     if data.ndim == 2 and data.shape[1] == 2 and any(filt.channel != "all" for filt in filters):
         return np.column_stack([apply(data[:, i], channel) for i, channel in enumerate(("L", "R"))])
-    return apply(data, "all")
+    return apply(data, channel)
+
+
+def predict_impulse(impulse, eq, fs, channel):
+    """Use the audition chain to predict a single channel without global preamp gain."""
+    result = filter_audio(impulse, eq["filters"], fs, channel=channel)
+    if np.any(eq["gains"]):
+        fir = dsp.graphic_eq_fir(eq["centers"], eq["gains"], fs)
+        result = dsp.apply_aligned_fir(result, fir)
+    balance = eq["balance_db"]
+    return result * 10 ** (balance[int(channel == "R")] / 20) if channel != "all" else result
 
 
 def apo_filter_lines(filters, graphic=None):

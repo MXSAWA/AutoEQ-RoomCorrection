@@ -561,6 +561,48 @@ class TestDeviceSelection(unittest.TestCase):
         loud = {**info, "clip": 1}
         self.assertIn("录音削波", MainWindow._recording_issue({**loud, "snr": (frequencies, np.full(3, 40))}))
 
+    def test_time_domain_displays_demo_decay_and_impulse_from_the_measurement(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            panel = window.time_domain
+            window.btn_time_domain.click()
+            self.assertIs(window.tabs.currentWidget(), panel)
+            self.assertIs(panel.charts.currentWidget(), panel.empty)
+            window._run_demo()
+            self.assertEqual(panel.point.currentText(), "演示测点")
+            self.assertIs(panel.charts.currentWidget(), panel.decay_plot)
+            initial = panel.decay_image.image.copy()
+            self.assertEqual(initial.shape, (33, 144))
+            self.assertFalse(panel.stage.model().item(2).isEnabled())
+            window.spin_tone_low.setValue(3)
+            window._recompute()
+            panel.stage.setCurrentIndex(1)
+            self.assertGreater(np.nanmax(abs(panel.decay_image.image - initial)), 1)
+            panel.view.setCurrentIndex(1)
+            self.assertIs(panel.charts.currentWidget(), panel.impulse_plot)
+            time, samples = panel.impulse_curves[0].getData()
+            self.assertAlmostEqual(time[np.argmax(abs(samples))], 0)
+            self.assertFalse(panel.window_ms.isEnabled())
+            baseline = dict(window.measurement, demo=False)
+            retest = dict(baseline, impulses=[samples * 0.5 for samples in baseline["impulses"]],
+                          applied_preamp_db=-20 * np.log10(2))
+            window.measurement = baseline
+            window.measure_points = [baseline, dict(baseline)]
+            window.verify_curve = retest
+            window.spin_tone_low.setValue(0)
+            window._recompute()
+            panel.view.setCurrentIndex(0)
+            panel.stage.setCurrentIndex(0)
+            before = panel.decay_image.image.copy()
+            panel.stage.setCurrentIndex(2)
+            np.testing.assert_allclose(panel.decay_image.image, before, atol=1e-8)
+            panel.point.setCurrentIndex(1)
+            self.assertEqual(panel.stage.currentIndex(), 0)
+            self.assertFalse(panel.stage.model().item(2).isEnabled())
+
     def test_frequency_views_expand_and_keep_linked_horizontal_independent_vertical_ranges(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \
              patch.object(audio, "default_pair", return_value=(None, None)), \

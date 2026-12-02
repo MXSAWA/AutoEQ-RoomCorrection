@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
+from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
     ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, StepSpinBox,
@@ -543,6 +544,9 @@ class MainWindow(QMainWindow):
         self.chk_plot_positions.setEnabled(False)
         self.chk_plot_positions.toggled.connect(self._update_position_traces)
         resp_bar.addWidget(self.chk_plot_positions)
+        self.btn_time_domain = QPushButton("时域诊断")
+        self.btn_time_domain.clicked.connect(lambda: self.tabs.setCurrentWidget(self.time_domain))
+        resp_bar.addWidget(self.btn_time_domain)
         resp_layout.addLayout(resp_bar)
         plot_hint = QLabel("移动鼠标读数 · 右键设置坐标范围 · 拖动分隔线调整图表高度")
         plot_hint.setObjectName("hint")
@@ -817,6 +821,10 @@ class MainWindow(QMainWindow):
         self.update_panel.release_found.connect(self._show_update_indicator)
         self.update_panel.install_requested.connect(self._request_update_install)
         self.update_panel.worker_idle.connect(self._close_after_update_cancel)
+        self.time_domain = TimeDomainPanel()
+        self.time_domain.back_button.clicked.connect(lambda: self.tabs.setCurrentWidget(self.response_scroll))
+        self.tabs.addTab(self.time_domain, "时域诊断")
+        self.tabs.currentChanged.connect(self._refresh_time_domain)
         self._build_tuning_workspace(self.response_scroll, tab_ab)
         for index in range(self.tabs.count()):
             self.tabs.widget(index).setProperty("workspacePage", True)
@@ -1574,15 +1582,17 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("复测未通过")
             QMessageBox.warning(self, "复测未通过", problem)
             return
-        self.verify_curve = {**result, "applied_preamp_db": captured_eq["preamp"]}
+        self.verify_curve = {**result, "applied_preamp_db": captured_eq["preamp"], "applied_eq_text": captured_eq["text"]}
         fraction = float(self.cb_smooth.currentData() or 6)
         self.plot_resp.set_verify(result["f"], self._verified_response(fraction, self._response_reference(fraction)))
+        self._refresh_time_domain()
         self.statusBar().showMessage("复测完成")
         self._report_verification(captured_eq)
 
     def _clear_verification(self):
         self.verify_curve = None
         self.plot_resp.set_verify(None, None)
+        self._refresh_time_domain()
 
     def _report_verification(self, eq):
         base = self.measurement
@@ -1731,7 +1741,7 @@ class MainWindow(QMainWindow):
                 "fs": fs,
                 "f": f,
                 "raw_db": db,
-                "ir": ir,
+                "impulses": [ir],
                 "clip": 0.8,
                 "demo": True,
                 "duration": 6.0,
@@ -2238,6 +2248,7 @@ class MainWindow(QMainWindow):
             self.lbl_overview.setText("房间校正目标")
             self.response_overview.set_curves(f, target=target)
             self._refresh_apo_ui()
+            self._refresh_time_domain()
             return
         m = self.measurement
         fraction = float(self.cb_smooth.currentData() or 6)
@@ -2324,6 +2335,16 @@ class MainWindow(QMainWindow):
             summary += " 蓝色虚线为主听位预估。"
         self.lbl_eq_summary.setText(summary)
         self._refresh_apo_ui()
+        self._refresh_time_domain()
+
+    def _refresh_time_domain(self):
+        if self.tabs.currentWidget() is not self.time_domain:
+            return
+        points = [(MEASUREMENT_POINTS[index][0], point) for index, point in enumerate(self.measure_points)]
+        if self.measurement and self.measurement.get("demo"):
+            points = [("演示测点", self.measurement)]
+        eq = self.current_eq if self.current_eq and self.current_eq.get("quality_ok") else None
+        self.time_domain.set_measurements(points, eq, self.verify_curve)
 
     def _update_position_traces(self):
         positions = self._position_traces
@@ -2653,9 +2674,7 @@ class MainWindow(QMainWindow):
             centers, gains = self.current_eq["centers"], self.current_eq["gains"]
             if np.any(gains):
                 graphic_key = (tuple(centers), tuple(gains))
-                grid = np.fft.rfftfreq(8193, 1 / fs_out)
-                tone = np.interp(np.log(np.maximum(grid, 1e-9)), np.log(centers), gains)
-                fir = dsp.fir_from_response(grid, tone, fs=fs_out, ntaps=8193)
+                fir = dsp.graphic_eq_fir(centers, gains, fs_out)
         key = (
             source["id"],
             int(fs_out),
@@ -3207,11 +3226,14 @@ class MainWindow(QMainWindow):
         event.accept()
 
     def selftest(self) -> bool:
-        """无界面自检：验证演示、智能调音和坐标范围。"""
+        """无界面自检：验证演示、智能调音、坐标范围和时域图表。"""
         self._run_demo()
         tuned = self._auto_tune()
         self.plot_resp.set_axis_ranges(40, 800, -20, 10)
+        self.tabs.setCurrentWidget(self.time_domain)
         QApplication.processEvents()
         frequency_limits = self.plot_corr.viewRange()[0]
+        decay = self.time_domain.decay_image.image
         return bool(tuned and self.current_eq and self.current_eq["text"].startswith("GraphicEQ:")
+                    and decay is not None and np.isfinite(decay).any()
                     and np.allclose(frequency_limits, np.log10([40, 800])))
