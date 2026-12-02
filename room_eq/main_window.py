@@ -1574,8 +1574,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("复测未通过")
             QMessageBox.warning(self, "复测未通过", problem)
             return
-        self.verify_curve = result
-        self.plot_resp.set_verify(result["f"], self._comparison_curve(result, float(self.cb_smooth.currentData() or 6)))
+        self.verify_curve = {**result, "applied_preamp_db": captured_eq["preamp"]}
+        fraction = float(self.cb_smooth.currentData() or 6)
+        self.plot_resp.set_verify(result["f"], self._verified_response(fraction, self._response_reference(fraction)))
         self.statusBar().showMessage("复测完成")
         self._report_verification(captured_eq)
 
@@ -1603,24 +1604,35 @@ class MainWindow(QMainWindow):
                       & tuning.trusted_bins(grid, after.get("snr"), after["f0"], after["f1"]))
             grid = grid[usable]
             if len(grid) >= 8:
+                reference = self._response_reference(fraction)
+                offset = self._verification_offset(eq["preamp"])
+                verified_preamp = eq["preamp"] if offset is not None else 0.0
                 current = self.current_eq
-                current_target = current and current.get("target") is not None and (
+                current_target = offset is not None and current and current.get("target") is not None and (
                     current["text"], current["preamp"]) == (eq["text"], eq["preamp"])
                 target = np.interp(grid, base["f"], current["target"]) if current_target else None
                 for channel in channels:
-                    before = np.interp(grid, base["f"], self._comparison_curve(base, fraction, channel=channel))
+                    before = np.interp(grid, base["f"], self._smoothed_response(base, fraction, channel=channel))
                     predicted = np.interp(
-                        grid, base["f"], self._comparison_curve(base, fraction, filters, graphic, channel, balance)
+                        grid, base["f"], self._smoothed_response(base, fraction, filters, graphic, channel, balance)
                     )
-                    observed = np.interp(grid, after["f"], self._comparison_curve(after, fraction, channel=channel))
+                    observed = np.interp(grid, after["f"], self._smoothed_response(after, fraction, channel=channel))
+                    if offset is not None:
+                        observed += offset
                     label = {"L": "左声道", "R": "右声道", "all": "主听位"}[channel]
-                    result = dsp.describe_verification(predicted - before, observed - before)
+                    result = dsp.describe_verification(
+                        predicted - before + verified_preamp, observed - before + verified_preamp,
+                        shared_reference=offset is not None,
+                    )
                     lines.append(f"{label} · {result}")
                     affected = np.abs(predicted - before) >= 1
                     if target is not None and affected.any():
-                        old = np.sqrt(np.mean((before[affected] - target[affected]) ** 2))
-                        new = np.sqrt(np.mean((observed[affected] - target[affected]) ** 2))
-                        lines.append(f"调整频段与目标的偏差 · {old:.1f} → {new:.1f} dB RMS")
+                        deviations = [
+                            np.sqrt(np.mean((curve[affected] - reference - target[affected]) ** 2))
+                            for curve in (before, predicted, observed)
+                        ]
+                        old, modeled, actual = deviations
+                        lines.append(f"调整频段与目标的偏差 · 原始 {old:.1f} / 预估 {modeled:.1f} / 实测 {actual:.1f} dB RMS")
                 if any(balance) and stereo:
                     fs = base.get("fs", 48000)
                     left, right = (tuning.combined_response(grid, filters, fs, channel) for channel in channels)
@@ -1633,7 +1645,7 @@ class MainWindow(QMainWindow):
         self.lbl_meas_status.setText(summary.replace("\n", " "))
         QMessageBox.information(self, "复测结果", summary)
 
-    def _comparison_curve(self, point, fraction, filters=(), graphic=None, channel="all", balance=(0.0, 0.0)):
+    def _smoothed_response(self, point, fraction, filters=(), graphic=None, channel="all", balance=(0.0, 0.0)):
         f = point["f"]
         fs = point.get("fs", 48000)
         data = point.get("channel_db")
@@ -1653,13 +1665,28 @@ class MainWindow(QMainWindow):
         if graphic is not None:
             centers, gains = graphic
             db += np.interp(np.log(np.maximum(f, 1e-9)), np.log(centers), gains)
-        smooth = dsp.smooth_db(f, 10 ** (db / 20), fraction)
-        return dsp.normalize_log_db(f, smooth)
+        return dsp.smooth_db(f, 10 ** (db / 20), fraction)
 
-    def _expected_main(self, eq, fraction):
-        return self._comparison_curve(
+    def _response_reference(self, fraction):
+        baseline = self._smoothed_response(self.measurement, fraction)
+        return dsp.log_level_reference(self.measurement["f"], baseline)
+
+    def _expected_main(self, eq, fraction, reference):
+        return self._smoothed_response(
             self.measurement, fraction, eq["filters"], (eq["centers"], eq["gains"]), balance=eq["balance_db"]
-        )
+        ) - reference
+
+    def _verification_offset(self, preamp):
+        base = self.measurement.get("capture_reference_db")
+        after = self.verify_curve.get("capture_reference_db")
+        # Compare the EQ shape on the original measurement's scale, excluding the global preamp.
+        return after - base - preamp if base is not None and after is not None else None
+
+    def _verified_response(self, fraction, reference):
+        point = self.verify_curve
+        response = self._smoothed_response(point, fraction)
+        offset = self._verification_offset(point.get("applied_preamp_db", 0.0))
+        return response + offset - reference if offset is not None else dsp.normalize_log_db(point["f"], response)
 
     def _on_measure_failed(self, message: str):
         self._verify_eq = None
@@ -2266,11 +2293,12 @@ class MainWindow(QMainWindow):
         self._update_position_traces()
         scoped = any(self.current_eq["balance_db"]) or any(filt.channel != "all" for filt in self.current_eq["filters"])
         has_stereo_base = m.get("channel_db") is not None and len(m["channel_db"]) == 2
+        reference = self._response_reference(fraction)
         self.plot_resp.set_prediction(
-            f, self._expected_main(self.current_eq, fraction) if has_stereo_base or not scoped else None
+            f, self._expected_main(self.current_eq, fraction, reference) if has_stereo_base or not scoped else None
         )
         if self.verify_curve is not None:
-            observed = self._comparison_curve(self.verify_curve, fraction)
+            observed = self._verified_response(fraction, reference)
             self.plot_resp.set_verify(self.verify_curve["f"], observed)
         self.lbl_overview.setText("演示频响与目标" if m.get("demo") else "主听位频响与目标")
         self.response_overview.set_curves(f, target=target, response=primary)

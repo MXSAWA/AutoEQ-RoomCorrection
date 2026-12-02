@@ -212,8 +212,8 @@ def design_correction(
     return corr
 
 
-def normalize_log_db(f, db, f_lo=300.0, f_hi=2000.0):
-    """按对数频率取样的中位数对齐电平，避免高频 FFT 点数主导参考值。"""
+def log_level_reference(f, db, f_lo=300.0, f_hi=2000.0):
+    """按对数频率取样取中位数，避免高频 FFT 点数主导参考值。"""
     f, db = np.asarray(f, dtype=float), np.asarray(db, dtype=float)
     valid = f > 0
     if not valid.any() or not np.all(np.isfinite(db[valid])):
@@ -222,7 +222,11 @@ def normalize_log_db(f, db, f_lo=300.0, f_hi=2000.0):
     if hi <= lo:
         lo, hi = f[valid][0], f[-1]
     grid = np.geomspace(lo, hi, 128)
-    return db - np.median(np.interp(np.log(grid), np.log(f[valid]), db[valid]))
+    return float(np.median(np.interp(np.log(grid), np.log(f[valid]), db[valid])))
+
+
+def normalize_log_db(f, db, f_lo=300.0, f_hi=2000.0):
+    return np.asarray(db, dtype=float) - log_level_reference(f, db, f_lo, f_hi)
 
 
 def mean_power_db(responses, axis=0):
@@ -480,13 +484,14 @@ def parse_graphic_eq(text):
     return f, gains
 
 
-def describe_verification(expected, observed):
-    """比较谱形变化，消除归一化与前置增益带来的常量偏移。"""
+def describe_verification(expected, observed, *, shared_reference=False):
+    """比较 EQ 变化。旧测量没有共同电平参考时，只比较谱形。"""
     expected, observed = np.asarray(expected), np.asarray(observed)
-    expected = expected - np.median(expected)
-    reference = np.abs(expected) < 0.5
-    offset = np.median(observed[reference] - expected[reference]) if reference.any() else np.median(observed)
-    observed = observed - offset
+    if not shared_reference:
+        expected = expected - np.median(expected)
+        reference = np.abs(expected) < 0.5
+        offset = np.median(observed[reference] - expected[reference]) if reference.any() else np.median(observed)
+        observed = observed - offset
     affected = np.abs(expected) >= 1
     if not affected.any():
         return "当前配置的预期变化不足 1 dB，可能难以靠复测确认。可以用较明显的音色预设做 A/B 对比。"
@@ -497,7 +502,7 @@ def describe_verification(expected, observed):
     if error < 0.75 * unchanged and error <= 2:
         verdict = "实测变化与当前 EQ 的预期相符。"
     elif unchanged < 0.45 * float(np.sqrt(np.mean(model ** 2))):
-        verdict = "实测变化明显小于预期。请检查播放器是否使用了所选输出，且该输出已挂载 Equalizer APO。"
+        verdict = "实测变化明显小于预期。请检查所选输出是否挂载 Equalizer APO，并确认复测前的音量设置。"
     else:
         verdict = "实测变化与预期不吻合。请检查麦克风位置、音量与输出设备，再重复验证。"
     return f"{verdict}\n主要调整频段内，预期与实测的误差为 {error:.1f} dB RMS。"

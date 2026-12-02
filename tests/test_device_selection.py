@@ -487,7 +487,8 @@ class TestDeviceSelection(unittest.TestCase):
             right = dsp.target_curve_db(f, -0.8, 1)
             left = right + 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.135) ** 2)
             point = {"f": f, "raw_db": dsp.mean_power_db([left, right]), "channel_db": [left, right],
-                     "clip": 0.2, "channels": 2, "f0": 20, "f1": 20000, "fs": 48000}
+                     "capture_reference_db": 20.0, "clip": 0.2, "channels": 2,
+                     "f0": 20, "f1": 20000, "fs": 48000}
             window.measurement = point
             window.measure_points = [point] * 3
             window.spin_tilt.setValue(-0.8)
@@ -517,6 +518,40 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIn("左声道 · 实测变化与当前 EQ 的预期相符", summary)
             self.assertIn("右声道 · 实测变化与当前 EQ 的预期相符", summary)
             self.assertIn("调整频段与目标的偏差", summary)
+
+    def test_prediction_and_verification_keep_the_original_midrange_reference(self):
+        from room_eq import dsp
+
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            f = np.geomspace(20, 20000, 2400)
+            base = {"f": f, "raw_db": np.zeros_like(f), "capture_reference_db": 24.0,
+                    "clip": 0.2, "f0": 20, "f1": 20000, "fs": 48000}
+            window.measurement = base
+            window.measure_points = [base]
+            window._manual_filters.append(tuning.PeakFilter(1000, 5.0, 0.45))
+            window._recompute()
+            eq = window.current_eq
+            fraction = 6
+            reference = window._response_reference(fraction)
+            predicted = window._expected_main(eq, fraction, reference)
+            self.assertGreater(np.interp(1000, f, predicted), 4.8)
+            self.assertLess(abs(np.interp(10000, f, predicted)), 0.3)
+            true_after = 24.0 + eq["preamp"] + eq["corr"]
+            normalized = dsp.normalize_db(f, true_after)
+            window.verify_curve = dict(base, raw_db=normalized, capture_reference_db=true_after[0] - normalized[0],
+                                       applied_preamp_db=eq["preamp"])
+            np.testing.assert_allclose(window._verified_response(fraction, reference), predicted, atol=1e-10)
+            with patch.object(QMessageBox, "information") as message:
+                window._report_verification(eq)
+                self.assertIn("预期相符", message.call_args.args[2])
+                self.assertIn("预估", message.call_args.args[2])
+                window.verify_curve = dict(base)
+                window._report_verification(eq)
+                self.assertIn("明显小于预期", message.call_args.args[2])
 
     def test_quiet_recording_can_pass_if_multiple_bands_have_high_snr(self):
         info = {"clip": 10 ** (-34.6 / 20), "f0": 20, "f1": 20000}

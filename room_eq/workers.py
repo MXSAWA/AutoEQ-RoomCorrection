@@ -121,7 +121,8 @@ class MeasurementWorker(QThread):
                 responses.append(mag)
             combined_db = 10 * np.log10(np.mean(np.square(responses), axis=0) + 1e-24)
             db = dsp.normalize_db(f, combined_db)
-            channel_db = 20 * np.log10(np.asarray(responses) + 1e-12) - (combined_db[0] - db[0])
+            reference_db = float(combined_db[0] - db[0])
+            channel_db = 20 * np.log10(np.asarray(responses) + 1e-12) - reference_db
             clip = max(peaks) if max(peaks) > audio.MAX_RECORDING_PEAK else min(peaks)
             snr = None
             if len(noise_checks) == self._sweep_count:
@@ -131,6 +132,7 @@ class MeasurementWorker(QThread):
                     "fs": fs,
                     "f": f,
                     "raw_db": db,
+                    "capture_reference_db": reference_db,
                     "channel_db": channel_db,
                     "channel_peaks": peaks,
                     "snr": snr,

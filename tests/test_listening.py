@@ -60,6 +60,11 @@ class TestSpatialTuning(unittest.TestCase):
         self.assertIn("明显小于预期", dsp.describe_verification(expected, np.ones_like(expected) * -4))
         self.assertIn("不吻合", dsp.describe_verification(expected, -expected))
 
+    def test_verification_with_common_reference_detects_a_bypassed_gain(self):
+        expected = np.full(60, -3.0)
+        self.assertIn("预期相符", dsp.describe_verification(expected, expected, shared_reference=True))
+        self.assertIn("明显小于预期", dsp.describe_verification(expected, np.zeros(60), shared_reference=True))
+
 
 class TestStereoMeasurement(unittest.TestCase):
     def test_sweep_noise_gate_distinguishes_quiet_and_noisy_bands(self):
@@ -101,6 +106,7 @@ class TestStereoMeasurement(unittest.TestCase):
         self.assertEqual(reported_channels, [(0, 2), (1, 2)])
         self.assertTrue(all(call["samplerate"] == fs for call in calls[1:]))
         self.assertEqual(results[0]["channels"], 2)
+        self.assertTrue(np.isfinite(results[0]["capture_reference_db"]))
         self.assertLess(results[0]["clip"], 0.02)
         self.assertTrue(results[0]["extra_point"])
         self.assertEqual(results[0]["point_index"], 2)
