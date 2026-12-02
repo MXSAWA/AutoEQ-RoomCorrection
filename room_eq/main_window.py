@@ -425,19 +425,25 @@ class MainWindow(QMainWindow):
         self.btn_tone_options.toggled.connect(tone_box.setVisible)
         self.btn_tone_options.toggled.connect(self._update_tuning_panel)
         wg = tone_box.layout()
-        self.spin_tone_low, self.spin_tone_high = self._numeric_controls(wg, (
+        self.spin_tone_low, self.spin_tone_high, self.spin_upper_gain = self._numeric_controls(wg, (
             ("低频增益", -6, 6, 0, 0.1, " dB",
              "宽带低频回放增益。提升会在保护频率及实测低频截止附近逐渐退出。"),
             ("高频增益", -6, 3, 0, 0.1, " dB", "宽带高频回放增益，主要影响约 6.5 kHz 以上。"),
+            ("中高频削峰", -tuning.UPPER_PEAK_MAX_CUT, 0, 0, 0.1, " dB",
+             "调整一键调音找到的中高频峰的削减量。设为 0 dB 可旁路这段滤波。"),
         ))
+        self.lbl_auto_upper = QLabel()
+        self.lbl_auto_upper.setObjectName("hint")
+        self.lbl_auto_upper.setWordWrap(True)
+        wg.addWidget(self.lbl_auto_upper, 3, 0, 1, 2)
         self.cb_points = QComboBox()
         self.cb_points.setAccessibleName("宽带 EQ 采样点数")
         for points in (31, 61, 121):
             self.cb_points.addItem(f"{points} 点", points)
         self.cb_points.setCurrentIndex(1)
         self.cb_points.currentIndexChanged.connect(self._schedule_update)
-        wg.addWidget(QLabel("曲线采样"), 2, 0)
-        wg.addWidget(self.cb_points, 2, 1)
+        wg.addWidget(QLabel("曲线采样"), 4, 0)
+        wg.addWidget(self.cb_points, 4, 1)
 
         left_layout.addWidget(self.btn_sweep_options)
         left_layout.addWidget(box_meas)
@@ -683,7 +689,13 @@ class MainWindow(QMainWindow):
 
         self.audition_waveform = AuditionWaveform()
         player_layout.addWidget(self.audition_waveform, 1)
-        position_panel = QVBoxLayout()
+        position_controls = QVBoxLayout()
+        self.chk_spatial_experiment = QCheckBox("声像实验")
+        self.chk_spatial_experiment.setToolTip("开启后可单独试听左右偏移和实验性高度感。")
+        position_controls.addWidget(self.chk_spatial_experiment)
+        position_box = QWidget()
+        position_panel = QVBoxLayout(position_box)
+        position_panel.setContentsMargins(0, 0, 0, 0)
         position_panel.setSpacing(4)
         position_title = QLabel("声像方向 · B 试听")
         position_title.setObjectName("sectionTitle")
@@ -704,8 +716,12 @@ class MainWindow(QMainWindow):
         height_hint.setAlignment(Qt.AlignCenter)
         height_hint.setToolTip("音箱摆位、听位和歌曲会影响高度感。建议先用 B 试听判断效果。")
         position_panel.addWidget(height_hint)
-        position_panel.addStretch(1)
-        player_content.addLayout(position_panel)
+        position_controls.addWidget(position_box)
+        position_controls.addStretch(1)
+        player_content.addLayout(position_controls)
+        position_box.hide()
+        self.chk_spatial_experiment.toggled.connect(position_box.setVisible)
+        self.chk_spatial_experiment.toggled.connect(self._update_position_effect)
         self.stereo_pad.positionChanged.connect(self._on_stereo_position_changed)
 
         row = QHBoxLayout()
@@ -1481,7 +1497,8 @@ class MainWindow(QMainWindow):
             self._update_apo_status()
         auto = (
             generated
-            and bool(self.current_eq.get("room_filters", self.current_eq["filters"]) or np.any(self.current_eq["gains"]))
+            and bool(self.current_eq.get("room_filters", self.current_eq["filters"])
+                     or self.current_eq.get("upper_filter") or np.any(self.current_eq["gains"]))
             and self._apo_state.get("attached") == 1
             and not self._system_apply_issue()
         )
@@ -1814,7 +1831,7 @@ class MainWindow(QMainWindow):
             self.spin_tilt, self.spin_bass, self.spin_bass_fc, self.spin_treble_start,
             self.spin_low_limit, self.spin_high_limit, self.spin_maxcut, self.spin_maxboost,
             self.spin_filter_count, self.slider_strength, self.cb_smooth,
-            self.spin_tone_low, self.spin_tone_high, self.cb_points,
+            self.spin_tone_low, self.spin_tone_high, self.spin_upper_gain, self.cb_points,
         )
 
     def _lock_target(self, enabled):
@@ -1827,7 +1844,7 @@ class MainWindow(QMainWindow):
             plan.tilt, plan.bass, plan.bass_fc, plan.treble_start_hz,
             plan.low_hz, plan.high_hz, -plan.max_cut, plan.max_boost,
             plan.max_filters, plan.room_strength, plan.smooth_fraction,
-            0, plan.treble, plan.graphic_points,
+            0, 0, plan.upper_peak.gain if plan.upper_peak else 0, plan.graphic_points,
         )
 
     def _restore_suggestion(self):
@@ -1855,6 +1872,8 @@ class MainWindow(QMainWindow):
         self.btn_advanced.setText(room + ("  −" if self.btn_advanced.isChecked() else "  ＋"))
         tone = f"宽带 EQ · 低 {self.spin_tone_low.value():+.1f} / 高 {self.spin_tone_high.value():+.1f} dB"
         self.btn_tone_options.setText(tone + ("  −" if self.btn_tone_options.isChecked() else "  ＋"))
+        self.spin_upper_gain.setEnabled(bool(self._auto_plan and self._auto_plan.upper_peak))
+        self.lbl_auto_upper.setText(self._upper_peak_summary())
         controls = self._tuning_controls()
         suggested = self._suggested_values() if self._auto_plan else (None,) * len(controls)
         changes = []
@@ -1899,14 +1918,22 @@ class MainWindow(QMainWindow):
         if (measurement is self.measurement and count == len(self.measure_points)
                 and calibration is self.mic_calibration and repeat is self._repeat_measurement):
             return
-        with QSignalBlocker(self.slider_strength), QSignalBlocker(self.spin_maxboost):
+        with QSignalBlocker(self.slider_strength), QSignalBlocker(self.spin_maxboost), QSignalBlocker(self.spin_upper_gain):
             self.slider_strength.setValue(0)
             self.spin_maxboost.setValue(0)
-        if self.spin_tone_high.value() == self._auto_plan.treble:
-            with QSignalBlocker(self.spin_tone_high):
-                self.spin_tone_high.setValue(0)
+            self.spin_upper_gain.setValue(0)
         self.lbl_strength.setText("0%")
         self._auto_plan = self._auto_source = None
+
+    def _upper_peak_summary(self):
+        if self._auto_plan is None:
+            return "一键调音会检查中高频。"
+        peak = self._auto_plan.upper_peak
+        if peak is not None:
+            return f"{peak.frequency / 1000:.2f} kHz · {self.spin_upper_gain.value():+.1f} dB · Q {peak.q:g}"
+        if len(self.measure_points) < 3 or self.mic_calibration is None:
+            return "中高频保留原声。自动削峰需要三个测点和匹配的麦克风校准文件。"
+        return "中高频保留原声。有效测量中没有发现多点一致的峰。"
 
     def _apply_bass_target_preset(self):
         offset = self.cb_bass_target.currentData()
@@ -1952,12 +1979,19 @@ class MainWindow(QMainWindow):
         self._update_timer.start()
 
     def _on_stereo_position_changed(self, x, y):
-        self._stereo_position_edited = True
+        self._stereo_position_edited |= bool(x or y)
         horizontal = f"{'左' if x < 0 else '右'} {abs(x)}%" if x else "正前方"
         vertical = f"{'下' if y < 0 else '上'} {abs(y)}%" if y else "耳朵高度"
         self.lbl_stereo_position.setText(f"{horizontal} · {vertical}")
         self.btn_center_stereo.setEnabled(bool(x or y))
+        self._update_position_effect()
+
+    def _preview_stereo_position(self):
+        return self.stereo_pad.position() if self.chk_spatial_experiment.isChecked() else (0, 0)
+
+    def _update_position_effect(self):
         if self.play_worker is not None and self.btn_play_b.isChecked():
+            x, y = self._preview_stereo_position()
             gains = tuple(10 ** (db / 20) for db in tuning.stereo_balance_db(x))
             self.play_worker.set_position_effect(gains, y)
         if not self._update_timer.isActive():
@@ -2171,7 +2205,7 @@ class MainWindow(QMainWindow):
                 self.plot_corr.set_data(np.array([]), np.array([]))
                 self.txt_eq.clear()
                 self.lbl_preamp.setText("")
-                self.lbl_eq_summary.setText("当前 EQ 为 0 dB。可在试听页调整声像方向，或从主听位开始测量。")
+                self.lbl_eq_summary.setText("当前 EQ 为 0 dB。可从主听位开始测量，或手动调整 EQ。")
                 self._enable_audition_modes()
             self.lbl_overview.setText("房间校正目标")
             self.response_overview.set_curves(f, target=target)
@@ -2212,10 +2246,13 @@ class MainWindow(QMainWindow):
         tone_lo = max(f_lo, dsp.bass_extension_hz(f, supported_peak, min(f_lo, 200), trusted))
         tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if self._auto_plan else measured_hi
         tone = self._tone_eq(f, tone_lo, tone_hi)
+        upper_peak = self._auto_plan.upper_peak if self._auto_plan else None
+        upper_gain = self.spin_upper_gain.value()
+        upper_filter = replace(upper_peak, gain=upper_gain) if upper_peak and upper_gain else None
         self._display_eq(
             f, tone, (tone_lo, tone_hi),
             quality_ok=not self._recording_issue(m) and usable_hi > measured_lo,
-            filters=active_filters, manual_filters=manual_filters, fs=fs,
+            filters=active_filters, manual_filters=manual_filters, upper_filter=upper_filter, fs=fs,
         )
         self.current_eq["target"] = target
         self.current_eq["room_gain"] = room_gain
@@ -2245,6 +2282,8 @@ class MainWindow(QMainWindow):
                 if f_hi > f_lo else "测量频带未覆盖房间校正区间")
         gain_range = np.asarray(self.current_eq["channel_corr"])
         summary = f"{count} · {room} · {len(active_filters)} 段房间 PEQ"
+        if upper_filter:
+            summary += f" · 中高频 {upper_filter.frequency / 1000:.2f} kHz {upper_filter.gain:+.1f} dB"
         if manual_filters:
             summary += f" · {len(manual_filters)} 段手动 PEQ"
         summary += f" · 总 EQ {min(0, gain_range.min()):+.1f} 至 {max(0, gain_range.max()):+.1f} dB。"
@@ -2306,7 +2345,7 @@ class MainWindow(QMainWindow):
         self.lbl_bass_outcome.setToolTip("按固定频段报告对数频率平均变化。— 表示可用频点不足。数字前置增益另计。")
         self.lbl_bass_outcome.show()
 
-    def _display_eq(self, f, tone, band, quality_ok, filters=(), manual_filters=(), fs=48000):
+    def _display_eq(self, f, tone, band, quality_ok, filters=(), manual_filters=(), fs=48000, *, upper_filter=None):
         anchors = [value for value in band if 20 <= value <= 20000]
         centers, _ = dsp.graphic_points(f, tone, int(self.cb_points.currentData() or 61))
         centers = np.unique(np.round(np.r_[centers, anchors], 3))
@@ -2314,9 +2353,11 @@ class MainWindow(QMainWindow):
         gains = np.round(np.interp(np.log(centers), log_f, tone), 1)
         gains[(centers <= round(band[0], 3)) | (centers >= round(band[1], 3))] = 0
         # 将导出的频点作为统一依据，试听、预估与 APO 配置使用同一条曲线。
-        x, y = self.stereo_pad.position()
+        x, y = self._preview_stereo_position()
         elevation = tuning.elevation_filters(y)
         audition_filters = [*filters, *manual_filters]
+        if upper_filter is not None:
+            audition_filters.append(upper_filter)
         full = [*audition_filters, *elevation]
         graphic_gain = np.interp(log_f, np.log(centers), gains)
         balance = tuning.stereo_balance_db(x)
@@ -2340,6 +2381,7 @@ class MainWindow(QMainWindow):
             "filters": full,
             "audition_filters": audition_filters,
             "room_filters": filters,
+            "upper_filter": upper_filter,
             "f": f,
             "corr": corr,
             "channel_corr": channel_corr,
@@ -2576,7 +2618,7 @@ class MainWindow(QMainWindow):
             filters = self.current_eq.get("audition_filters", self.current_eq["filters"])
             room_filters = self.current_eq["room_filters"]
             if not stereo and (any(filt.channel != "all" for filt in filters)
-                               or use_eq is True and any(self.stereo_pad.position())):
+                               or use_eq is True and any(self._preview_stereo_position())):
                 QMessageBox.information(self, "需要立体声输出", "声像方向和分声道滤波需要立体声输出。")
                 return
             centers, gains = self.current_eq["centers"], self.current_eq["gains"]
@@ -2634,7 +2676,7 @@ class MainWindow(QMainWindow):
         self.btn_play_a.setChecked(use_eq is False)
         self.btn_play_b.setChecked(use_eq is True)
         self.btn_play_room.setChecked(use_eq == "room")
-        x, y = self.stereo_pad.position() if use_eq is True else (0, 0)
+        x, y = self._preview_stereo_position() if use_eq is True else (0, 0)
         balance = tuning.stereo_balance_db(x)
         stereo_gains = tuple(10 ** (db / 20) for db in balance)
         current = self.play_worker
@@ -2779,7 +2821,7 @@ class MainWindow(QMainWindow):
             return "请先设置 EQ，或取得有效测量。"
         spec = self._sel_out_spec()
         if spec and spec.get("channels", 2) < 2 and (
-            any(self.stereo_pad.position())
+            any(self._preview_stereo_position())
             or any(filt.channel != "all" for filt in self.current_eq.get("filters", ()))
         ):
             return "声像方向和分声道滤波需要立体声输出。"
@@ -2799,6 +2841,7 @@ class MainWindow(QMainWindow):
         st = self._apo_state
         spec = self._sel_out_spec()
         stereo = not spec or spec.get("channels", 2) >= 2
+        self.chk_spatial_experiment.setEnabled(stereo or self.chk_spatial_experiment.isChecked())
         self.stereo_pad.setEnabled(stereo)
         self.btn_center_stereo.setEnabled(any(self.stereo_pad.position()))
         installed = bool(st.get("installed"))
@@ -2899,8 +2942,8 @@ class MainWindow(QMainWindow):
                 room_text = "建议保留当前低频"
             auto_text = (
                 f"智能建议 · {count_text} · {room_text}。\n"
-                f"目标斜率 {plan.tilt:+.1f} dB/oct · 低频目标偏移 {plan.bass:+.1f} dB"
-                f" · 高频增益 {plan.treble:+.1f} dB。"
+                f"目标斜率 {plan.tilt:+.1f} dB/oct · 低频目标偏移 {plan.bass:+.1f} dB。\n"
+                f"{'中高频削峰 · ' if plan.upper_peak else ''}{self._upper_peak_summary()}"
             )
         self.lbl_auto_plan.setText(auto_text)
         self.btn_work_demo.setText("退出演示" if demo_loaded else "加载演示")

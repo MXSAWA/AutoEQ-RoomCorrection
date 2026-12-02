@@ -326,7 +326,7 @@ class AutoTunePlan:
     bass: float
     max_cut: float
     room_strength: int
-    treble: float
+    upper_peak: PeakFilter | None
     tone_high_hz: float
     max_boost: float
     bass_fc: int
@@ -346,6 +346,34 @@ def protected_bass_band(f, supported, target, low, high):
 
 
 BASS_BANDS = ((40, 80), (80, 150), (150, 200))
+UPPER_PEAK_MAX_CUT = 1.5
+
+
+def fit_upper_peak(f, responses, measured_low, measured_high, trusted=None):
+    """Find one presence-region peak that is higher than both shoulders in every trace."""
+    shoulder = 2 ** 0.45
+    low = max(2200, measured_low * shoulder, f[0] * shoulder)
+    high = min(6500, measured_high / shoulder, f[-1] / shoulder)
+    if high <= low:
+        return None
+    candidates = np.geomspace(low, high, 180)
+    common = np.full(len(candidates), np.inf)
+    offsets = (-1 / 12, 0, 1 / 12)
+    for response in responses:
+        center = np.mean([np.interp(candidates * 2 ** offset, f, response) for offset in offsets], axis=0)
+        left = np.interp(candidates / shoulder, f, response)
+        right = np.interp(candidates * shoulder, f, response)
+        common = np.minimum(common, center - np.maximum(left, right))
+    if trusted is not None:
+        bad_bins = np.r_[0, np.cumsum(~np.asarray(trusted, dtype=bool))]
+        start = np.searchsorted(f, candidates / shoulder, side="left")
+        stop = np.searchsorted(f, candidates * shoulder, side="right")
+        common[bad_bins[stop] != bad_bins[start]] = -np.inf
+    index = int(np.argmax(common))
+    if not np.isfinite(common[index]) or common[index] < 2.5:
+        return None
+    gain = min(UPPER_PEAK_MAX_CUT, 0.35 * common[index])
+    return PeakFilter(round(float(candidates[index]), 1), -round(float(gain), 1), 3.5)
 
 
 def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False, channel_checks=(), trusted=None,
@@ -436,15 +464,9 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
 
         strength = min((0, 15, 25, 35, 45, 60, 75, 90, 100), key=cost)
 
-    treble = 0.0
-    if calibrated and len(responses) >= 3 and measured_low <= 1600 and high >= 11000:
-        target_tone = dsp.target_curve_db(f, tilt, bass, bass_fc=bass_fc, treble_start_hz=treble_start)
-        bands = [band_values(db - target_tone, 6000, 10500) for db in (channel_checks or responses)]
-        if all(len(band) for band in bands):
-            brightness = min(float(np.quantile(band, 0.25)) for band in bands)
-            treble = round(float(np.clip((1.5 - brightness) * 0.65, -2.8, 0)), 1)
-            if abs(treble) < 0.5:
-                treble = 0.0
-    return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, treble, high,
+    upper_peak = None
+    if calibrated and len(responses) >= 3:
+        upper_peak = fit_upper_peak(f, (*responses, *channel_checks), measured_low, high, trusted)
+    return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, upper_peak, high,
                         room_boost_limit(calibrated) if boost else 0, bass_fc, treble_start,
                         len(filters))

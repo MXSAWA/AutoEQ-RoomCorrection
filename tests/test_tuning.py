@@ -56,24 +56,38 @@ class TestParametricCalibration(unittest.TestCase):
         shelf = 6 / (1 + (self.f / 200) ** 2)
         self.assertEqual(tuning.fit_room_filters(self.f, [shelf] * 3, np.zeros_like(self.f), 40, 300), [])
 
-    def test_auto_tune_adapts_to_extension_and_actually_excessive_treble(self):
+    def test_auto_tune_adapts_to_bass_extension_without_cutting_a_broad_treble_contour(self):
         f = self.f
         natural = dsp.target_curve_db(f, -0.7, 4)
         bright = natural - 25 / (1 + (f / 110) ** 8) + 8 / (1 + (6000 / f) ** 6)
         normal = tuning.plan_auto_tune(f, [natural], 20, 20000, 48000)
         extended = tuning.plan_auto_tune(f, [bright] * 3, 20, 20000, 48000, calibrated=True)
-        uncalibrated = tuning.plan_auto_tune(f, [bright] * 3, 20, 20000, 48000)
-        one_point = tuning.plan_auto_tune(f, [bright], 20, 20000, 48000, calibrated=True)
         restricted = tuning.plan_auto_tune(f, [bright], 20, 4000, 48000)
         self.assertGreater(extended.low_hz, normal.low_hz + 40)
         self.assertGreater(normal.bass, 2)
-        self.assertEqual(normal.treble, 0)
-        self.assertLess(extended.treble, -1)
-        self.assertEqual(uncalibrated.treble, 0)
-        self.assertEqual(one_point.treble, 0)
-        self.assertEqual(restricted.treble, 0)
+        self.assertIsNone(normal.upper_peak)
+        self.assertIsNone(extended.upper_peak)
         self.assertLessEqual(restricted.tone_high_hz, 4000)
         self.assertLess(normal.tilt, 0)
+
+    def test_auto_upper_cut_requires_a_shared_trusted_peak_and_preserves_top_octave(self):
+        f = self.f
+        natural = dsp.target_curve_db(f, -0.7, 4)
+        peak = 5 * np.exp(-0.5 * (np.log2(f / 4200) / 0.16) ** 2)
+        curves = [natural + fraction * peak for fraction in (1.0, 0.9, 1.1)]
+        plan = tuning.plan_auto_tune(f, curves, 20, 20000, 48000, calibrated=True)
+        filt = plan.upper_peak
+        self.assertIsNotNone(filt)
+        self.assertAlmostEqual(filt.frequency, 4200, delta=150)
+        self.assertLess(filt.gain, -1)
+        self.assertGreaterEqual(filt.gain, -tuning.UPPER_PEAK_MAX_CUT)
+        self.assertLess(np.max(np.abs(filt.response(np.array([10000.0, 16000.0]), 48000))), 0.1)
+        self.assertIsNone(tuning.plan_auto_tune(f, curves, 20, 20000, 48000).upper_peak)
+        self.assertIsNone(tuning.plan_auto_tune(f, curves[:2], 20, 20000, 48000, calibrated=True).upper_peak)
+        for evidence in ({"trusted": (f < 3600) | (f > 4800)}, {"channel_checks": [curves[0], natural] * 3}):
+            with self.subTest(evidence=evidence.keys()):
+                skipped = tuning.plan_auto_tune(f, curves, 20, 20000, 48000, calibrated=True, **evidence)
+                self.assertIsNone(skipped.upper_peak)
 
     def test_unilateral_resonance_does_not_cut_the_other_side(self):
         f = self.f
@@ -112,7 +126,7 @@ class TestParametricCalibration(unittest.TestCase):
         three = tuning.plan_auto_tune(f, points, 20, 20000, 48000)
         self.assertEqual(one.room_strength, 0)
         self.assertGreater(three.room_strength, 0)
-        self.assertEqual(three.treble, 0)
+        self.assertIsNone(three.upper_peak)
         _, supported, _ = dsp.spatial_room_response(points)
         target = dsp.room_target_db(f, supported, three.tilt, three.bass, three.low_hz)
         bands = tuning.fit_room_filters(f, points, target, three.low_hz, three.high_hz, three.max_cut)
