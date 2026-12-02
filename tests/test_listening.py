@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from room_eq import audio, dsp
+from room_eq import audio, dsp, tuning
 from room_eq.workers import MeasurementWorker, PlayWorker
 import sounddevice as sd
 
@@ -212,6 +212,45 @@ class TestAudition(unittest.TestCase):
         worker._callback(output, 8, None, None)
         np.testing.assert_allclose(output, x[np.arange(8) % 3])
         self.assertEqual(worker.position(), 2)
+
+    def test_stereo_gain_changes_keep_playing_and_transition_smoothly(self):
+        source = np.full((30, 2), 0.25)
+        worker = PlayWorker(source, 1000)
+        worker.set_position_effect((0.25, 1.0), 0)
+        output = np.empty((8, 2))
+        worker._callback(output, 8, None, None)
+        self.assertEqual(worker.position(), 8)
+        self.assertGreater(output[0, 0], 0.0625)
+        self.assertAlmostEqual(output[-1, 0], 0.0625)
+        np.testing.assert_allclose(output[:, 1], 0.25)
+        worker.switch_data(source, (1.0, 1.0))
+        worker._callback(output, 8, None, None)
+        self.assertEqual(worker.position(), 16)
+        np.testing.assert_allclose(output[-1], [0.25, 0.25])
+
+    def test_elevation_preview_matches_exported_filters_and_leaves_bass_intact(self):
+        fs = 48000
+        block = 4800
+        t = np.arange(4 * block) / fs
+        mono = 0.1 * (np.sin(2 * np.pi * 80 * t) + np.sin(2 * np.pi * 6200 * t)
+                      + np.sin(2 * np.pi * 10500 * t))
+        source = np.column_stack((mono, mono))
+        worker = PlayWorker(source, fs)
+        output = np.empty((block, 2), dtype=np.float32)
+        for start, direction in ((0, 100), (block, -100)):
+            worker.set_position_effect((1.0, 1.0), direction)
+            worker._callback(output, block, None, None)
+            self.assertEqual(worker.position(), start + block)
+            bands = tuning.elevation_filters(direction)
+            config = "\n".join(tuning.apo_filter_lines(bands))
+            expected = tuning.filter_audio(source, tuning.parse_filters(config), fs)
+            np.testing.assert_allclose(output[960:], expected[start + 960:start + block], atol=1e-7)
+            self.assertLess(abs(tuning.combined_response(np.array([80.0]), bands, fs)[0]), 0.01)
+        self.assertTrue(worker.switch_data(source, (1.0, 1.0)))
+        worker._callback(output, block, None, None)
+        np.testing.assert_allclose(output[960:], source[2 * block + 960:3 * block], atol=1e-7)
+        self.assertGreater(abs(tuning.combined_response(np.array([6200.0]), tuning.elevation_filters(100), fs)[0]
+                               - tuning.combined_response(np.array([6200.0]), tuning.elevation_filters(-100), fs)[0]), 3)
 
     def test_stopped_callback_outputs_silence(self):
         worker = PlayWorker(np.ones((20, 2)), 1000)

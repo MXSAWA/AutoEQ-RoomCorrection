@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout, QLabel,
@@ -77,6 +77,106 @@ class StepSpinBox(QDoubleSpinBox):
             color = "#8cf5df" if active else "#e3f3ff" if enabled else "#7793ad"
             painter.setPen(QPen(QColor(color), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.drawPath(arrow)
+
+
+class StereoPositionPad(QWidget):
+    """Select a horizontal and vertical listening direction."""
+
+    positionChanged = Signal(int, int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._position = (0, 0)
+        self.setFixedSize(144, 144)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("声像方向控制板")
+        self.setToolTip("拖动圆点或按方向键。横向调整左右，纵向模拟高度感。Home 键回到中心。")
+        self.setCursor(Qt.CrossCursor)
+
+    def position(self):
+        return self._position
+
+    def set_position(self, x, y):
+        position = (min(100, max(-100, x)), min(100, max(-100, y)))
+        if position != self._position:
+            self._position = position
+            self.update()
+            self.positionChanged.emit(*position)
+
+    def _grid(self):
+        return QRectF(self.rect()).adjusted(23, 23, -23, -23)
+
+    def _move_to(self, event):
+        grid = self._grid()
+        point = event.position() - grid.center()
+        self.set_position(round(200 * point.x() / grid.width()), round(-200 * point.y() / grid.height()))
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.setFocus(Qt.MouseFocusReason)
+            self._move_to(event)
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self._move_to(event)
+            event.accept()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._move_to(event)
+            event.accept()
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        offsets = {Qt.Key_Left: (-5, 0), Qt.Key_Right: (5, 0), Qt.Key_Up: (0, 5), Qt.Key_Down: (0, -5)}
+        key = event.key()
+        if key == Qt.Key_Home:
+            self.set_position(0, 0)
+        elif key in offsets:
+            x, y = self._position
+            dx, dy = offsets[key]
+            self.set_position(x + dx, y + dy)
+        else:
+            super().keyPressEvent(event)
+            return
+        event.accept()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(QColor("#5499aa" if self.hasFocus() else "#2d435b"), 1))
+        painter.setBrush(QColor(COLORS["bg"]))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
+        grid = self._grid()
+        center = grid.center()
+        painter.setPen(QPen(QColor("#293e55"), 1))
+        painter.drawRect(grid)
+        for fraction in (0.25, 0.75):
+            x, y = grid.left() + fraction * grid.width(), grid.top() + fraction * grid.height()
+            painter.drawLine(QPointF(x, grid.top()), QPointF(x, grid.bottom()))
+            painter.drawLine(QPointF(grid.left(), y), QPointF(grid.right(), y))
+        painter.setPen(QPen(QColor("#45637d"), 1, Qt.DashLine))
+        painter.drawLine(QPointF(center.x(), grid.top()), QPointF(center.x(), grid.bottom()))
+        painter.drawLine(QPointF(grid.left(), center.y()), QPointF(grid.right(), center.y()))
+        painter.setPen(QColor(COLORS["fg"]))
+        for label, x, y in (
+            ("上", center.x(), 11), ("下", center.x(), self.height() - 11),
+            ("左", 11, center.y()), ("右", self.width() - 11, center.y()),
+        ):
+            painter.drawText(QRectF(x - 10, y - 9, 20, 18), Qt.AlignCenter, label)
+        x, y = self._position
+        point = QPointF(center.x() + grid.width() * x / 200, center.y() - grid.height() * y / 200)
+        painter.setPen(QPen(QColor("#31756e"), 1))
+        painter.drawLine(center, point)
+        painter.setPen(QPen(QColor("#0d2630"), 2))
+        painter.setBrush(QColor("#71ebd4" if self.isEnabled() else "#647484"))
+        painter.drawEllipse(point, 7, 7)
 
 
 class ActionGrid(QWidget):

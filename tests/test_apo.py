@@ -14,6 +14,21 @@ from room_eq import apo  # noqa: E402
 
 
 class TestConfigBlock(unittest.TestCase):
+    def test_stereo_balance_survives_system_bypass_round_trip(self):
+        from room_eq import tuning
+
+        balance = tuning.stereo_balance_db(-50)
+        text = "Channel: all\n" + tuning.balance_apo_line(balance)
+        with tempfile.TemporaryDirectory() as directory:
+            file = os.path.join(directory, "config.txt")
+            for enabled in (True, False, True):
+                with open(file, "w", encoding="utf-8") as handle:
+                    handle.write(apo.build_block(text, 0, enabled))
+                state = apo.read_state(file)
+                self.assertEqual(state["enabled"], enabled)
+                self.assertEqual(state["eq"]["text"], text)
+                self.assertEqual(tuning.parse_balance_db(state["eq"]["text"]), (0, -6))
+
     def test_channel_selection_survives_system_bypass_round_trip(self):
         from room_eq import tuning
 

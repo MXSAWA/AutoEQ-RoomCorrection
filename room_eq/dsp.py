@@ -400,13 +400,14 @@ def programme_loudness_power(data, fs):
 
 
 def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_room=False, perceptual=False,
-                          room_filters=None):
+                          room_filters=None, force_stereo=False):
     """保留声道、补偿 FIR 延迟，并对 A/B 使用相同的峰值余量。"""
     a = np.asarray(resample_fft(data, fs_in, fs_out), dtype=float)
     if a.size == 0 or not np.all(np.isfinite(a)):
         raise ValueError("试听音频为空或包含无效采样")
     room_filters = filters if room_filters is None else room_filters
-    if any(filt.channel != "all" for filt in (*filters, *room_filters)) and (a.ndim == 1 or a.shape[1] == 1):
+    stereo = force_stereo or any(filt.channel != "all" for filt in (*filters, *room_filters))
+    if stereo and (a.ndim == 1 or a.shape[1] == 1):
         a = np.repeat(a.reshape(-1, 1), 2, axis=1)
     if filters or room_filters:
         from .tuning import filter_audio
@@ -430,7 +431,9 @@ def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_ro
             target = 10 ** ((-20 + 0.691) / 20) if loudness_match else 0.12
             signals[mode] = samples * (target / rms)
     peak = max(float(np.max(np.abs(samples))) for samples in signals.values())
-    common_gain = min(1.0, 0.95 / peak) if peak > 0 else 1.0
+    # Reserve peak headroom for the real-time speaker elevation EQ in stereo audition.
+    ceiling = 0.48 if force_stereo else 0.95
+    common_gain = min(1.0, ceiling / peak) if peak > 0 else 1.0
     return {mode: (samples * common_gain).astype(np.float32) for mode, samples in signals.items()}
 
 

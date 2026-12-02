@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime
 from contextlib import ExitStack
 from dataclasses import replace
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,7 +45,10 @@ from PySide6.QtWidgets import (
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
 from .update_panel import UpdatePanel
-from .widgets import ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, StepSpinBox
+from .widgets import (
+    ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, StepSpinBox,
+    StereoPositionPad,
+)
 from .workers import (
     ApplyWorker,
     HelperSetupWorker,
@@ -115,10 +117,12 @@ class MainWindow(QMainWindow):
         self._out_specs = []
         self._in_specs = []
 
+        self._position_only_update = False
+        self._stereo_position_edited = False
         self._update_timer = QTimer(self)
         self._update_timer.setSingleShot(True)
         self._update_timer.setInterval(120)
-        self._update_timer.timeout.connect(self._recompute)
+        self._update_timer.timeout.connect(self._recompute_pending)
 
         self.rta_timer = QTimer(self)
         self.rta_timer.setInterval(80)
@@ -627,13 +631,18 @@ class MainWindow(QMainWindow):
 
         tab_ab = QWidget()
         ab_layout = QVBoxLayout(tab_ab)
-        ab_layout.setContentsMargins(14, 14, 14, 14)
+        ab_layout.setContentsMargins(14, 10, 14, 10)
         ab_layout.setSpacing(12)
         player_card = QFrame()
         player_card.setObjectName("workspaceHero")
-        player_layout = QVBoxLayout(player_card)
-        player_layout.setContentsMargins(14, 12, 14, 12)
+        player_card_layout = QVBoxLayout(player_card)
+        player_card_layout.setContentsMargins(14, 12, 14, 12)
+        player_card_layout.setSpacing(10)
+        player_content = QHBoxLayout()
+        player_layout = QVBoxLayout()
         player_layout.setSpacing(10)
+        player_content.addLayout(player_layout, 1)
+        player_card_layout.addLayout(player_content, 1)
         row = QHBoxLayout()
         self.btn_open_audio = QPushButton("打开音频文件")
         self.btn_open_audio.setObjectName("measureAction")
@@ -648,10 +657,12 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(QLabel("测试信号"))
         self.cb_signal = QComboBox()
+        self.cb_signal.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_signal.setMinimumContentsLength(5)
         for text, val in (
             ("白噪声", "white"),
             ("粉红噪声", "pink"),
-            ("对数扫频 20Hz–20kHz", "sweep"),
+            ("对数扫频", "sweep"),
             ("正弦波", "sine"),
         ):
             self.cb_signal.addItem(text, val)
@@ -665,14 +676,38 @@ class MainWindow(QMainWindow):
         self.cb_signal.currentIndexChanged.connect(
             lambda: self.spin_sine.setVisible(self.cb_signal.currentData() == "sine")
         )
-        row.addWidget(self.spin_sine)
         self.btn_load_signal = QPushButton("载入信号")
         self.btn_load_signal.clicked.connect(self._load_test_signal)
         row.addWidget(self.btn_load_signal)
         player_layout.addLayout(row)
+        player_layout.addWidget(self.spin_sine, 0, Qt.AlignLeft)
 
         self.audition_waveform = AuditionWaveform()
         player_layout.addWidget(self.audition_waveform, 1)
+        position_panel = QVBoxLayout()
+        position_panel.setSpacing(4)
+        position_title = QLabel("声像方向 · B 试听")
+        position_title.setObjectName("sectionTitle")
+        position_title.setToolTip("播放完整方案 B 后，拖动圆点即可实时试听。")
+        position_panel.addWidget(position_title)
+        self.stereo_pad = StereoPositionPad()
+        position_panel.addWidget(self.stereo_pad, 0, Qt.AlignHCenter)
+        self.lbl_stereo_position = QLabel("正前方 · 耳朵高度")
+        self.lbl_stereo_position.setAlignment(Qt.AlignCenter)
+        self.lbl_stereo_position.setObjectName("hint")
+        position_panel.addWidget(self.lbl_stereo_position)
+        self.btn_center_stereo = QPushButton("回到正前方")
+        self.btn_center_stereo.setEnabled(False)
+        self.btn_center_stereo.clicked.connect(lambda: self.stereo_pad.set_position(0, 0))
+        position_panel.addWidget(self.btn_center_stereo)
+        height_hint = QLabel("上下为实验性高度感")
+        height_hint.setObjectName("hint")
+        height_hint.setAlignment(Qt.AlignCenter)
+        height_hint.setToolTip("音箱摆位、听位和歌曲会影响高度感。建议先用 B 试听判断效果。")
+        position_panel.addWidget(height_hint)
+        position_panel.addStretch(1)
+        player_content.addLayout(position_panel)
+        self.stereo_pad.positionChanged.connect(self._on_stereo_position_changed)
 
         row = QHBoxLayout()
         self.slider_pos = QSlider(Qt.Horizontal)
@@ -715,19 +750,25 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_play_b, 1)
         row.addWidget(self.btn_stop)
         row.addWidget(self.chk_loop)
-        player_layout.addLayout(row)
+        player_card_layout.addLayout(row)
         ab_layout.addWidget(player_card, 1)
         self.btn_audition_bypass_system = QPushButton("旁路 AutoEQ 系统 EQ")
         self.btn_audition_bypass_system.clicked.connect(self._bypass_audition_system_eq)
         self.btn_audition_bypass_system.hide()
-        ab_layout.addWidget(self.btn_audition_bypass_system, 0, Qt.AlignLeft)
         self.lbl_audition_hint = QLabel(
             "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
         )
         self.lbl_audition_hint.setObjectName("hint")
         self.lbl_audition_hint.setWordWrap(True)
-        ab_layout.addWidget(self.lbl_audition_hint)
-        self.tabs.addTab(tab_ab, "A/B 试听")
+        footer = QHBoxLayout()
+        footer.addWidget(self.btn_audition_bypass_system)
+        footer.addWidget(self.lbl_audition_hint, 1)
+        ab_layout.addLayout(footer)
+        audition_scroll = QScrollArea()
+        audition_scroll.setFrameShape(QFrame.NoFrame)
+        audition_scroll.setWidgetResizable(True)
+        audition_scroll.setWidget(tab_ab)
+        self.tabs.addTab(audition_scroll, "A/B 试听")
 
         tab_text = QWidget()
         text_layout = QVBoxLayout(tab_text)
@@ -1453,10 +1494,13 @@ class MainWindow(QMainWindow):
         graphic_line = next((line for line in eq["text"].splitlines() if line.startswith("GraphicEQ:")), "")
         graphic = dsp.parse_graphic_eq(graphic_line)
         filters = tuning.parse_filters(eq["text"])
+        balance = tuning.parse_balance_db(eq["text"])
         low, high = self._measured_band()
         low, high = max(low, after["f0"]), min(high, after["f1"])
         fraction = float(self.cb_smooth.currentData() or 6)
-        channels = ("L", "R") if base.get("channels") == 2 and after.get("channels") == 2 else ("all",)
+        channel_data = tuple(point.get("channel_db") for point in (base, after))
+        stereo = all(data is not None and len(data) == 2 for data in channel_data)
+        channels = ("L", "R") if stereo else ("all",)
         lines = []
         if high > low:
             grid = np.geomspace(low, high, 640)
@@ -1470,7 +1514,9 @@ class MainWindow(QMainWindow):
                 target = np.interp(grid, base["f"], current["target"]) if current_target else None
                 for channel in channels:
                     before = np.interp(grid, base["f"], self._comparison_curve(base, fraction, channel=channel))
-                    predicted = np.interp(grid, base["f"], self._comparison_curve(base, fraction, filters, graphic, channel))
+                    predicted = np.interp(
+                        grid, base["f"], self._comparison_curve(base, fraction, filters, graphic, channel, balance)
+                    )
                     observed = np.interp(grid, after["f"], self._comparison_curve(after, fraction, channel=channel))
                     label = {"L": "左声道", "R": "右声道", "all": "主听位"}[channel]
                     result = dsp.describe_verification(predicted - before, observed - before)
@@ -1480,21 +1526,32 @@ class MainWindow(QMainWindow):
                         old = np.sqrt(np.mean((before[affected] - target[affected]) ** 2))
                         new = np.sqrt(np.mean((observed[affected] - target[affected]) ** 2))
                         lines.append(f"调整频段与目标的偏差 · {old:.1f} → {new:.1f} dB RMS")
+                if any(balance) and stereo:
+                    fs = base.get("fs", 48000)
+                    left, right = (tuning.combined_response(grid, filters, fs, channel) for channel in channels)
+                    expected = np.median(left - right) + balance[0] - balance[1]
+                    before, observed = map(np.asarray, channel_data)
+                    delta = (np.interp(grid, after["f"], observed[0] - observed[1])
+                             - np.interp(grid, base["f"], before[0] - before[1]))
+                    lines.append(f"左减右的电平变化 · 预期 {expected:+.1f} dB · 实测 {np.median(delta):+.1f} dB")
         summary = "\n".join(lines) if lines else "有效频段不足，暂时无法验证这份 EQ。"
         self.lbl_meas_status.setText(summary.replace("\n", " "))
         QMessageBox.information(self, "复测结果", summary)
 
-    def _comparison_curve(self, point, fraction, filters=(), graphic=None, channel="all"):
+    def _comparison_curve(self, point, fraction, filters=(), graphic=None, channel="all", balance=(0.0, 0.0)):
         f = point["f"]
         fs = point.get("fs", 48000)
         data = point.get("channel_db")
-        if data is not None and len(data) == 2 and (channel != "all" or any(b.channel != "all" for b in filters)):
+        if data is not None and len(data) == 2 and (
+            channel != "all" or any(balance) or any(b.channel != "all" for b in filters)
+        ):
             if channel == "all":
-                curves = [data[i] + tuning.combined_response(f, filters, fs, name)
+                curves = [data[i] + tuning.combined_response(f, filters, fs, name) + balance[i]
                           for i, name in enumerate(("L", "R"))]
                 db = dsp.mean_power_db(curves)
             else:
-                db = data[int(channel == "R")] + tuning.combined_response(f, filters, fs, channel)
+                index = int(channel == "R")
+                db = data[index] + tuning.combined_response(f, filters, fs, channel) + balance[index]
         else:
             db = point["raw_db"] + tuning.combined_response(f, filters, fs, channel)
         db = dsp.apply_mic_calibration(f, db, self.mic_calibration)
@@ -1505,7 +1562,9 @@ class MainWindow(QMainWindow):
         return dsp.normalize_log_db(f, smooth)
 
     def _expected_main(self, eq, fraction):
-        return self._comparison_curve(self.measurement, fraction, eq["filters"], (eq["centers"], eq["gains"]))
+        return self._comparison_curve(
+            self.measurement, fraction, eq["filters"], (eq["centers"], eq["gains"]), balance=eq["balance_db"]
+        )
 
     def _on_measure_failed(self, message: str):
         self._verify_eq = None
@@ -1806,7 +1865,24 @@ class MainWindow(QMainWindow):
         self._recompute()
 
     def _schedule_update(self, *_):
+        self._position_only_update = False
         self._update_timer.start()
+
+    def _on_stereo_position_changed(self, x, y):
+        self._stereo_position_edited = True
+        horizontal = f"{'左' if x < 0 else '右'} {abs(x)}%" if x else "正前方"
+        vertical = f"{'下' if y < 0 else '上'} {abs(y)}%" if y else "耳朵高度"
+        self.lbl_stereo_position.setText(f"{horizontal} · {vertical}")
+        self.btn_center_stereo.setEnabled(bool(x or y))
+        if self.play_worker is not None and self.btn_play_b.isChecked():
+            gains = tuple(10 ** (db / 20) for db in tuning.stereo_balance_db(x))
+            self.play_worker.set_position_effect(gains, y)
+        if not self._update_timer.isActive():
+            self._position_only_update = True
+        self._update_timer.start()
+
+    def _recompute_pending(self):
+        self._recompute(keep_playback=self._position_only_update)
 
     def _on_level_changed(self, value: int):
         self.lbl_level.setText(f"{value}%")
@@ -1971,15 +2047,18 @@ class MainWindow(QMainWindow):
             lines.append(f"主听位 {frequency:.0f} Hz 附近有约 {depth:.0f} dB 局部凹陷。建议先小幅移动音箱或座位并重测。")
         self.lbl_tuning_diagnostics.setText(" ".join(lines))
 
-    def _recompute(self):
+    def _recompute(self, *, keep_playback=False):
+        self._update_timer.stop()
+        self._position_only_update = False
         self._expire_auto_plan()
         with QSignalBlocker(self.spin_maxboost):
             self.spin_maxboost.setMaximum(tuning.room_boost_limit(self.mic_calibration is not None))
-        player = self.play_worker
-        if player is not None and player.isRunning():
-            self.slider_pos.setValue(round(1000 * player.position() / max(player.total() - 1, 1)))
-        self._stop_play()
-        self._play_cache.clear()
+        if not keep_playback:
+            player = self.play_worker
+            if player is not None and player.isRunning():
+                self.slider_pos.setValue(round(1000 * player.position() / max(player.total() - 1, 1)))
+            self._stop_play()
+            self._play_cache.clear()
         self.btn_save_ref.setEnabled(self.measurement is not None)
         self.btn_clear_ref.setEnabled(self.ref_data is not None)
         tilt = self.spin_tilt.value()
@@ -2001,7 +2080,7 @@ class MainWindow(QMainWindow):
             self.plot_resp.set_prediction(None, None)
             low_limit = max(65.0, self.spin_low_limit.value())
             tone = self._tone_eq(f, low_limit, 20000)
-            if np.any(tone) or manual_filters:
+            if np.any(tone) or manual_filters or self._stereo_position_edited:
                 self._display_eq(f, tone, (low_limit, 20000), quality_ok=True, manual_filters=manual_filters)
                 self.lbl_eq_summary.setText("蓝线显示实际 EQ 调整量。关闭系统 EQ 后可试听 A/B。")
             else:
@@ -2009,9 +2088,8 @@ class MainWindow(QMainWindow):
                 self.plot_corr.set_data(np.array([]), np.array([]))
                 self.txt_eq.clear()
                 self.lbl_preamp.setText("")
-                self.lbl_eq_summary.setText("当前 EQ 为 0 dB。可调整宽带 EQ，或从主听位开始测量。")
-                self.btn_play_b.setEnabled(False)
-                self.btn_play_room.setEnabled(False)
+                self.lbl_eq_summary.setText("当前 EQ 为 0 dB。可在试听页调整声像方向，或从主听位开始测量。")
+                self._enable_audition_modes()
             self.lbl_overview.setText("房间校正目标")
             self.response_overview.set_curves(f, target=target)
             self._refresh_apo_ui()
@@ -2065,7 +2143,7 @@ class MainWindow(QMainWindow):
             self.plot_resp.set_channels(f, [group[0] for group in groups])
         self._position_traces = [(f, db) for db in spatial] if len(spatial) > 1 else ()
         self._update_position_traces()
-        scoped = any(filt.channel != "all" for filt in self.current_eq["filters"])
+        scoped = any(self.current_eq["balance_db"]) or any(filt.channel != "all" for filt in self.current_eq["filters"])
         has_stereo_base = m.get("channel_db") is not None and len(m["channel_db"]) == 2
         self.plot_resp.set_prediction(
             f, self._expected_main(self.current_eq, fraction) if has_stereo_base or not scoped else None
@@ -2102,7 +2180,8 @@ class MainWindow(QMainWindow):
         self.plot_resp.set_positions(positions if self.chk_plot_positions.isChecked() else ())
 
     def _show_bass_report(self, f, groups, target, low, high, trusted, evidence, fs):
-        if len(groups) == 1 and any(filt.channel != "all" for filt in self.current_eq["filters"]):
+        if len(groups) == 1 and (any(self.current_eq["balance_db"])
+                                 or any(filt.channel != "all" for filt in self.current_eq["filters"])):
             self.lbl_bass_outcome.setText((evidence + "\n" if evidence else "") + "请分别测量左右声道以查看低频保留量。")
             self.lbl_bass_outcome.setToolTip("")
             self.lbl_bass_outcome.show()
@@ -2152,13 +2231,22 @@ class MainWindow(QMainWindow):
         gains = np.round(np.interp(np.log(centers), log_f, tone), 1)
         gains[(centers <= round(band[0], 3)) | (centers >= round(band[1], 3))] = 0
         # 将导出的频点作为统一依据，试听、预估与 APO 配置使用同一条曲线。
-        full = [*filters, *manual_filters]
+        x, y = self.stereo_pad.position()
+        elevation = tuning.elevation_filters(y)
+        audition_filters = [*filters, *manual_filters]
+        full = [*audition_filters, *elevation]
         graphic_gain = np.interp(log_f, np.log(centers), gains)
-        channel_corr = [graphic_gain + tuning.combined_response(f, full, fs, name) for name in ("L", "R")]
-        scoped = any(filt.channel != "all" for filt in full)
+        balance = tuning.stereo_balance_db(x)
+        channel_corr = [graphic_gain + tuning.combined_response(f, full, fs, name) + offset
+                        for name, offset in zip(("L", "R"), balance, strict=True)]
+        scoped = any(balance) or any(filt.channel != "all" for filt in full)
         corr = dsp.mean_power_db(channel_corr) if scoped else channel_corr[0]
-        graphic = dsp.graphic_eq_text(centers, gains) if np.any(gains) or not full else None
+        graphic = dsp.graphic_eq_text(centers, gains) if np.any(gains) or (not full and not any(balance)) else None
         lines = tuning.apo_filter_lines(full, graphic)
+        if any(balance):
+            if not lines or lines[0] != "Channel: all":
+                lines.insert(0, "Channel: all")
+            lines.insert(1, tuning.balance_apo_line(balance))
         text = "\n".join(lines)
         preamp = tuning.required_preamp(centers, gains, full, fs)
         self.current_eq = {
@@ -2167,10 +2255,12 @@ class MainWindow(QMainWindow):
             "centers": centers,
             "gains": gains,
             "filters": full,
+            "audition_filters": audition_filters,
             "room_filters": filters,
             "f": f,
             "corr": corr,
             "channel_corr": channel_corr,
+            "balance_db": balance,
             "quality_ok": quality_ok,
         }
         self.plot_corr.set_data(f, corr, channels=channel_corr if scoped else ())
@@ -2197,6 +2287,8 @@ class MainWindow(QMainWindow):
                     and not (self.measurement and self.measurement.get("demo")))
 
     def _copy_eq(self):
+        if self._update_timer.isActive():
+            self._recompute_pending()
         if not self._can_export():
             return
         QApplication.clipboard().setText(f"Preamp: {self.current_eq['preamp']:.1f} dB\n{self.current_eq['text']}")
@@ -2374,15 +2466,11 @@ class MainWindow(QMainWindow):
             )
             return
         if self._update_timer.isActive():
-            self._update_timer.stop()
-            self._recompute()
-        if use_eq and not self.current_eq:
-            QMessageBox.information(self, "试听", "先设置宽带 EQ，或在调音工作台测量并启用房间校正。")
-            return
-        if use_eq and not self.current_eq.get("quality_ok", True):
+            self._recompute_pending()
+        if use_eq and self.current_eq and not self.current_eq.get("quality_ok", True):
             QMessageBox.warning(self, "请先重新测量", "当前测量电平或校正范围异常，不适合生成试听校正。")
             return
-        if use_eq == "room" and not self.current_eq["room_filters"]:
+        if use_eq == "room" and not (self.current_eq and self.current_eq["room_filters"]):
             return
         if self.prepare_worker is not None and self.prepare_worker.isRunning():
             self.statusBar().showMessage("音频仍在准备中，请稍后重试。")
@@ -2394,17 +2482,21 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "试听", "所选输出设备已不可用，请刷新并重新选择。")
             return
         fs_out = self._output_samplerate()
+        stereo = spec.get("channels", 2) >= 2
         fir = None
         filters = ()
         room_filters = ()
+        graphic_key = ()
         if self.current_eq and self.current_eq.get("quality_ok", True):
-            filters = self.current_eq["filters"]
+            filters = self.current_eq.get("audition_filters", self.current_eq["filters"])
             room_filters = self.current_eq["room_filters"]
-            if spec.get("channels", 2) < 2 and any(filt.channel != "all" for filt in filters):
-                QMessageBox.information(self, "需要立体声输出", "当前方案有分声道滤波，请选择立体声输出。")
+            if not stereo and (any(filt.channel != "all" for filt in filters)
+                               or use_eq is True and any(self.stereo_pad.position())):
+                QMessageBox.information(self, "需要立体声输出", "声像方向和分声道滤波需要立体声输出。")
                 return
             centers, gains = self.current_eq["centers"], self.current_eq["gains"]
             if np.any(gains):
+                graphic_key = (tuple(centers), tuple(gains))
                 grid = np.fft.rfftfreq(8193, 1 / fs_out)
                 tone = np.interp(np.log(np.maximum(grid, 1e-9)), np.log(centers), gains)
                 fir = dsp.fir_from_response(grid, tone, fs=fs_out, ntaps=8193)
@@ -2412,7 +2504,9 @@ class MainWindow(QMainWindow):
             source["id"],
             int(fs_out),
             device_idx,
-            hashlib.sha256(self.current_eq["text"].encode()).hexdigest()[:16] if self.current_eq else "",
+            stereo,
+            graphic_key,
+            tuple(filters),
             tuple(room_filters),
         )
         cached = self._play_cache.get(key)
@@ -2430,7 +2524,7 @@ class MainWindow(QMainWindow):
         self.btn_play_b.setEnabled(False)
         worker = PrepareWorker(
             source["data"], source["fs"], fs_out, fir, self, filters=filters,
-            perceptual=source.get("kind") == "file", room_filters=room_filters,
+            perceptual=source.get("kind") == "file", room_filters=room_filters, force_stereo=stereo,
         )
         self.prepare_worker = worker
         worker.ready.connect(lambda data: self._on_prepared(key, data, fs_out, device_idx, use_eq, token, start_frame))
@@ -2455,10 +2549,13 @@ class MainWindow(QMainWindow):
         self.btn_play_a.setChecked(use_eq is False)
         self.btn_play_b.setChecked(use_eq is True)
         self.btn_play_room.setChecked(use_eq == "room")
+        x, y = self.stereo_pad.position() if use_eq is True else (0, 0)
+        balance = tuning.stereo_balance_db(x)
+        stereo_gains = tuple(10 ** (db / 20) for db in balance)
         current = self.play_worker
         if current is not None and current.isRunning() and current.fs == fs_out and current.device == device_idx:
             current.loop = self.chk_loop.isChecked()
-            if current.switch_data(data):
+            if current.switch_data(data, stereo_gains, y):
                 name = {False: "原声 A", "room": "仅房间校正", True: "完整方案 B"}[use_eq]
                 self.statusBar().showMessage(f"正在试听 · {name}")
                 return
@@ -2479,6 +2576,8 @@ class MainWindow(QMainWindow):
             loop=self.chk_loop.isChecked(),
             start_frame=start_frame,
             parent=self,
+            stereo_gains=stereo_gains,
+            elevation=y,
         )
         self.play_worker = worker
         worker.play_done.connect(lambda: self._on_play_done() if self.play_worker is worker else None)
@@ -2511,9 +2610,11 @@ class MainWindow(QMainWindow):
         self.play_timer.stop()
 
     def _enable_audition_modes(self):
-        has_eq = self.audition_source is not None and self.current_eq is not None and self.current_eq.get("quality_ok", True)
-        self.btn_play_a.setEnabled(self.audition_source is not None)
-        self.btn_play_b.setEnabled(has_eq)
+        has_source = self.audition_source is not None
+        can_play_b = has_source and (self.current_eq is None or self.current_eq.get("quality_ok", True))
+        has_eq = can_play_b and self.current_eq is not None
+        self.btn_play_a.setEnabled(has_source)
+        self.btn_play_b.setEnabled(can_play_b)
         self.btn_play_room.setEnabled(has_eq and bool(self.current_eq["room_filters"]))
 
     def _on_play_done(self):
@@ -2577,8 +2678,9 @@ class MainWindow(QMainWindow):
         if self.measurement.get("setup") != self._measurement_setup():
             return "请恢复主听位测量时使用的设备和扫频设置，或重新测量主听位。"
         eq = self._apo_state.get("eq")
-        if eq and self.measurement.get("channels") != 2 and any(
-            filt.channel != "all" for filt in tuning.parse_filters(eq["text"])
+        if eq and self.measurement.get("channels") != 2 and (
+            any(tuning.parse_balance_db(eq["text"]))
+            or any(filt.channel != "all" for filt in tuning.parse_filters(eq["text"]))
         ):
             return "分声道 EQ 需要左右分别扫频的主听位基准。"
         if not endpoint or not endpoint.get("eapo"):
@@ -2591,10 +2693,11 @@ class MainWindow(QMainWindow):
         if not self.current_eq or not self.current_eq.get("quality_ok", True):
             return "请先设置 EQ，或取得有效测量。"
         spec = self._sel_out_spec()
-        if spec and spec.get("channels", 2) < 2 and any(
-            filt.channel != "all" for filt in self.current_eq.get("filters", ())
+        if spec and spec.get("channels", 2) < 2 and (
+            any(self.stereo_pad.position())
+            or any(filt.channel != "all" for filt in self.current_eq.get("filters", ()))
         ):
-            return "当前方案有分声道滤波，请选择立体声输出。"
+            return "声像方向和分声道滤波需要立体声输出。"
         setup = (self.measurement or {}).get("setup")
         if setup and setup[0] != self._measurement_setup()[0]:
             return "当前设备和测量时不同。请换回原设备，或重新测量。"
@@ -2609,6 +2712,10 @@ class MainWindow(QMainWindow):
 
     def _refresh_apo_ui(self):
         st = self._apo_state
+        spec = self._sel_out_spec()
+        stereo = not spec or spec.get("channels", 2) >= 2
+        self.stereo_pad.setEnabled(stereo)
+        self.btn_center_stereo.setEnabled(any(self.stereo_pad.position()))
         installed = bool(st.get("installed"))
         attached = int(st.get("attached") or 0)
         enabled = bool(st.get("enabled"))
@@ -2865,6 +2972,8 @@ class MainWindow(QMainWindow):
             self._run_apply(enabled=False, auto=True, eq=self._apo_state["eq"])
 
     def _export_eq(self):
+        if self._update_timer.isActive():
+            self._recompute_pending()
         if not self._can_export():
             return
         default_dir = os.path.join(os.path.expanduser("~"), "Documents", "RoomEQ")

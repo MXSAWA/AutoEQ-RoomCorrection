@@ -8,8 +8,9 @@ import time
 import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QThread, Signal
+from scipy.signal import sosfilt
 
-from . import apo, audio, dsp
+from . import apo, audio, dsp, tuning
 
 
 class MeasurementWorker(QThread):
@@ -119,6 +120,43 @@ class MeasurementWorker(QThread):
                     raise audio.MeasurementCancelled()
 
 
+class ElevationPreview:
+    """Filter stereo samples with recent input history and crossfade when the curve moves."""
+
+    def __init__(self, fs, position):
+        self.fs = fs
+        self._position = position
+        self._sections = self._coefficients(position)
+        self._history = np.zeros((max(1, round(fs * 0.012)), 2), dtype=np.float32)
+        self._fade_frames = max(1, round(fs * 0.008))
+
+    def _coefficients(self, position):
+        return [band.coefficients(self.fs) for band in tuning.elevation_filters(position)
+                if band.frequency < self.fs / 2]
+
+    def clear_history(self):
+        self._history.fill(0)
+
+    def apply(self, samples, position):
+        count = len(samples)
+        source = np.concatenate((self._history, samples))
+        self._history[:] = source[-len(self._history):]
+        previous = self._sections
+        if position != self._position:
+            self._sections = self._coefficients(position)
+            self._position = position
+        if not previous and not self._sections:
+            return
+        result = sosfilt(self._sections, source, axis=0)[-count:] if self._sections else source[-count:].copy()
+        if previous is not self._sections:
+            fade = min(count, self._fade_frames)
+            prefix = source[:len(self._history) + fade]
+            tail = sosfilt(previous, prefix, axis=0)[-fade:] if previous else prefix[-fade:]
+            alpha = np.linspace(0, 1, fade + 1)[1:, None]
+            result[:fade] = (1 - alpha) * tail + alpha * result[:fade]
+        np.clip(result, -1, 1, out=samples)
+
+
 class PlayWorker(QThread):
     """回调式播放：支持进度查询、拖动定位、循环与指定输出设备。"""
 
@@ -133,6 +171,9 @@ class PlayWorker(QThread):
         start_frame: int = 0,
         loop: bool = False,
         parent=None,
+        *,
+        stereo_gains=(1.0, 1.0),
+        elevation=0,
     ):
         super().__init__(parent)
         self.data = np.ascontiguousarray(data, dtype=np.float32)
@@ -148,8 +189,16 @@ class PlayWorker(QThread):
         self._fade_source = None
         self._fade_frames = max(1, int(self.fs * 0.02))
         self._fade_remaining = 0
+        self._stereo_gains = self._stereo_target = stereo_gains
+        self._elevation_target = elevation
+        self._elevation = ElevationPreview(self.fs, elevation) if self.data.shape[1] == 2 else None
 
-    def switch_data(self, data):
+    def set_position_effect(self, gains, elevation):
+        with self._lock:
+            self._stereo_target = gains
+            self._elevation_target = elevation
+
+    def switch_data(self, data, stereo_gains=None, elevation=0):
         """在当前位置交叉淡化切换 A/B，保留声道与播放进度。"""
         data = np.ascontiguousarray(data, dtype=np.float32)
         if data.ndim == 1:
@@ -160,6 +209,9 @@ class PlayWorker(QThread):
             self._fade_source = self.data
             self.data = data
             self._fade_remaining = self._fade_frames
+            if stereo_gains is not None:
+                self._stereo_target = stereo_gains
+            self._elevation_target = elevation
         return True
 
     def total(self) -> int:
@@ -172,6 +224,8 @@ class PlayWorker(QThread):
     def seek(self, frame: int) -> None:
         with self._lock:
             self._pos = max(0, min(int(frame), max(len(self.data) - 1, 0)))
+            if self._elevation is not None:
+                self._elevation.clear_history()
 
     def stop(self):
         self._stop.set()
@@ -202,6 +256,14 @@ class PlayWorker(QThread):
                 self._fade_remaining -= n
                 if self._fade_remaining <= 0:
                     self._fade_source = None
+            if n and self._elevation is not None:
+                self._elevation.apply(outdata[:n], self._elevation_target)
+                if self._stereo_gains != self._stereo_target:
+                    ramp = np.linspace(self._stereo_gains, self._stereo_target, n + 1, dtype=np.float32)[1:]
+                    outdata[:n] *= ramp
+                    self._stereo_gains = self._stereo_target
+                elif self._stereo_gains != (1.0, 1.0):
+                    outdata[:n] *= self._stereo_gains
             self._pos = (p + n) % total if self.loop else p + n
             if not self.loop and self._pos >= total:
                 raise sd.CallbackStop
@@ -242,7 +304,7 @@ class PrepareWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=(), *, perceptual=False,
-                 room_filters=None):
+                 room_filters=None, force_stereo=False):
         super().__init__(parent)
         self.data = np.asarray(data, dtype=np.float64)
         self.fs_in = float(fs_in)
@@ -251,12 +313,13 @@ class PrepareWorker(QThread):
         self.filters = tuple(filters)
         self.room_filters = tuple(room_filters) if room_filters is not None else None
         self.perceptual = perceptual
+        self.force_stereo = force_stereo
 
     def run(self):
         try:
             self.ready.emit(dsp.prepare_audition_pair(
                 self.data, self.fs_in, self.fs_out, self.h, self.filters, include_room=True, perceptual=self.perceptual,
-                room_filters=self.room_filters,
+                room_filters=self.room_filters, force_stereo=self.force_stereo,
             ))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))

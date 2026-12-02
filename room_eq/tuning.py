@@ -68,6 +68,36 @@ def required_preamp(centers, gains, filters, fs):
     return -np.ceil(peak * 10) / 10 if peak > 1e-7 else 0.0
 
 
+def stereo_balance_db(position):
+    """Move a stereo image by attenuating the opposite speaker, up to 12 dB."""
+    return -0.12 * max(position, 0), -0.12 * max(-position, 0)
+
+
+def elevation_filters(position):
+    """Approximate relative height cues with broad, limited peaking filters."""
+    # Gardner & Martin, MIT Media Lab, 1994, KEMAR diffuse-field responses.
+    # Approximate the smoothed ±40°/0° spectra averaged over 15–35° azimuth and both ears.
+    above = ((7100, 3.0, 1.8), (10500, -5.0, 2.3), (13700, -1.8, 1.8))
+    below = ((6200, -4.4, 2.8), (8100, 2.5, 3.0), (10800, -4.8, 2.0))
+    strength = abs(position) / 100
+    profile = above if position > 0 else below
+    return tuple(PeakFilter(fc, gain, q) for fc, db, q in profile if (gain := round(strength * db, 1)))
+
+
+def balance_apo_line(balance):
+    left, right = (10 ** (db / 20) for db in balance)
+    return f"Copy: L={left:.8f}*L R={right:.8f}*R"
+
+
+def parse_balance_db(text):
+    match = re.search(r"^Copy: L=(\d+\.\d+)\*L R=(\d+\.\d+)\*R$", text, re.MULTILINE)
+    if match:
+        gains = tuple(map(float, match.groups()))
+        if all(0 < gain <= 1 for gain in gains):
+            return tuple(round(20 * np.log10(gain), 2) for gain in gains)
+    return 0.0, 0.0
+
+
 def filter_audio(data, filters, fs):
     """Run the same peaking sections used by APO on each audition channel."""
     from scipy.signal import sosfilt

@@ -10,6 +10,8 @@
 
 还包含 CPython、libsndfile 及其内嵌的音频编解码器、PortAudio、NumPy、SciPy、pyqtgraph、CFFI 和 PyInstaller 等组件。Windows 音频包采用 PortAudio 的标准 x64 构建，支持 MME、DirectSound、WDM/KS 和 WASAPI。
 
+声像控制板的高度滤波参考 [Bill Gardner 和 Keith Martin 的 KEMAR 测量](https://sound.media.mit.edu/resources/KEMAR.html)（© 1994 MIT Media Laboratory，使用时须注明作者）。
+
 与本包对应的源码、构建资料和校验值与二进制包在同一个 [GitHub Release](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases) 中提供。对应源码包中的 `sources.json` 记录上游版本、来源和 SHA-256。
 
 ## 更换动态库

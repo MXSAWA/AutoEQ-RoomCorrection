@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from PySide6.QtWidgets import QApplication, QMessageBox
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from room_eq import audio, apo
+from room_eq import audio, apo, tuning
 from room_eq.main_window import MainWindow
 from room_eq.workers import PrepareWorker
 
@@ -498,6 +498,48 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertTrue(window.btn_play_b.isEnabled())
             self.assertGreater(np.interp(140, eq["f"], eq["corr"]), 1.4)
             self.assertAlmostEqual(np.interp(45, eq["f"], eq["corr"]), 0)
+
+    def test_dragging_stereo_position_updates_preview_without_stopping_playback(self):
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={"installed": False}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            window._load_test_signal()
+            window.resize(920, 560)
+            window.show()
+            window.tabs.setCurrentIndex(3)
+            self.app.processEvents()
+            pad = window.stereo_pad
+            self.assertTrue(pad.isVisible())
+            self.assertEqual(pad.position(), (0, 0))
+            self.assertEqual(pad.width(), pad.height())
+            self.assertTrue(window.btn_play_b.isEnabled())
+            center = pad.rect().center() + QPoint(1, 1)
+            upper_right = QPoint(pad.width() - 23, 23)
+            QTest.mousePress(pad, Qt.LeftButton, pos=center)
+            QTest.mouseMove(pad, pos=upper_right)
+            self.assertEqual(pad.position(), (100, 100))
+            QTest.mouseRelease(pad, Qt.LeftButton, pos=upper_right)
+            with patch.object(window, "_stop_play") as stop:
+                window._recompute_pending()
+                stop.assert_not_called()
+            eq = window.current_eq
+            self.assertIn("Copy: L=0.25118864*L R=1.00000000*R", eq["text"])
+            self.assertEqual(tuning.parse_filters(eq["text"]), list(tuning.elevation_filters(100)))
+            self.assertFalse(eq["audition_filters"])
+            self.assertTrue(window.btn_play_b.isEnabled())
+            self.assertFalse(window.btn_play_room.isEnabled())
+            np.testing.assert_allclose(eq["channel_corr"][0] - eq["channel_corr"][1], -12)
+            self.assertLess(abs(np.interp(80, eq["f"], eq["channel_corr"][1])), 0.01)
+            window._run_demo()
+            self.assertTrue(window._auto_tune())
+            self.assertEqual(pad.position(), (100, 100))
+            window.btn_center_stereo.click()
+            window._recompute_pending()
+            self.assertEqual(pad.position(), (0, 0))
+            self.assertNotIn("Copy:", window.current_eq["text"])
+            self.assertNotIn("Filter: ON PK Fc 7100.0 Hz", window.current_eq["text"])
 
     def test_stopped_background_preparation_does_not_autoplay(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \
