@@ -99,6 +99,20 @@ class TestParametricCalibration(unittest.TestCase):
         self.assertTrue(restricted)
         self.assertTrue(all(p.frequency < 7000 for p in restricted))
 
+    def test_calibrated_single_point_spectral_tuning_is_broad_and_cut_only(self):
+        f = self.f
+        peak = 5 * np.exp(-0.5 * (np.log2(f / 5500) / 0.44) ** 2)
+        dip = 10 * np.exp(-0.5 * (np.log2(f / 1700) / 0.08) ** 2)
+        args = (f, [peak - dip], np.zeros_like(f), 350, 20000, 48000)
+        self.assertFalse(tuning.fit_spectral_filters(*args, False, single_position=True, max_filters=2))
+        filters = tuning.fit_spectral_filters(*args, True, single_position=True, max_filters=2)
+        self.assertTrue(filters)
+        self.assertLessEqual(len(filters), 2)
+        self.assertTrue(all(-1.5 <= p.gain < 0 and p.q <= 1.65 for p in filters))
+        response = tuning.combined_response(f, filters, 48000)
+        self.assertLess(np.interp(5500, f, response), -0.7)
+        self.assertLessEqual(response.max(), 1e-7)
+
     def test_spectral_filters_skip_reflections_deep_null_and_out_of_range_peaks(self):
         f = self.f
         natural = np.zeros_like(f)

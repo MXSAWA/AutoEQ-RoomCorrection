@@ -125,7 +125,7 @@ class TestDeviceSelection(unittest.TestCase):
             window.measure_points = [point]
             window._recompute()
             self.assertEqual(window.btn_work_next.text(), "测左侧测点")
-            self.assertEqual(window.btn_auto_tune.text(), "预览目标曲线")
+            self.assertEqual(window.btn_auto_tune.text(), "仅主听位调音")
             with patch.object(QMessageBox, "question", return_value=QMessageBox.Ok), \
                  patch.object(window, "_begin_measure") as begin:
                 window.btn_work_next.click()
@@ -172,6 +172,54 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.btn_work_next.text(), "重测主听位")
             self.assertEqual(window.point_cards[0][1].text(), "旧设置")
             self.assertFalse(window.btn_work_verify.isEnabled())
+
+    def test_response_follows_latest_accepted_sweep_and_single_point_is_auditionable(self):
+        devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]
+        state = {"installed": True, "attached": 1, "enabled": False}
+        with patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value=state), \
+             patch.object(apo, "match_endpoint", return_value={"eapo": True}), \
+             patch.object(apo, "helper_ready", return_value=True):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            f = np.geomspace(20, 20000, 2000)
+            peak = 12 * np.exp(-0.5 * (np.log2(f / 110) / 0.15) ** 2)
+            main = {"f": f, "raw_db": peak, "clip": 0.3, "fs": 48000, "channels": 1,
+                    "f0": 20, "f1": 20000, "setup": window._measurement_setup()}
+            window._on_measure_finished(main)
+            self.assertEqual(window.cb_response_point.currentText(), "主听位（最新）")
+            first_curve = window.plot_resp.smooth.getData()[1].copy()
+            window.btn_single_tune.click()
+            self.assertTrue(window._auto_plan.single_position)
+            self.assertTrue(window.current_eq["room_filters"])
+            self.assertEqual(window.btn_work_next.text(), "前往 A/B 试听")
+            window.btn_work_next.click()
+            window.btn_finish_audition.click()
+            self.assertEqual(window.btn_work_next.text(), "应用到系统")
+            self.assertTrue(window.btn_apply.isEnabled())
+
+            left = dict(main, raw_db=-peak, extra_point=True, point_index=1)
+            window._on_measure_finished(left)
+            self.assertIs(window.measurement, main)
+            self.assertEqual(window.cb_response_point.currentText(), "左侧测点（最新）")
+            self.assertIn("左侧测点", window.lbl_response_title.text())
+            self.assertGreater(np.max(np.abs(window.plot_resp.smooth.getData()[1] - first_curve)), 5)
+            self.assertIsNone(window.plot_resp.plotItem.legend.getLabel(window.plot_resp.prediction))
+            window._save_ref()
+            self.assertEqual(window.ref_data["name"], "左侧测点")
+            window.cb_response_point.setCurrentIndex(window.cb_response_point.findData(0))
+            np.testing.assert_allclose(window.plot_resp.smooth.getData()[1], first_curve)
+            window._recompute()
+            self.assertEqual(window.cb_response_point.currentData(), 0)
+            window._on_measure_finished(dict(main, raw_db=peak / 2, repeat_primary=True))
+            self.assertEqual(window.cb_response_point.currentText(), "主听位原位复测（最新）")
+            self.assertIs(window.measurement, main)
+            window._on_measure_finished(dict(main, raw_db=peak / 3, clip=1.0))
+            self.assertEqual(window.cb_response_point.currentData(), "repeat")
+            window._on_measure_finished(dict(main, raw_db=peak / 3))
+            self.assertEqual(window.cb_response_point.currentText(), "主听位（最新）")
+            self.assertEqual(window.cb_response_point.count(), 1)
 
     def test_workbench_separates_microphone_position_from_sweep_channel(self):
         devices = [{
@@ -466,14 +514,17 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertTrue(window.btn_auto_tune.isEnabled())
             with patch.object(window, "_run_apply") as apply:
                 window.btn_auto_tune.click()
-                self.assertEqual(window.slider_strength.value(), 0)
-                self.assertEqual(len(window.current_eq["filters"]), 0)
+                self.assertTrue(window._auto_plan.single_position)
+                self.assertGreater(window.slider_strength.value(), 0)
+                self.assertTrue(window.current_eq["room_filters"])
+                self.assertTrue(all(-3 <= p.gain < 0 for p in window.current_eq["room_filters"]))
                 window.measure_points.extend([point, point])
                 window._recompute()
                 self.assertIsNone(window._auto_plan)
                 window.btn_auto_tune.click()
                 apply.assert_not_called()
             self.assertEqual(window.cb_bass_target.currentText(), "自定义")
+            self.assertFalse(window._auto_plan.single_position)
             self.assertAlmostEqual(window.spin_tilt.value(), window._auto_plan.tilt)
             self.assertAlmostEqual(window.spin_bass.value(), window._auto_plan.bass)
             self.assertEqual(window.spin_treble_start.value(), 3000)
@@ -669,7 +720,7 @@ class TestDeviceSelection(unittest.TestCase):
             eq = window.current_eq
             fraction = 6
             reference = window._response_reference(fraction)
-            predicted = window._expected_main(eq, fraction, reference)
+            predicted = window._expected_response(base, eq, fraction, reference)
             self.assertGreater(np.interp(1000, f, predicted), 4.8)
             self.assertLess(abs(np.interp(10000, f, predicted)), 0.3)
             true_after = 24.0 + eq["preamp"] + eq["corr"]

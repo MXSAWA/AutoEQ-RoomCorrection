@@ -77,6 +77,7 @@ class TestWorkflows(unittest.TestCase):
             _set_measuring=Mock(), plot_resp=Mock(), _recompute=Mock(), lbl_meas_status=Mock(),
             chk_auto_apply=Mock(), _recording_issue=MainWindow._recording_issue,
             _auto_tune=Mock(return_value=True),
+            _mark_latest_response=Mock(),
             _system_apply_issue=Mock(return_value=""), _update_apo_status=Mock(),
             measurement=point, measure_points=[point], _apo_state={"attached": 1},
             current_eq={"filters": [], "gains": [0, -1]},

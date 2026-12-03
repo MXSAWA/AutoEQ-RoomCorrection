@@ -316,13 +316,13 @@ def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrat
 
 
 def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=(), *,
-                           max_boost=None, max_filters=6, trusted=None, repeated=False):
+                           max_boost=None, max_filters=6, trusted=None, repeated=False, single_position=False):
     """Fit the main seat per channel. Nearby seats and repeats qualify peaks."""
     from scipy.optimize import least_squares
     from scipy.signal import find_peaks
 
     high = min(high, fs * 0.45)
-    if len(positions) < 3 or high <= low or not max_filters:
+    if len(positions) < (1 if single_position else 3) or high <= low or not max_filters:
         return []
     max_cut = np.floor(max_cut * 10 + 1e-8) / 10
     grid = np.geomspace(low, high, 360)
@@ -345,7 +345,8 @@ def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibra
 
     seeds = []
     for name, traces in zip(names, errors, strict=True):
-        indexes, _ = find_peaks(traces[0], height=2.2, prominence=1.6)
+        indexes, _ = find_peaks(traces[0], height=3 if single_position else 2.2,
+                                prominence=2.2 if single_position else 1.6)
         for index in indexes:
             offset = log_grid - log_grid[index]
             region = np.abs(offset) <= 0.22
@@ -356,7 +357,7 @@ def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibra
                          for trace in traces for step in (-0.28, 0.28)]
             local_prominence = np.max(traces[:, near], axis=1) - np.max(np.reshape(shoulders, (-1, 2)), axis=1)
             corroborated = np.any((local_prominence[1:] >= 0.8) & (traces[1:, near].max(axis=1) >= 1.2))
-            if local_prominence[0] >= 1.4 and (corroborated or repeated):
+            if local_prominence[0] >= 1.4 and (corroborated or repeated or single_position):
                 seeds.append((name, index))
 
     candidates = []
@@ -369,8 +370,11 @@ def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibra
         peak = min(max_cut, float(primary[channel_masks[name], index].max()))
         if peak < 0.5:
             continue
+        q_values = (1.4, 2.2, 3.5, 5.5)
+        if frequency < 200 and (not single_position or repeated):
+            q_values += (8, 12)
         for channel in channels:
-            for q in (1.4, 2.2, 3.5, 5.5, 8.0, 12.0) if frequency < 200 else (1.4, 2.2, 3.5, 5.5):
+            for q in q_values:
                 for fraction in (0.55, 0.8, 1):
                     filt = PeakFilter(frequency, -round(fraction * peak, 1), q, channel)
                     shape = channel_masks[channel][:, None] * filt.response(grid, fs)
@@ -415,7 +419,8 @@ def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibra
 
         initial = [(p.frequency, p.gain, p.q) for p in selected]
         lower = [(max(low, p.frequency / 1.07), -max_cut, 1.4) for p in selected]
-        upper = [(min(high, p.frequency * 1.07), 0, 12 if p.frequency < 200 else 5.5) for p in selected]
+        upper = [(min(high, p.frequency * 1.07), 0,
+                  12 if p.frequency < 200 and (not single_position or repeated) else 5.5) for p in selected]
         refined = least_squares(objective, np.ravel(initial), bounds=(np.ravel(lower), np.ravel(upper)), max_nfev=32)
         optimized = [PeakFilter(round(p.frequency, 1), round(p.gain, 1), round(p.q, 2), p.channel)
                      for p in bank(refined.x) if round(p.gain, 1)]
@@ -426,7 +431,7 @@ def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibra
                 and np.all(updated_score <= original_score + 0.002)):
             selected, response = optimized, adjusted
 
-    if len(selected) < max_filters and (max_boost is None or max_boost > 0):
+    if not single_position and len(selected) < max_filters and (max_boost is None or max_boost > 0):
         boosts = fit_auto_room_filters(f, positions, target, low, high, 0, fs, calibrated, channel_checks,
                                        max_boost=max_boost, max_filters=1, trusted=trusted)
         if boosts:
@@ -463,6 +468,7 @@ class AutoTunePlan:
     bass_fc: int
     treble_start_hz: int
     max_filters: int
+    single_position: bool = False
     smooth_fraction: int = 6
     graphic_points: int = 61
 
@@ -483,11 +489,13 @@ AUTO_BASS_OFFSET = 1.5
 
 
 def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channel_checks=(), *,
-                         trusted=None, base_filters=(), max_filters=6):
+                         trusted=None, base_filters=(), max_filters=6, single_position=False):
     """Correct persistent tonal errors above the room-EQ range."""
     high = min(high, 20000, fs * 0.45, f[-1])
     low = max(low, f[0], 200)
-    if len(positions) < 3 or high <= low * 1.35 or not max_filters:
+    if len(positions) < (1 if single_position else 3) or high <= low * 1.35 or not max_filters:
+        return []
+    if single_position and not calibrated:
         return []
     grid = np.geomspace(low, high, 360)
     octave = np.log2(grid)
@@ -506,7 +514,10 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
     for index in range(0, len(grid), 5):
         center = grid[index]
         offset = octave - octave[index]
-        for q, half_width in ((0.65, 0.38), (1, 0.30), (1.65, 0.21), (2.6, 0.14), (3.8, 0.11)):
+        widths = ((0.65, 0.38), (1, 0.30), (1.65, 0.21))
+        if not single_position:
+            widths += ((2.6, 0.14), (3.8, 0.11))
+        for q, half_width in widths:
             if center < low * 2 ** (half_width / 2) or center > high / 2 ** half_width:
                 continue
             core = np.abs(offset) <= half_width
@@ -522,7 +533,10 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                                       np.argmin(np.abs(offset - shoulders_offset))])
             shoulders_fit = (low * 2 ** shoulders_offset <= center <= high / 2 ** shoulders_offset
                              and usable[shoulder_bins].all())
-            if not calibrated:
+            if single_position:
+                cuts = np.minimum(np.maximum(0, cuts - 0.6), 1.5)
+                lifts.fill(0)
+            elif not calibrated:
                 # An uncalibrated microphone can support a local cut, but not a
                 # broad tonal judgment about the speaker or any automatic lift.
                 if not shoulders_fit or q < 1.65:
@@ -561,7 +575,7 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
     selected = []
     change = np.zeros_like(base)
     before = score(change)
-    max_cut = 4.0 if calibrated else 1.5
+    max_cut = 2.0 if single_position else (4.0 if calibrated else 1.5)
     for _ in range(max_filters):
         best, improvement = None, 0.012
         for filt, shape, mask in candidates:
@@ -585,7 +599,7 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
 
 
 def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False, channel_checks=(), trusted=None,
-                   target_shape=None, room_gain=None, repeated=False):
+                   target_shape=None, room_gain=None, repeated=False, single_position=False):
     """Derive a descending target and conservative adjustments from measured responses."""
     _, supported, upper = dsp.spatial_room_response(responses)
     high = int(min(measured_high, 20000, fs * 0.45, f[-1]))
@@ -633,12 +647,15 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
     main = np.max([group[0] for group in groups], axis=0) if groups else responses[0]
     excess = band_values(main - target, search_low, search_high)
     max_cut = round(float(np.clip(np.quantile(excess, 0.97), 3.5, 8)), 1) if len(excess) else 3.5
-    max_filters = 6
+    if single_position:
+        max_cut = min(max_cut, 3.0)
+    max_filters = 3 if single_position else 6
     filters = fit_listening_position(f, responses, target, search_low, search_high, max_cut, fs, calibrated,
-                                     channel_checks, max_filters=max_filters, trusted=trusted, repeated=repeated)
+                                     channel_checks, max_filters=max_filters, trusted=trusted, repeated=repeated,
+                                     single_position=single_position)
     boost = next((p for p in filters if p.gain > 0), None)
     strength = 100 if filters else 0
 
     return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, high,
                         room_boost_limit(calibrated) if boost else 0, bass_fc, treble_start,
-                        max_filters)
+                        max_filters, single_position=single_position)

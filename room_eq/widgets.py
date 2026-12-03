@@ -561,12 +561,12 @@ class ResponsePlot(FrequencyPlot):
         self.addLegend(offset=(-12, -12), labelTextColor="#d5e7f7", colCount=2,
                        brush=pg.mkBrush(14, 27, 46, 230), pen=pg.mkPen("#314a62"))
         self.raw = self.plot(name="实测（原始）", pen=pg.mkPen(COLORS["raw"], width=1))
-        self.smooth = self.plot(name="主听位（平滑）", pen=pg.mkPen(COLORS["smooth"], width=2.2))
+        self.smooth = self.plot(name="实测（平滑）", pen=pg.mkPen(COLORS["smooth"], width=2.2))
         self.target = self.plot(
             name="目标曲线", pen=pg.mkPen(COLORS["target"], width=1.8, style=Qt.DashLine)
         )
         self.ref = self.plot(
-            name="参考（上次测量）", pen=pg.mkPen(COLORS["ref"], width=1.6, style=Qt.DashLine)
+            name="保留的实测参考", pen=pg.mkPen(COLORS["ref"], width=1.6, style=Qt.DashLine)
         )
         self.ref.setData([], [])
         self.verify = self.plot(
@@ -596,9 +596,9 @@ class ResponsePlot(FrequencyPlot):
             )
         )
 
-    def set_positions(self, positions):
+    def set_positions(self, positions, *, excluded=None):
         for index, curve in enumerate(self.position_curves):
-            if index < len(positions):
+            if index < len(positions) and index != excluded:
                 f, db = _downsample(*positions[index])
                 curve.setData(f, db)
             else:
@@ -646,7 +646,7 @@ class ResponsePlot(FrequencyPlot):
             self.plotItem.legend.removeItem(self.ref)
             return
         if self.plotItem.legend.getLabel(self.ref) is None:
-            self.plotItem.legend.addItem(self.ref, "参考（上次测量）")
+            self.plotItem.legend.addItem(self.ref, "保留的实测参考")
         f, d = _downsample(f, db)
         self.ref.setData(f, d)
 
