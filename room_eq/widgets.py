@@ -7,14 +7,14 @@ import pyqtgraph as pg
 from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, Signal, QVariantAnimation
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
-    QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout, QLabel,
-    QMenu, QSizePolicy, QStyle, QStyleOptionSpinBox, QWidget,
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout, QLabel,
+    QMenu, QSizePolicy, QStyle, QStyleOptionButton, QStyleOptionComboBox, QStyleOptionSpinBox, QStylePainter, QWidget,
 )
 
 COLORS = {
-    "bg": "#0b1728",
-    "fg": "#a5bad2",
-    "raw": "#5d6e86",
+    "bg": "#151620",
+    "fg": "#b9bace",
+    "raw": "#777a91",
     "smooth": "#71ebd4",
     "target": "#edc576",
     "corr": "#81b1ff",
@@ -41,6 +41,81 @@ def _downsample(f: np.ndarray, y: np.ndarray, n: int = 6000):
     return f[idx], y[idx]
 
 
+class SelectBox(QComboBox):
+    """Keep the dropdown indicator and selected item legible at compact widths."""
+
+    def paintEvent(self, event):
+        option = QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter = QStylePainter(self)
+        picker = QStyle.ComplexControl.CC_ComboBox
+        arrow_control = QStyle.SubControl.SC_ComboBoxArrow
+        text_rect = self.style().subControlRect(picker, option, QStyle.SubControl.SC_ComboBoxEditField, self)
+        arrow_rect = self.style().subControlRect(picker, option, arrow_control, self)
+        icon_width = 0 if option.currentIcon.isNull() else option.iconSize.width() + 4
+        option.currentText = option.fontMetrics.elidedText(option.currentText, Qt.ElideRight, text_rect.width() - icon_width - 2)
+        option.subControls &= ~arrow_control
+        painter.drawComplexControl(picker, option)
+        painter.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, option)
+
+        x, y = QRectF(arrow_rect).center().toTuple()
+        arrow = QPainterPath(QPointF(x - 3.5, y - 1.5))
+        arrow.lineTo(x, y + 2)
+        arrow.lineTo(x + 3.5, y - 1.5)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor("#e6e1f4" if self.isEnabled() else "#9293a6"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.drawPath(arrow)
+
+
+class ToggleSwitch(QCheckBox):
+    """Draw a switch indicator while retaining Qt's checkbox interaction."""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self.setObjectName("preferenceSwitch")
+        self._slide = QVariantAnimation(self)
+        self._slide.setDuration(130)
+        self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._slide.valueChanged.connect(self.update)
+        self.toggled.connect(self._animate)
+
+    def _animate(self, checked):
+        if not self.isVisible():
+            self._slide.stop()
+            return
+        position = self._slide.currentValue() if self._slide.state() == self._slide.State.Running else float(not checked)
+        self._slide.stop()
+        self._slide.setStartValue(position)
+        self._slide.setEndValue(float(checked))
+        self._slide.start()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        rect = QRectF(self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self))
+        if rect.width() < 30:
+            return
+        rect.adjust(1, 1, -1, -1)
+        position = self._slide.currentValue() if self._slide.state() == self._slide.State.Running else float(self.isChecked())
+        if self.layoutDirection() == Qt.LayoutDirection.RightToLeft:
+            position = 1.0 - position
+        enabled = self.isEnabled()
+        track = "#7cd8c1" if self.isChecked() else "#424456"
+        edge = "#b7fae9" if self.hasFocus() or self.underMouse() else "#717388"
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor(edge if enabled else "#4d5062"))
+        painter.setBrush(QColor(track if enabled else "#292b38"))
+        painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
+        diameter = rect.height() - 5
+        knob = QRectF(rect.left() + 2.5 + position * (rect.width() - rect.height()), rect.top() + 2.5,
+                      diameter, diameter)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#fbf9ff" if enabled else "#8d8fa2"))
+        painter.drawEllipse(knob)
+
+
 class StepSpinBox(QDoubleSpinBox):
     """Paint clear step arrows over Qt's native spin box controls."""
 
@@ -63,9 +138,9 @@ class StepSpinBox(QDoubleSpinBox):
                 continue
             enabled = self.isEnabled() and bool(option.stepEnabled & step)
             active = enabled and bool(option.activeSubControls & control)
-            surface = "#26495b" if active else "#1a3045" if enabled else "#14263a"
+            surface = "#3b5056" if active else "#292b3a" if enabled else "#212330"
             painter.fillRect(rect, QColor(surface))
-            painter.setPen(QColor("#3b5670"))
+            painter.setPen(QColor("#4a4b60"))
             painter.drawLine(rect.topLeft(), rect.bottomLeft())
             if direction < 0:
                 painter.drawLine(rect.bottomLeft(), rect.bottomRight())
@@ -74,7 +149,7 @@ class StepSpinBox(QDoubleSpinBox):
             arrow = QPainterPath(QPointF(x - 4, y - 2 * direction))
             arrow.lineTo(x, y + 2 * direction)
             arrow.lineTo(x + 4, y - 2 * direction)
-            color = "#8cf5df" if active else "#e3f3ff" if enabled else "#7793ad"
+            color = "#b5f9e8" if active else "#eceaf9" if enabled else "#8f95ab"
             painter.setPen(QPen(QColor(color), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.drawPath(arrow)
 
@@ -335,18 +410,40 @@ class ResponseOverview(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         card = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QColor("#2a435d"))
+        painter.setPen(QColor("#404154"))
         painter.setBrush(QColor(COLORS["bg"]))
-        painter.drawRoundedRect(card, 8, 8)
+        painter.drawRoundedRect(card, 11, 11)
 
-        plot = card.adjusted(13, 10, -13, -21)
-        painter.setPen(QColor("#213850"))
-        for i in range(7):
-            x = plot.left() + i * plot.width() / 6
-            painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
-        for i in range(4):
-            y = plot.top() + i * plot.height() / 3
+        curves = [curve for curve in (self.target, self.response, self.prediction, self.verification) if curve is not None]
+        low = min([-4] + [float(np.min(curve)) for curve in curves])
+        high = max([6] + [float(np.max(curve)) for curve in curves])
+        step = 5 * max(1, int(np.ceil((high - low) / 25)))
+        low = int(np.floor(low / step)) * step
+        high = int(np.ceil(high / step)) * step
+
+        plot = card.adjusted(40, 12, -18, -21)
+        font = QFont("Segoe UI")
+        font.setPixelSize(11)
+        painter.setFont(font)
+        for value in range(low, high + step, step):
+            y = plot.bottom() - (value - low) * plot.height() / (high - low)
+            painter.setPen(QColor("#535669" if value == 0 else "#2e3041"))
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            painter.setPen(QColor(COLORS["fg"]))
+            label = f"{value:+d}" if value else "0"
+            if value == high:
+                label += " dB"
+            painter.drawText(QRectF(card.left() + 3, y - 7, 35, 14), Qt.AlignRight | Qt.AlignVCenter, label)
+
+        ticks = [(20, "20 Hz"), (100, "100"), (1000, "1k"), (20000, "20 kHz")]
+        if plot.width() > 300:
+            ticks.insert(3, (5000, "5k"))
+        for freq, label in ticks:
+            x = plot.left() + np.log10(freq / 20) / 3 * plot.width()
+            painter.setPen(QColor("#2e3041"))
+            painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+            painter.setPen(QColor(COLORS["fg"]))
+            painter.drawText(QRectF(x - 20, plot.bottom() + 2, 40, 16), Qt.AlignCenter, label)
 
         if self.sweep_progress is not None:
             x = plot.left() + self.sweep_progress * plot.width()
@@ -359,9 +456,6 @@ class ResponseOverview(QWidget):
             painter.setPen(QPen(QColor("#71ebd4"), 1.2))
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
 
-        curves = [curve for curve in (self.target, self.response, self.prediction, self.verification) if curve is not None]
-        low = min([-4] + [float(np.min(curve)) for curve in curves])
-        high = max([6] + [float(np.max(curve)) for curve in curves])
         painter.save()
         painter.setClipRect(plot.adjusted(-3, -5, 3, 2))
 
@@ -407,14 +501,6 @@ class ResponseOverview(QWidget):
                     painter.drawPath(curve_path(curve))
         painter.restore()
 
-        font = QFont("Segoe UI")
-        font.setPixelSize(11)
-        painter.setFont(font)
-        painter.setPen(QColor(COLORS["fg"]))
-        painter.drawText(QPointF(plot.left(), card.bottom() - 6), "20 Hz")
-        painter.drawText(QRectF(plot.right() - 62, card.bottom() - 16, 62, 15),
-                         Qt.AlignmentFlag.AlignRight, "20 kHz")
-
 
 class AuditionWaveform(QWidget):
     """Show a peak overview of the loaded audio and the playback position."""
@@ -449,12 +535,12 @@ class AuditionWaveform(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         panel = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QColor("#2c425b"))
+        painter.setPen(QColor("#424355"))
         painter.setBrush(QColor(COLORS["bg"]))
-        painter.drawRoundedRect(panel, 9, 9)
+        painter.drawRoundedRect(panel, 13, 13)
         plot = panel.adjusted(13, 11, -13, -11)
         middle = plot.center().y()
-        painter.setPen(QColor("#20374f"))
+        painter.setPen(QColor("#2d2f42"))
         for i in range(9):
             x = plot.left() + i * plot.width() / 8
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
@@ -464,7 +550,7 @@ class AuditionWaveform(QWidget):
             return
         cursor = plot.left() + self.position * plot.width()
         read = QPen(QColor("#65e8d1"), 2)
-        unread = QPen(QColor("#477aa6"), 2)
+        unread = QPen(QColor("#948bbf"), 2)
         for index, peak in enumerate(self.peaks):
             x = plot.left() + (index + 0.5) * plot.width() / len(self.peaks)
             height = max(0.5, 0.46 * peak * plot.height())
@@ -528,7 +614,7 @@ class FrequencyPlot(pg.PlotWidget):
         self.cursor_readout = QLabel(self.viewport())
         self.cursor_readout.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.cursor_readout.setStyleSheet(
-            "color:#e7f8ff; background:#152d44; border:1px solid #50738c; border-radius:5px; padding:4px 7px;"
+            "color:#faf6ff; background:#2e2e41; border:1px solid #666781; border-radius:7px; padding:4px 7px;"
         )
         self.cursor_readout.hide()
         self.viewport().setMouseTracking(True)
@@ -605,6 +691,13 @@ class FrequencyPlot(pg.PlotWidget):
         menu = QMenu(self)
         limits = menu.addAction("设置坐标范围…")
         reset = menu.addAction("恢复默认坐标范围")
+        legend = self.getPlotItem().legend
+        if legend is not None:
+            menu.addSeparator()
+            show_legend = menu.addAction("显示图例")
+            show_legend.setCheckable(True)
+            show_legend.setChecked(legend.isVisible())
+            show_legend.toggled.connect(legend.setVisible)
         choice = menu.exec(self.viewport().mapToGlobal(position))
         if choice is limits:
             self._edit_axis_ranges()
@@ -658,8 +751,8 @@ class ResponsePlot(FrequencyPlot):
 
     def __init__(self, parent=None):
         super().__init__("相对电平", "dB", (-32, 17), parent)
-        self.addLegend(offset=(-12, -12), labelTextColor="#d5e7f7", colCount=2,
-                       brush=pg.mkBrush(14, 27, 46, 230), pen=pg.mkPen("#314a62"))
+        self.addLegend(offset=(-12, -12), labelTextColor="#ebe7f7", colCount=2,
+                       brush=pg.mkBrush(29, 30, 43, 242), pen=pg.mkPen("#4b4c61"))
         self.raw = self.plot(name="实测（原始）", pen=pg.mkPen(COLORS["raw"], width=1))
         self.smooth = self.plot(name="实测（平滑）", pen=pg.mkPen(COLORS["smooth"], width=2.2))
         self.target = self.plot(

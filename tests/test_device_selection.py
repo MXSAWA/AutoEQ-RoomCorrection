@@ -113,6 +113,20 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIs(reopened.tabs.currentWidget(), bench)
             reopened.update_dialog.hide()
 
+            reopened._show_analysis(reopened.response_scroll)
+            self.app.processEvents()
+            splitter = reopened.response_splitter
+            for plot in (reopened.plot_resp, reopened.plot_corr):
+                self.assertTrue(splitter.rect().contains(plot.mapTo(splitter, plot.rect().bottomRight())))
+            response = reopened.response_scroll
+            axis_center = reopened.plot_corr.getAxis("bottom").sceneBoundingRect().center()
+            axis_point = reopened.plot_corr.mapFromScene(axis_center)
+            content_point = reopened.plot_corr.mapTo(response.widget(), axis_point)
+            response.ensureVisible(content_point.x(), content_point.y(), 0, 10)
+            viewport = response.viewport()
+            visible_axis = reopened.plot_corr.mapTo(viewport, axis_point)
+            self.assertTrue(viewport.rect().contains(visible_axis), (viewport.rect(), visible_axis))
+
     def test_workbench_recommends_next_action_and_opens_the_correct_pages(self):
         devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]
         hosts = [{"name": "Windows WASAPI"}]

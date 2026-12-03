@@ -15,7 +15,6 @@ from PySide6.QtCore import Qt, QTimer, QUrl, QSettings, QSignalBlocker
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -47,8 +46,8 @@ from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
-    COLORS, ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, StepSpinBox,
-    StereoPositionPad,
+    COLORS, ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, SelectBox,
+    StepSpinBox, StereoPositionPad, ToggleSwitch,
 )
 from .workers import (
     ApplyWorker,
@@ -67,6 +66,16 @@ MEASUREMENT_POINTS = (
     ("左侧外测点", "从主听位向左移约 30–45 cm。"),
     ("右侧外测点", "从主听位向右移约 30–45 cm。"),
 )
+
+
+def _segmented_track(compact=False):
+    frame = QFrame()
+    frame.setObjectName("segmentedTrack")
+    frame.setProperty("compact", compact)
+    layout = QHBoxLayout(frame)
+    layout.setContentsMargins(4, 4, 4, 4)
+    layout.setSpacing(3)
+    return frame, layout
 
 
 class MainWindow(QMainWindow):
@@ -220,10 +229,10 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(box_dev)
         grid = box_dev.layout()
         grid.addWidget(QLabel("音箱"), 0, 0)
-        self.cb_out = QComboBox()
+        self.cb_out = SelectBox()
         grid.addWidget(self.cb_out, 0, 1)
         grid.addWidget(QLabel("麦克风"), 1, 0)
-        self.cb_in = QComboBox()
+        self.cb_in = SelectBox()
         grid.addWidget(self.cb_in, 1, 1)
         grid.setColumnStretch(1, 1)
         for combo in (self.cb_out, self.cb_in):
@@ -237,7 +246,7 @@ class MainWindow(QMainWindow):
         self.btn_refresh = QPushButton("刷新设备列表")
         self.btn_refresh.clicked.connect(self._refresh_devices)
         grid.addWidget(self.btn_refresh, 2, 0, 1, 2)
-        self.chk_all_devices = QCheckBox("显示全部音频接口（高级）")
+        self.chk_all_devices = ToggleSwitch("显示全部音频接口（高级）")
         self.chk_all_devices.setToolTip("精简模式保留麦克风的 MME 兼容接口；全部模式还会显示 DirectSound 等接口。")
         self.chk_all_devices.toggled.connect(self._refresh_devices)
         grid.addWidget(self.chk_all_devices, 3, 0, 1, 2)
@@ -248,9 +257,8 @@ class MainWindow(QMainWindow):
 
         self.sidebar_sections = {}
         self.sidebar_buttons = {}
-        sidebar_nav = QHBoxLayout()
-        sidebar_nav.setSpacing(5)
-        left_layout.addLayout(sidebar_nav)
+        sidebar_track, sidebar_nav = _segmented_track(compact=True)
+        left_layout.addWidget(sidebar_track)
         for key, label in (("measure", "测量设置"), ("tuning", "校正参数"), ("system", "系统接入")):
             button = QPushButton(label)
             button.setObjectName("viewSegment")
@@ -322,7 +330,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.lbl_level)
         mg.addLayout(row)
 
-        self.chk_stereo_measure = QCheckBox("依次测量左、右声道")
+        self.chk_stereo_measure = ToggleSwitch("依次测量左、右声道")
         self.chk_stereo_measure.setChecked(True)
         self.chk_stereo_measure.setToolTip("立体声输出会分两次扫频，避免左右音箱同时播放造成的抵消。单声道设备只测一次。")
         self.chk_stereo_measure.toggled.connect(self._refresh_apo_ui)
@@ -352,7 +360,7 @@ class MainWindow(QMainWindow):
         ))
         for control in (self.spin_bass_fc, self.spin_treble_start):
             control.setDecimals(0)
-        self.cb_bass_target = QComboBox()
+        self.cb_bass_target = SelectBox()
         self.cb_bass_target.setAccessibleName("低频目标预设")
         for label, offset in (("自定义", None), ("保留实测低频", 0.0), ("低频微抬", 1.5)):
             self.cb_bass_target.addItem(label, offset)
@@ -361,7 +369,7 @@ class MainWindow(QMainWindow):
         self.spin_bass.valueChanged.connect(self._sync_bass_target_preset)
         tg.addWidget(QLabel("低频目标预设"), 4, 0)
         tg.addWidget(self.cb_bass_target, 4, 1)
-        self.chk_lock_target = QCheckBox("智能调音沿用当前目标")
+        self.chk_lock_target = ToggleSwitch("智能调音沿用当前目标")
         self.chk_lock_target.setToolTip("沿用当前目标曲线。仍可直接手动调整目标参数。")
         self.chk_lock_target.toggled.connect(self._lock_target)
         tg.addWidget(self.chk_lock_target, 5, 0, 1, 2)
@@ -427,7 +435,7 @@ class MainWindow(QMainWindow):
         eg.addLayout(strength_row)
         row = QHBoxLayout()
         row.addWidget(QLabel("平滑度"))
-        self.cb_smooth = QComboBox()
+        self.cb_smooth = SelectBox()
         self.cb_smooth.setAccessibleName("测量平滑")
         for text, val in (("1/3 倍频程", 3), ("1/6 倍频程", 6), ("1/12 倍频程", 12)):
             self.cb_smooth.addItem(text, val)
@@ -473,7 +481,7 @@ class MainWindow(QMainWindow):
         self.lbl_auto_upper.setObjectName("hint")
         self.lbl_auto_upper.setWordWrap(True)
         wg.addWidget(self.lbl_auto_upper, 3, 0, 1, 2)
-        self.cb_points = QComboBox()
+        self.cb_points = SelectBox()
         self.cb_points.setAccessibleName("宽带 EQ 采样点数")
         for points in (31, 61, 121):
             self.cb_points.addItem(f"{points} 点", points)
@@ -540,7 +548,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_config_text)
         ag.addLayout(row)
 
-        self.chk_auto_apply = QCheckBox("三点测量后自动调音并应用")
+        self.chk_auto_apply = ToggleSwitch("三点测量后自动调音并应用")
         self.chk_auto_apply.setChecked(False)
         self.chk_auto_apply.setToolTip("第三个有效测点完成后生成智能方案。所选输出是唯一已挂载设备且可写入时自动应用。")
         ag.addWidget(self.chk_auto_apply)
@@ -552,6 +560,7 @@ class MainWindow(QMainWindow):
         self.tabs.setMinimumWidth(490)
         self.tabs.setUsesScrollButtons(True)
         self.tabs.setElideMode(Qt.ElideNone)
+        self.tabs.tabBar().setObjectName("primaryTabs")
         self.tabs.tabBar().setExpanding(False)
         self.panel_splitter.addWidget(self.tabs)
         self.panel_splitter.setStretchFactor(0, 0)
@@ -561,6 +570,7 @@ class MainWindow(QMainWindow):
         handle.setAccessibleName("左右区域分隔线")
         self.analysis_tabs = QTabWidget()
         self.analysis_tabs.setObjectName("analysisNavigation")
+        self.analysis_tabs.tabBar().setObjectName("analysisTabs")
         self.analysis_tabs.tabBar().setExpanding(False)
         self.tabs.addTab(self.analysis_tabs, "分析")
 
@@ -568,12 +578,13 @@ class MainWindow(QMainWindow):
         self.response_scroll.setWidgetResizable(True)
         self.response_scroll.setFrameShape(QFrame.NoFrame)
         response_body = QWidget()
+        response_body.setObjectName("workspaceBody")
         self.response_scroll.setWidget(response_body)
         resp_layout = QVBoxLayout(response_body)
         resp_layout.setContentsMargins(14, 12, 14, 12)
         source_bar = QHBoxLayout()
         source_label = QLabel("实测曲线")
-        self.cb_response_point = QComboBox()
+        self.cb_response_point = SelectBox()
         self.cb_response_point.setAccessibleName("频响测点")
         self.cb_response_point.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cb_response_point.setMinimumContentsLength(10)
@@ -593,7 +604,7 @@ class MainWindow(QMainWindow):
         resp_bar.addWidget(self.btn_save_ref)
         resp_bar.addWidget(self.btn_clear_ref)
         resp_bar.addWidget(self.lbl_ref, 1)
-        self.chk_plot_positions = QCheckBox("各测点")
+        self.chk_plot_positions = ToggleSwitch("显示各测点")
         self.chk_plot_positions.setToolTip("显示每个听音位置的平滑频响。")
         self.chk_plot_positions.setEnabled(False)
         self.chk_plot_positions.toggled.connect(self._update_position_traces)
@@ -603,15 +614,16 @@ class MainWindow(QMainWindow):
         self.response_splitter.setObjectName("panelSplitter")
         self.response_splitter.setHandleWidth(10)
         self.response_splitter.setChildrenCollapsible(False)
-        self.response_splitter.setMinimumHeight(244)
         self.response_splitter.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.lbl_response_title = QLabel("频响与目标")
         self.lbl_response_title.setObjectName("sectionTitle")
         self.plot_resp = ResponsePlot()
-        self.plot_resp.setToolTip("移动鼠标查看读数。右键设置频率和电平范围。")
+        self.plot_resp.setMinimumHeight(185)
+        self.plot_resp.setToolTip("移动鼠标查看读数。右键可设置坐标范围或切换图例。")
         self.plot_corr = CorrectionPlot()
         correction_title = QLabel("EQ 增益")
         correction_title.setObjectName("sectionTitle")
+        plot_area_minimum = self.response_splitter.handleWidth()
         for title, plot in ((self.lbl_response_title, self.plot_resp), (correction_title, self.plot_corr)):
             pane = QWidget()
             pane_layout = QVBoxLayout(pane)
@@ -619,7 +631,9 @@ class MainWindow(QMainWindow):
             pane_layout.setSpacing(3)
             pane_layout.addWidget(title)
             pane_layout.addWidget(plot, 1)
+            plot_area_minimum += pane_layout.minimumSize().height()
             self.response_splitter.addWidget(pane)
+        self.response_splitter.setMinimumHeight(plot_area_minimum)
         self.response_splitter.setStretchFactor(0, 3)
         self.response_splitter.setStretchFactor(1, 2)
         self.response_splitter.setSizes([330, 214])
@@ -678,7 +692,7 @@ class MainWindow(QMainWindow):
         self.btn_rta = QPushButton("开始监测")
         self.btn_rta.setObjectName("measureAction")
         self.btn_rta.clicked.connect(self._toggle_rta)
-        self.chk_peak = QCheckBox("峰值保持")
+        self.chk_peak = ToggleSwitch("峰值保持")
         self.chk_peak.toggled.connect(self._on_peak_toggled)
         self.lbl_rta_level = QLabel("电平 -- dBFS")
         self.lbl_rta_level.setMinimumWidth(120)
@@ -731,7 +745,7 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         row.addWidget(QLabel("测试信号"))
-        self.cb_signal = QComboBox()
+        self.cb_signal = SelectBox()
         self.cb_signal.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cb_signal.setMinimumContentsLength(5)
         for text, val in (
@@ -791,14 +805,16 @@ class MainWindow(QMainWindow):
         self.btn_play_b.clicked.connect(lambda: self._play(True))
         self.btn_stop = QPushButton("停止")
         self.btn_stop.clicked.connect(self._stop_play)
-        self.chk_loop = QCheckBox("循环")
+        self.chk_loop = ToggleSwitch("循环")
         self.btn_play_a.setEnabled(False)
         self.btn_play_room.setEnabled(False)
         self.btn_play_b.setEnabled(False)
         self.btn_stop.setEnabled(False)
-        row.addWidget(self.btn_play_a, 1)
-        row.addWidget(self.btn_play_room, 1)
-        row.addWidget(self.btn_play_b, 1)
+        modes_track, modes = _segmented_track()
+        for button in (self.btn_play_a, self.btn_play_room, self.btn_play_b):
+            button.setObjectName("auditionMode")
+            modes.addWidget(button, 1)
+        row.addWidget(modes_track, 1)
         row.addWidget(self.btn_stop)
         row.addWidget(self.chk_loop)
         player_card_layout.insertLayout(1, row)
@@ -849,7 +865,12 @@ class MainWindow(QMainWindow):
         help_layout.setContentsMargins(14, 12, 14, 12)
         browser = QTextBrowser()
         browser.setOpenExternalLinks(True)
+        browser.document().setDefaultStyleSheet(
+            "a { color: #aceadf; } h1, h2, h3 { color: #faf6ff; }"
+            "h2 { margin-top: 20px; } code { color: #dcd0fa; }"
+        )
         browser.setMarkdown(Path(__file__).with_name("guide.md").read_text(encoding="utf-8"))
+        browser.document().setDocumentMargin(12)
         help_layout.addWidget(browser)
         self.tabs.addTab(tab_help, "使用说明")
         self.update_panel = UpdatePanel(self._settings)
@@ -914,6 +935,7 @@ class MainWindow(QMainWindow):
 
     def _build_tuning_workspace(self, tab_ab):
         workbench = QWidget()
+        workbench.setObjectName("workspaceBody")
         layout = QVBoxLayout(workbench)
         layout.setContentsMargins(14, 14, 14, 12)
         layout.setSpacing(9)
@@ -925,7 +947,7 @@ class MainWindow(QMainWindow):
         self._audition_page = tab_ab
         self.workflow_steps = {}
         self.workflow_pages = {}
-        steps = QHBoxLayout()
+        workflow_track, steps = _segmented_track()
         for stage, name in (("measure", "测量"), ("plan", "生成方案"), ("apply", "应用与复测"),
                             ("spatial", "声像实验")):
             button = QPushButton(name)
@@ -934,7 +956,7 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
             self.workflow_steps[stage] = button
             steps.addWidget(button, 1)
-        layout.addLayout(steps)
+        layout.addWidget(workflow_track)
 
         next_card = QFrame()
         self.work_next_card = next_card
@@ -1156,7 +1178,7 @@ class MainWindow(QMainWindow):
     def _build_spatial_controls(self):
         panel = self._group("声像方向")
         layout = panel.layout()
-        self.chk_spatial_experiment = QCheckBox("启用声像实验")
+        self.chk_spatial_experiment = ToggleSwitch("启用声像实验")
         self.chk_spatial_experiment.toggled.connect(self._update_position_effect)
         layout.addWidget(self.chk_spatial_experiment)
         self.stereo_pad = StereoPositionPad()
@@ -2452,7 +2474,7 @@ class MainWindow(QMainWindow):
             layout.addWidget(label, row, 0)
             layout.addWidget(control, row, 1)
             inputs.append(control)
-        channel = QComboBox()
+        channel = SelectBox()
         for label, value in (("两边", "all"), ("左声道", "L"), ("右声道", "R")):
             channel.addItem(label, value)
         channel.setCurrentIndex(channel.findData(original.channel))

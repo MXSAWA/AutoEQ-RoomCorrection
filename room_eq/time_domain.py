@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QRectF, QSignalBlocker, Qt
-from PySide6.QtWidgets import QComboBox, QGridLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
 from . import dsp, tuning
-from .widgets import COLORS, FrequencyAxis
+from .widgets import COLORS, FrequencyAxis, SelectBox
 
 
 class TimeDomainPanel(QWidget):
@@ -23,13 +23,13 @@ class TimeDomainPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         controls = QGridLayout()
-        self.point = QComboBox()
-        self.channel = QComboBox()
-        self.view = QComboBox()
+        self.point = SelectBox()
+        self.channel = SelectBox()
+        self.view = SelectBox()
         self.view.addItems(("低频衰减谱", "脉冲响应"))
-        self.stage = QComboBox()
+        self.stage = SelectBox()
         self.stage.addItems(("原始测量", "EQ 预估", "系统复测"))
-        self.window_ms = QComboBox()
+        self.window_ms = SelectBox()
         for duration in (160, 320, 500):
             self.window_ms.addItem(f"{duration} ms", duration)
         self.window_ms.setCurrentIndex(1)
@@ -74,7 +74,7 @@ class TimeDomainPanel(QWidget):
             self.decay_plot.addItem(cursor, ignoreBounds=True)
             cursor.hide()
         color_map = pg.ColorMap([0, .28, .58, .82, 1], [
-            "#0b1728", "#254a7a", "#237f94", "#63d4a9", "#f7d284",
+            COLORS["bg"], "#454270", "#237f94", "#63d4a9", "#f7d284",
         ])
         self.color_bar = pg.ColorBarItem(values=(-50, 0), colorMap=color_map, label="相对电平 dB", interactive=False)
         self.color_bar.setImageItem(self.decay_image, insert_in=self.decay_plot.getPlotItem())

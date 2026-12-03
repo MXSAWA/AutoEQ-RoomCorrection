@@ -7,10 +7,11 @@ import time
 from PySide6.QtCore import QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QCheckBox, QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
 from . import __version__, updates
+from .widgets import ToggleSwitch
 
 
 class UpdateWorker(QThread):
@@ -49,10 +50,10 @@ class UpdatePanel(QWidget):
         layout.setSpacing(9)
         distribution = {"portable": "Windows 便携版", "setup": "Windows 安装版"}.get(self.kind, "手动更新")
         title = QLabel(f"AutoEQ v{__version__} · {distribution}")
-        title.setObjectName("sectionTitle")
+        title.setObjectName("dialogTitle")
         layout.addWidget(title)
 
-        self.auto_check = QCheckBox("启动时自动检查更新")
+        self.auto_check = ToggleSwitch("启动时自动检查更新")
         self.auto_check.setChecked(str(settings.value("updates/auto_check", True)).lower() in ("true", "1"))
         self.auto_check.toggled.connect(lambda enabled: self.settings.setValue("updates/auto_check", enabled))
         layout.addWidget(self.auto_check)
