@@ -109,12 +109,13 @@ def balance_apo_line(balance, polarity=(1, 1)):
 
 
 def _parse_stereo_copy(text):
-    match = re.search(r"^Copy: L=(-?\d+\.\d+)\*L R=(-?\d+\.\d+)\*R$", text, re.MULTILINE)
-    if match:
-        gains = tuple(map(float, match.groups()))
-        if all(0 < abs(gain) <= 1 for gain in gains):
-            return gains
-    return 1.0, 1.0
+    left = right = 1.0
+    for match in re.finditer(r"^Copy: L=(-?\d+\.\d+)\*L R=(-?\d+\.\d+)\*R$", text, re.MULTILINE):
+        left_gain, right_gain = map(float, match.groups())
+        if 0 < abs(left_gain) <= 1 and 0 < abs(right_gain) <= 1:
+            left *= left_gain
+            right *= right_gain
+    return left, right
 
 
 def parse_balance_db(text):
@@ -123,6 +124,35 @@ def parse_balance_db(text):
 
 def parse_polarity(text):
     return tuple(-1 if gain < 0 else 1 for gain in _parse_stereo_copy(text))
+
+
+def split_spatial_position(text, preamp):
+    """Recover the saved correction and headroom before adding the position layer."""
+    marker = re.search(r"^# RoomEQ spatial: (-?\d+) (-?\d+) (-?\d+\.\d+)$", text, re.MULTILINE)
+    if marker:
+        x, y, original_preamp = marker.groups()
+        return text[:marker.start()].rstrip(), float(original_preamp), (int(x), int(y))
+    return text, preamp, (0, 0)
+
+
+def with_spatial_position(text, preamp, position, fs):
+    """Replace the position layer while keeping the existing correction intact."""
+    base, base_preamp, _ = split_spatial_position(text, preamp)
+    x, y = position
+    if not (x or y):
+        return base, base_preamp
+    elevation = elevation_filters(y)
+    lines = [base, f"# RoomEQ spatial: {x} {y} {base_preamp:.1f}", "Channel: all"]
+    if x:
+        lines.append(balance_apo_line(stereo_balance_db(x)))
+    lines.extend(filt.apo_line() for filt in elevation)
+    if elevation:
+        graphic = next((line for line in base.splitlines() if line.startswith("GraphicEQ:")), "")
+        centers, gains = dsp.parse_graphic_eq(graphic) or (np.array([20, 20000]), np.zeros(2))
+        preamp = min(base_preamp, required_preamp(centers, gains, [*parse_filters(base), *elevation], fs))
+    else:
+        preamp = base_preamp
+    return "\n".join(lines), preamp
 
 
 def delay_apo_lines(delay_ms):

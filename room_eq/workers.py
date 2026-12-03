@@ -400,16 +400,19 @@ class ApplyWorker(QThread):
 
     done = Signal(object)
 
-    def __init__(self, graphic_line: str, preamp: float, enabled: bool = True, reload: bool = False, parent=None):
+    def __init__(self, graphic_line: str, preamp: float, enabled: bool = True, reload: bool = False, parent=None,
+                 *, expected_eq: dict | None = None):
         super().__init__(parent)
         self.graphic_line = graphic_line
         self.preamp = preamp
         self.enabled = enabled
         self.reload = reload
+        self.expected_eq = expected_eq
 
     def run(self):
         try:
-            result = apo.apply_correction(self.graphic_line, self.preamp, self.enabled, self.reload)
+            result = apo.apply_correction(self.graphic_line, self.preamp, self.enabled, self.reload,
+                                          expected_eq=self.expected_eq)
         except Exception as exc:  # noqa: BLE001
             result = {"ok": False, "message": str(exc)}
         self.done.emit(result)

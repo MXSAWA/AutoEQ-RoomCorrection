@@ -57,6 +57,8 @@ class TestConfigBlock(unittest.TestCase):
             for enabled in (True, False, True):
                 block = apo.build_block(text, -1, enabled)
                 prefix = "" if enabled else "#"
+                self.assertIn(f'{prefix}If: stage == "post-mix"\n{prefix}Channel: all', block)
+                self.assertIn(f"\n{prefix}EndIf:\n", block)
                 self.assertIn(f"{prefix}Channel: all\n{prefix}Preamp:", block)
                 with open(path, "w", encoding="utf-8") as handle:
                     handle.write(block)

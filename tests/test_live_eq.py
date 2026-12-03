@@ -36,6 +36,16 @@ class TestLiveEQ(unittest.TestCase):
             elevated.assert_not_called()
         self.assertEqual(self.root.read_text(encoding="utf-8"), self.root_text)
 
+    def test_live_position_requires_the_same_enabled_configuration(self):
+        expected = apo.read_state()["eq"]
+        old = self.eq.read_bytes()
+        self.assertFalse(apo.apply_correction("GraphicEQ: 20 0; 20000 0", 0, expected_eq=expected)["ok"])
+        self.assertEqual(self.eq.read_bytes(), old)
+        self.assertTrue(apo.apply_correction("GraphicEQ: 20 -1; 20000 0", 0)["ok"])
+        old = self.eq.read_bytes()
+        self.assertFalse(apo.apply_correction("GraphicEQ: 20 0; 20000 0", 0, expected_eq=expected)["ok"])
+        self.assertEqual(self.eq.read_bytes(), old)
+
     def test_failed_replace_preserves_previous_eq(self):
         old = self.eq.read_bytes()
         with patch.object(apo.os, "replace", side_effect=PermissionError("busy")), patch.object(apo.time, "sleep"):

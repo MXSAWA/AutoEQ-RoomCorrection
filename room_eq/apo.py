@@ -21,6 +21,7 @@ from .external import launch_external, shell_execute
 
 MARKER_BEGIN = "### RoomEQ auto-generated - DO NOT EDIT between markers ###"
 MARKER_END = "### End RoomEQ ###"
+NEUTRAL_GRAPHIC_EQ = "GraphicEQ: 20 0; 20000 0"
 _NO_WINDOW = 0x08000000
 _operation_lock = threading.RLock()
 
@@ -263,10 +264,12 @@ def build_block(graphic_line: str, preamp_db_value: float, enabled: bool = True)
     ]
     prefix = "" if enabled else "#"
     filters = [line for line in graphic_line.splitlines() if line.strip()]
+    lines.append(f'{prefix}If: stage == "post-mix"')
     if filters and filters[0] == "Channel: all":
         lines.append(prefix + filters.pop(0))
     lines.append(f"{prefix}Preamp: {preamp_db_value:.1f} dB")
     lines.extend(prefix + line for line in filters)
+    lines.append(f"{prefix}EndIf:")
     lines.append(MARKER_END)
     return "\n".join(lines) + "\n"
 
@@ -346,6 +349,7 @@ def read_state(path: str | None = None) -> dict:
     filters = re.findall(r"^#?((?:GraphicEQ:|Filter:[ \t]*ON[ \t]+PK\b)[^\r\n]*"
                          r"|Channel:[ \t]*(?:all|L|R)[ \t]*"
                          r"|Delay: \d+(?:\.\d+)? ms"
+                         r"|# RoomEQ spatial: -?\d+ -?\d+ -?\d+\.\d+"
                          r"|Copy: L=-?\d+\.\d+\*L R=-?\d+\.\d+\*R)\r?$", block, re.MULTILINE)
     preamp = re.search(r"^#?Preamp:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*dB", block, re.MULTILINE)
     if filters and preamp:
@@ -476,7 +480,7 @@ def setup_helper(config_path: str) -> dict:
         sid = _user_sid()
         target = live_config_path(config_path)
         already_live = has_live_include(text)
-        initial = build_block("GraphicEQ: 20 0; 20000 0", 0.0, False)
+        initial = build_block(NEUTRAL_GRAPHIC_EQ, 0.0, False)
         script = (
             f"$root = '{_q(os.path.abspath(config_path))}'\n"
             f"$target = '{_q(os.path.abspath(target))}'\n"
@@ -527,7 +531,8 @@ def reload_audio() -> dict:
 
 
 @_serialized
-def apply_correction(graphic_line: str, preamp_db_value: float, enabled: bool = True, reload: bool = False) -> dict:
+def apply_correction(graphic_line: str, preamp_db_value: float, enabled: bool = True, reload: bool = False,
+                     *, expected_eq: dict | None = None) -> dict:
     """原子更新独立 EQ 文件，由 APO 自动监听；保留 reload 参数兼容旧调用。"""
     path = find_apo_config()
     if not path:
@@ -537,6 +542,10 @@ def apply_correction(graphic_line: str, preamp_db_value: float, enabled: bool = 
     target = live_config_path(path)
     block = build_block(graphic_line, preamp_db_value, enabled)
     try:
+        if expected_eq is not None:
+            state = read_state(path)
+            if not state.get("enabled") or state.get("eq") != expected_eq:
+                return {"ok": False, "message": "系统 EQ 已变更，拖动圆点可按最新配置重试。"}
         _write_config(target, block, "utf-8-sig")
         written, _ = _read_config(target)
         if written != block:

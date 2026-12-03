@@ -156,6 +156,10 @@ class MainWindow(QMainWindow):
         self._update_timer.setSingleShot(True)
         self._update_timer.setInterval(120)
         self._update_timer.timeout.connect(self._recompute_pending)
+        self._system_spatial_timer = QTimer(self)
+        self._system_spatial_timer.setSingleShot(True)
+        self._system_spatial_timer.setInterval(90)
+        self._system_spatial_timer.timeout.connect(self._apply_system_spatial)
 
         self.rta_timer = QTimer(self)
         self.rta_timer.setInterval(80)
@@ -169,6 +173,12 @@ class MainWindow(QMainWindow):
         self._update_help_style()
         self._refresh_devices()
         self._update_apo_status()
+        if saved := self._apo_state.get("eq"):
+            _, _, position = tuning.split_spatial_position(saved["text"], saved["preamp"])
+            if any(position):
+                self.stereo_pad.set_position(*position)
+                self.chk_spatial_experiment.setChecked(True)
+                self._system_spatial_timer.stop()
         self._recompute()
         self.statusBar().showMessage("就绪 · 选择音箱和麦克风后，可以开始测量。")
 
@@ -1489,6 +1499,9 @@ class MainWindow(QMainWindow):
         self.btn_center_stereo.setEnabled(False)
         self.btn_center_stereo.clicked.connect(lambda: self.stereo_pad.set_position(0, 0))
         details.addWidget(self.btn_center_stereo)
+        self.btn_spatial_system = QPushButton("启用系统实时声像")
+        self.btn_spatial_system.clicked.connect(lambda: self._apply_system_spatial(enable=True))
+        details.addWidget(self.btn_spatial_system)
         details.addStretch(1)
         row.addLayout(details, 1)
         layout.addLayout(row)
@@ -2712,7 +2725,41 @@ class MainWindow(QMainWindow):
         if not self._update_timer.isActive():
             self._position_only_update = True
         self._update_timer.start()
+        if self._apo_state.get("enabled") and not self._system_spatial_timer.isActive():
+            self._system_spatial_timer.start()
         self._enable_audition_modes()
+
+    def _apply_system_spatial(self, *, enable=False):
+        if self._measuring or self._restore_eq is not None:
+            return
+        if self._eq_busy:
+            if not enable:
+                self._system_spatial_timer.start()
+            return
+        state = apo.read_state()
+        saved = state.get("eq")
+        if not enable and not (state.get("enabled") and saved):
+            return
+        output = self._sel_out_spec()
+        endpoint = self._current_output_endpoint()
+        if not (output and output.get("channels", 2) >= 2 and endpoint and endpoint.get("eapo")
+                and apo.helper_ready(state.get("path"))):
+            return
+        if enable and state.get("attached", 0) > 1 and QMessageBox.question(
+            self, "多个输出已挂载", "实时声像会影响 Equalizer APO 已挂载的输出。启用系统实时声像？",
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
+        ) != QMessageBox.Ok:
+            return
+        if enable:
+            self.chk_spatial_experiment.setChecked(True)
+        base = saved or {"text": apo.NEUTRAL_GRAPHIC_EQ, "preamp": 0.0}
+        fs = (self.measurement or {}).get("fs", 48000)
+        text, preamp = tuning.with_spatial_position(base["text"], base["preamp"], self._preview_stereo_position(), fs)
+        eq = {"text": text, "preamp": preamp}
+        if enable or eq != saved:
+            started = self._run_apply(enabled=True, auto=True, eq=eq, expected_eq=None if enable else saved)
+            if not started and not enable:
+                self._system_spatial_timer.start()
 
     def _recompute_pending(self):
         self._recompute(keep_playback=self._position_only_update)
@@ -3340,16 +3387,20 @@ class MainWindow(QMainWindow):
                         for name, offset in zip(("L", "R"), balance, strict=True)]
         scoped = any(balance) or any(filt.channel != "all" for filt in full)
         corr = dsp.mean_power_db(channel_corr) if scoped else channel_corr[0]
-        graphic = dsp.graphic_eq_text(centers, gains) if np.any(gains) or (not full and not any(balance)) else None
-        lines = tuning.apo_filter_lines(full, graphic)
-        if any(balance) or polarity != (1, 1) or any(delay_ms):
+        graphic = None
+        if np.any(gains):
+            graphic = dsp.graphic_eq_text(centers, gains)
+        elif not audition_filters and not any(trim_db):
+            graphic = apo.NEUTRAL_GRAPHIC_EQ
+        lines = tuning.apo_filter_lines(audition_filters, graphic)
+        if any(trim_db) or polarity != (1, 1) or any(delay_ms):
             if not lines or lines[0] != "Channel: all":
                 lines.insert(0, "Channel: all")
-            if any(balance) or polarity != (1, 1):
-                lines.insert(1, tuning.balance_apo_line(balance, polarity))
+            if any(trim_db) or polarity != (1, 1):
+                lines.insert(1, tuning.balance_apo_line(trim_db, polarity))
             lines.extend(tuning.delay_apo_lines(delay_ms))
-        text = "\n".join(lines)
-        preamp = tuning.required_preamp(centers, gains, full, fs)
+        base_preamp = tuning.required_preamp(centers, gains, audition_filters, fs)
+        text, preamp = tuning.with_spatial_position("\n".join(lines), base_preamp, (x, y), fs)
         self.current_eq = {
             "text": text,
             "preamp": preamp,
@@ -3854,9 +3905,11 @@ class MainWindow(QMainWindow):
         st = self._apo_state
         spec = self._sel_out_spec()
         stereo = not spec or spec.get("channels", 2) >= 2
-        self.chk_spatial_experiment.setEnabled(bool(spec and stereo) or self.chk_spatial_experiment.isChecked())
-        self.stereo_pad.setEnabled(bool(spec and stereo and self.chk_spatial_experiment.isChecked()))
-        self.btn_center_stereo.setEnabled(any(self.stereo_pad.position()))
+        spatial_editable = not self._measuring and self._restore_eq is None
+        spatial_checked = self.chk_spatial_experiment.isChecked()
+        self.chk_spatial_experiment.setEnabled(spatial_editable and (bool(spec and stereo) or spatial_checked))
+        self.stereo_pad.setEnabled(spatial_editable and bool(spec and stereo and spatial_checked))
+        self.btn_center_stereo.setEnabled(spatial_editable and any(self.stereo_pad.position()))
         installed = bool(st.get("installed"))
         attached = int(st.get("attached") or 0)
         enabled = bool(st.get("enabled"))
@@ -3932,10 +3985,18 @@ class MainWindow(QMainWindow):
         else:
             audition_hint = "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
         self.lbl_audition_hint.setText(audition_hint)
+        system_spatial = bool(spec and stereo and ready and mounted)
+        self.btn_spatial_system.setVisible(system_spatial and not enabled)
+        self.btn_spatial_system.setEnabled(available)
         if not spec or not stereo:
             spatial_hint = "请先选择立体声音箱。"
-        elif enabled:
-            spatial_hint = "在 A/B 试听页旁路系统 EQ 后，可播放 B 并实时拖动。"
+        elif system_spatial and enabled:
+            spatial_hint = ("播放音乐时拖动圆点，系统输出会实时跟随。关闭声像实验可恢复当前系统 EQ 的原声像。"
+                            if spatial_checked else "开启声像实验后，可实时调整系统播放的声像。")
+            if attached > 1:
+                spatial_hint += f" 当前配置影响 {attached} 个已挂载的输出。"
+        elif system_spatial:
+            spatial_hint = "点「启用系统实时声像」可边听其他播放器边拖动。系统 EQ 停用时可在完整方案 B 中试听。"
         else:
             spatial_hint = "在 A/B 页载入音频，播放 B 后可实时拖动。左右调整声像，上下模拟高度。"
         self.lbl_spatial_hint.setText(spatial_hint)
@@ -4196,7 +4257,7 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, "设置未完成", result.get("message", ""))
 
-    def _run_apply(self, enabled: bool, auto: bool = False, eq=None, *, restore_on_failure=False):
+    def _run_apply(self, enabled: bool, auto: bool = False, eq=None, *, restore_on_failure=False, expected_eq=None):
         eq = eq or self.current_eq or self._apo_state.get("eq")
         if eq is None:
             return False
@@ -4205,13 +4266,16 @@ class MainWindow(QMainWindow):
             return False
         if self.apply_worker is not None and self.apply_worker.isRunning():
             return False
-        self._stop_play()
+        live_spatial = expected_eq is not None
+        if not live_spatial:
+            self._stop_play()
         worker = ApplyWorker(
             eq["text"],
             eq["preamp"],
             enabled=enabled,
             reload=False,
             parent=self,
+            expected_eq=expected_eq,
         )
         self.apply_worker = worker
         self._eq_busy = True
@@ -4220,15 +4284,16 @@ class MainWindow(QMainWindow):
         self.btn_toggle.setEnabled(False)
         if not auto:
             self.statusBar().showMessage("正在更新 EQ 配置…")
-        worker.done.connect(lambda res: self._on_apply_done(res, auto, restore_on_failure))
+        worker.done.connect(lambda res: self._on_apply_done(res, auto, restore_on_failure, live_spatial=live_spatial))
         worker.start()
         return True
 
-    def _on_apply_done(self, result: dict, auto: bool, restore_on_failure=False):
+    def _on_apply_done(self, result: dict, auto: bool, restore_on_failure=False, *, live_spatial=False):
         self._eq_busy = False
         if restore_on_failure and result.get("ok"):
             self._restore_eq = None
-        apo.invalidate_cache()
+        if not live_spatial:
+            apo.invalidate_cache()
         self._update_apo_status()
         if result.get("ok") and self.verify_curve:
             saved = self._apo_state.get("eq")
@@ -4238,6 +4303,10 @@ class MainWindow(QMainWindow):
             ):
                 self._clear_verification()
                 self._refresh_apo_ui()
+        if live_spatial:
+            if not result.get("ok"):
+                self.statusBar().showMessage(str(result.get("message", "实时声像更新失败。")), 6000)
+            return
         if result.get("ok"):
             message = result.get("message", "已应用")
             self.statusBar().showMessage(message, 6000)
@@ -4347,6 +4416,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("正在结束测量并恢复 EQ，请稍后关闭窗口。")
             event.ignore()
             return
+        self._system_spatial_timer.stop()
         self._stop_rta()
         if self.measure_worker is not None and self.measure_worker.isRunning():
             self.measure_worker.cancel()

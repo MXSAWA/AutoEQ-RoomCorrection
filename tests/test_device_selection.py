@@ -1,10 +1,12 @@
 """验证精简列表、全部列表和重新启动之间保留用户选择的 MME 接口。"""
 import os
 import sys
+import tempfile
 import unittest
 import time
 import numpy as np
 from contextlib import ExitStack
+from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -949,6 +951,76 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertTrue(window.btn_play_b.isEnabled())
             self.assertGreater(np.interp(140, eq["f"], eq["corr"]), 1.4)
             self.assertAlmostEqual(np.interp(45, eq["f"], eq["corr"]), 0)
+
+    def test_system_spatial_drag_updates_saved_eq_and_bypass_restores_it(self):
+        devices = [{"name": "Test speaker", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 0}]
+        base = "\n".join(("Channel: all", tuning.balance_apo_line((-2, 0), (-1, 1)),
+                          "GraphicEQ: 20 -2; 20000 0", tuning.PeakFilter(120, -5, 2).apo_line(),
+                          *tuning.delay_apo_lines((0.25, 0))))
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(audio, "list_devices", return_value=(devices, [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, None)), \
+             patch.object(apo, "match_endpoint", return_value={"eapo": True}), \
+             patch.object(apo, "attached_devices", return_value=[("Test speaker", "test-guid")]), \
+             patch.object(apo, "apply_correction", wraps=apo.apply_correction) as apply:
+            root = Path(directory) / "config.txt"
+            root.write_text(apo.integration_block(), encoding="utf-8")
+            live = Path(apo.live_config_path(str(root)))
+            live.parent.mkdir()
+            live.write_text(apo.build_block(base, -2, False), encoding="utf-8")
+            with patch.object(apo, "find_apo_config", return_value=str(root)):
+                window = MainWindow(settings=MemorySettings())
+                try:
+                    def wait_for_write(count):
+                        deadline = time.monotonic() + 2
+                        while (apply.call_count < count or window._eq_busy) and time.monotonic() < deadline:
+                            QTest.qWait(10)
+                        self.assertFalse(window._eq_busy)
+                        self.assertEqual(apply.call_count, count)
+                        return apo.read_state()["eq"]
+
+                    window.btn_spatial_system.click()
+                    self.assertEqual(wait_for_write(1), {"text": base, "preamp": -2})
+                    self.assertTrue(window.chk_spatial_experiment.isChecked())
+                    self.assertIn("实时跟随", window.lbl_spatial_hint.text())
+                    window._manual_filters.append(tuning.PeakFilter(400, 3, 1))
+                    with patch.object(window, "_stop_play") as stop:
+                        for x in (30, 45, 70):
+                            window.stereo_pad.set_position(x, 50)
+                        eq = wait_for_write(2)
+                        stop.assert_not_called()
+                    self.assertEqual(tuning.split_spatial_position(eq["text"], eq["preamp"]), (base, -2, (70, 50)))
+                    self.assertEqual(tuning.parse_balance_db(eq["text"]), (-10.4, 0))
+                    self.assertEqual(tuning.parse_polarity(eq["text"]), (-1, 1))
+                    self.assertEqual(tuning.parse_delay_ms(eq["text"]), (0.25, 0))
+                    self.assertEqual(tuning.parse_filters(eq["text"]),
+                                     [tuning.PeakFilter(120, -5, 2), *tuning.elevation_filters(50)])
+                    self.assertTrue(apo.read_state()["enabled"])
+
+                    reopened = MainWindow(settings=MemorySettings())
+                    try:
+                        self.assertTrue(reopened.chk_spatial_experiment.isChecked())
+                        self.assertEqual(reopened.stereo_pad.position(), (70, 50))
+                        self.assertFalse(reopened._system_spatial_timer.isActive())
+                    finally:
+                        reopened.close()
+                    window.stereo_pad.set_position(-50, 0)
+                    eq = wait_for_write(3)
+                    self.assertEqual(tuning.parse_balance_db(eq["text"]), (-2, -6))
+                    self.assertEqual(tuning.parse_filters(eq["text"]), [tuning.PeakFilter(120, -5, 2)])
+
+                    window.chk_spatial_experiment.setChecked(False)
+                    self.assertEqual(wait_for_write(4), {"text": base, "preamp": -2})
+                    self.assertEqual(window.stereo_pad.position(), (-50, 0))
+                    window._bypass_audition_system_eq()
+                    wait_for_write(5)
+                    window.chk_spatial_experiment.setChecked(True)
+                    window.stereo_pad.set_position(-100, 0)
+                    QTest.qWait(170)
+                    self.assertEqual(apply.call_count, 5)
+                    self.assertFalse(apo.read_state()["enabled"])
+                finally:
+                    window.close()
 
     def test_dragging_stereo_position_updates_preview_without_stopping_playback(self):
         devices = [{"name": "Test speaker", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 0}]
