@@ -763,32 +763,18 @@ class MainWindow(QMainWindow):
         rta_layout.addWidget(self.plot_rta, 1)
         self.analysis_tabs.addTab(tab_rta, "实时频谱")
 
-        tab_ab = QWidget()
-        ab_layout = QVBoxLayout(tab_ab)
-        ab_layout.setContentsMargins(14, 10, 14, 10)
-        ab_layout.setSpacing(12)
-        navigation = QHBoxLayout()
-        back = QPushButton("返回工作台")
-        back.clicked.connect(lambda: self.tabs.setCurrentWidget(self.workbench_scroll))
-        self.btn_audition_spatial = QPushButton("调整声像")
-        self.btn_audition_spatial.clicked.connect(lambda: self._open_workbench_stage("spatial"))
-        self.btn_finish_audition = QPushButton("前往应用与复测")
-        self.btn_finish_audition.clicked.connect(self._finish_audition)
-        navigation.addWidget(back)
-        navigation.addWidget(self.btn_audition_spatial)
-        navigation.addStretch(1)
-        navigation.addWidget(self.btn_finish_audition)
-        ab_layout.addLayout(navigation)
+        audition_page = QWidget()
+        ab_layout = QVBoxLayout(audition_page)
+        ab_layout.setContentsMargins(0, 0, 0, 0)
+        ab_layout.setSpacing(9)
         player_card = QFrame()
         player_card.setObjectName("workspaceHero")
         player_card_layout = QVBoxLayout(player_card)
         player_card_layout.setContentsMargins(14, 12, 14, 12)
         player_card_layout.setSpacing(10)
-        player_content = QHBoxLayout()
         player_layout = QVBoxLayout()
         player_layout.setSpacing(10)
-        player_content.addLayout(player_layout, 1)
-        player_card_layout.addLayout(player_content, 1)
+        player_card_layout.addLayout(player_layout, 1)
         row = QHBoxLayout()
         self.btn_open_audio = QPushButton("打开音频文件")
         self.btn_open_audio.setObjectName("measureAction")
@@ -886,15 +872,14 @@ class MainWindow(QMainWindow):
         self.lbl_audition_hint.setObjectName("hint")
         self.lbl_audition_hint.setWordWrap(True)
         self.lbl_audition_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        footer = QHBoxLayout()
-        footer.addWidget(self.btn_audition_bypass_system)
-        footer.addWidget(self.lbl_audition_hint, 1)
-        ab_layout.insertLayout(1, footer)
-        audition_scroll = QScrollArea()
-        audition_scroll.setFrameShape(QFrame.NoFrame)
-        audition_scroll.setWidgetResizable(True)
-        audition_scroll.setWidget(tab_ab)
-        self.tabs.addTab(audition_scroll, "A/B 试听")
+        audition_status = QHBoxLayout()
+        audition_status.addWidget(self.lbl_audition_hint, 1)
+        audition_status.addWidget(self.btn_audition_bypass_system)
+        ab_layout.insertLayout(0, audition_status)
+        self.btn_finish_audition = QPushButton("前往应用与复测")
+        self.btn_finish_audition.setObjectName("primary")
+        self.btn_finish_audition.clicked.connect(lambda: self._open_workbench_stage("apply"))
+        ab_layout.addWidget(self.btn_finish_audition, 0, Qt.AlignRight)
 
         self.config_dialog = QDialog(self)
         self.config_dialog.setWindowTitle("Equalizer APO 配置")
@@ -937,12 +922,10 @@ class MainWindow(QMainWindow):
         self.update_panel.install_requested.connect(self._request_update_install)
         self.update_panel.worker_idle.connect(self._close_after_update_cancel)
         self._build_settings_dock(shell)
-        self._build_tuning_workspace(audition_scroll)
-        self._workspace_pages = (self.workbench_scroll, self.analysis_tabs, self.help_page)
-        for page in self._workspace_pages:
-            self.workspace_nav.addTab("工作台" if page is self.workbench_scroll else self.tabs.tabText(self.tabs.indexOf(page)))
-        self.workspace_nav.currentChanged.connect(self._select_workspace_tab)
-        self.workspace_nav.tabBarClicked.connect(self._select_workspace_tab)
+        self._build_tuning_workspace(audition_page)
+        for index in range(self.tabs.count()):
+            self.workspace_nav.addTab("工作台" if index == 0 else self.tabs.tabText(index))
+        self.workspace_nav.currentChanged.connect(self.tabs.setCurrentIndex)
         self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(self._update_workspace_context)
         self.analysis_tabs.currentChanged.connect(self._refresh_time_domain)
@@ -1070,15 +1053,10 @@ class MainWindow(QMainWindow):
             self.sidebar_buttons[key].setChecked(key == section)
         self.sidebar_scroll.verticalScrollBar().setValue(0)
 
-    def _select_workspace_tab(self, index):
-        if index >= 0:
-            self.tabs.setCurrentWidget(self._workspace_pages[index])
-
     def _update_workspace_context(self):
         page = self.tabs.currentWidget()
-        active = page if page in self._workspace_pages else self.workbench_scroll
         with QSignalBlocker(self.workspace_nav):
-            self.workspace_nav.setCurrentIndex(self._workspace_pages.index(active))
+            self.workspace_nav.setCurrentIndex(self.tabs.currentIndex())
         if page is self.workbench_scroll:
             self._show_sidebar(self._workbench_sidebar_section)
         elif page is not self.help_page:
@@ -1107,7 +1085,7 @@ class MainWindow(QMainWindow):
         self.analysis_tabs.setCurrentWidget(page)
         self.tabs.setCurrentWidget(self.analysis_tabs)
 
-    def _build_tuning_workspace(self, tab_ab):
+    def _build_tuning_workspace(self, audition_page):
         workbench = QWidget()
         workbench.setObjectName("workspaceBody")
         layout = QVBoxLayout(workbench)
@@ -1118,7 +1096,6 @@ class MainWindow(QMainWindow):
         self.workbench_scroll.setWidgetResizable(True)
         self.workbench_scroll.viewport().setProperty("workspacePage", True)
         self.workbench_scroll.setWidget(workbench)
-        self._audition_page = tab_ab
         self.workflow_steps = {}
         self.workflow_pages = {}
         heading = WorkspaceHeading()
@@ -1135,10 +1112,7 @@ class MainWindow(QMainWindow):
             button = QPushButton(name)
             button.setObjectName("workflowStep")
             button.setCheckable(True)
-            if stage == "audition":
-                button.clicked.connect(lambda: self.tabs.setCurrentWidget(self._audition_page))
-            else:
-                button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
+            button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
             self.workflow_steps[stage] = button
             steps.addWidget(button)
             if stage in ("measure", "plan", "audition"):
@@ -1146,7 +1120,7 @@ class MainWindow(QMainWindow):
                 rule.setObjectName("sectionRule")
                 rule.setFixedHeight(1)
                 steps.addWidget(rule, 1, Qt.AlignVCenter)
-        self.workflow_steps["spatial"].setToolTip("拖动控制板，调整试听 B 的声像位置")
+        self.workflow_steps["spatial"].setToolTip("调整系统播放和完整方案 B 的声像")
         heading_layout.addLayout(steps, 3)
         layout.addWidget(heading)
         heading_rule = QFrame()
@@ -1171,11 +1145,14 @@ class MainWindow(QMainWindow):
         next_row.addWidget(self.btn_work_next)
         layout.addWidget(next_card)
 
-        for stage in ("measure", "plan", "spatial", "apply"):
-            page = QWidget()
-            page_layout = QVBoxLayout(page)
-            page_layout.setContentsMargins(0, 0, 0, 0)
-            page_layout.setSpacing(9)
+        for stage in ("measure", "plan", "audition", "apply", "spatial"):
+            if stage == "audition":
+                page = audition_page
+            else:
+                page = QWidget()
+                page_layout = QVBoxLayout(page)
+                page_layout.setContentsMargins(0, 0, 0, 0)
+                page_layout.setSpacing(9)
             self.workflow_pages[stage] = page
             layout.addWidget(page, 1)
         measure_page = self.workflow_pages["measure"].layout()
@@ -1321,7 +1298,7 @@ class MainWindow(QMainWindow):
         self.btn_reset_room = QPushButton("关闭低频校正")
         self.btn_reset_room.clicked.connect(lambda: self.slider_strength.setValue(0))
         self.btn_open_audition = QPushButton("前往 A/B 试听")
-        self.btn_open_audition.clicked.connect(lambda: self.tabs.setCurrentWidget(self._audition_page))
+        self.btn_open_audition.clicked.connect(lambda: self._open_workbench_stage("audition"))
         self.btn_work_verify = QPushButton("复测已应用 EQ")
         self.btn_work_verify.clicked.connect(self._start_verify_measure)
         filter_layout.addWidget(ActionGrid((self.btn_try_room, self.btn_reset_room)))
@@ -1541,18 +1518,24 @@ class MainWindow(QMainWindow):
         self.btn_spatial_stop.setEnabled(False)
         self.btn_spatial_stop.clicked.connect(self._stop_play)
         source = QPushButton("前往 A/B 试听")
-        source.clicked.connect(lambda: self.tabs.setCurrentWidget(self._audition_page))
+        source.clicked.connect(lambda: self._open_workbench_stage("audition"))
         layout.addWidget(ActionGrid((self.btn_spatial_play, self.btn_spatial_stop, source)))
         return panel
 
     def _open_workbench_stage(self, stage):
+        finish_audition = (stage == "apply" and self.tabs.currentWidget() is self.workbench_scroll
+                           and self._workbench_stage == "audition")
+        if finish_audition:
+            if self._update_timer.isActive():
+                self._recompute_pending()
+            self._stop_play()
+            self._reviewed_preview = self._preview_review_key() if self._can_export() else None
         self._workbench_stage = stage
         self._workbench_sidebar_section = {"measure": "measure", "apply": "system"}.get(stage, "tuning")
         self.tabs.setCurrentWidget(self.workbench_scroll)
         self._show_sidebar(self._workbench_sidebar_section)
-        self.workbench_title.setText({"measure": "测点与实测响应", "plan": "主听位校正",
+        self.workbench_title.setText({"measure": "测点与实测响应", "plan": "校正方案", "audition": "A/B 试听",
                                       "apply": "应用与复测", "spatial": "声像实验"}[stage])
-        self.work_next_card.setVisible(stage not in ("plan", "spatial"))
         actions = self._plan_actions if stage == "plan" else self._work_next_home
         if actions.indexOf(self.btn_work_next) < 0:
             actions.insertWidget(0 if stage == "plan" else actions.count(), self.btn_work_next)
@@ -1562,29 +1545,37 @@ class MainWindow(QMainWindow):
             button.setChecked(name == stage)
         self._update_settings_dock()
         self.workbench_scroll.verticalScrollBar().setValue(0)
+        if finish_audition:
+            self._refresh_apo_ui()
+        else:
+            self._show_workflow_actions()
 
     def _run_next_work_action(self):
         if self._next_work_action is not None:
             stage, button = self._next_work_action
-            if stage != "audition":
-                self._open_workbench_stage(stage)
-            button.click()
+            self._open_workbench_stage(stage)
+            if button is not self.btn_open_audition:
+                button.click()
+
+    def _show_workflow_actions(self):
+        stage = self._workbench_stage
+        recommended = self._next_work_action[1] if self._next_work_action else None
+        apply_actions = (self.btn_apply, self.btn_work_verify, self.btn_work_verify_result, self.btn_work_system_settings)
+        show_card = stage == "measure" or (stage == "apply" and recommended is not None
+                                           and recommended not in apply_actions)
+        self.work_next_card.setVisible(show_card)
+        shortcut = recommended if show_card or stage == "plan" else None
+        for action in (self.btn_work_measure, self.btn_auto_tune, self.btn_open_audition, *apply_actions):
+            action.setVisible(action is not shortcut)
+        self.btn_work_add.setVisible(self.btn_work_add.isEnabled() and self.btn_work_add is not shortcut)
+        duplicate_status = stage == "apply" and show_card and self.lbl_work_next.text() == self.lbl_work_apply_status.text()
+        self.lbl_work_apply_status.setVisible(not duplicate_status)
 
     def _preview_review_key(self):
         if not self.current_eq or not self.current_eq.get("quality_ok", True):
             return None
         eq = self.current_eq
         return id(self.measurement), self._sel_out(), eq["text"], eq["preamp"]
-
-    def _finish_audition(self):
-        if self._update_timer.isActive():
-            self._recompute_pending()
-        if not self._can_export():
-            return
-        self._stop_play()
-        self._reviewed_preview = self._preview_review_key()
-        self._open_workbench_stage("apply")
-        self._refresh_apo_ui()
 
     def _sync_plot_frequency(self, target, bounds):
         if self._syncing_plot_x:
@@ -4138,8 +4129,6 @@ class MainWindow(QMainWindow):
         else:
             phase = "已有测量" if self.measurement else "待测量"
         self.lbl_plan_phase.setText(phase)
-        self.btn_finish_audition.setEnabled(available and self._can_export())
-        self.btn_finish_audition.setToolTip("" if self._can_export() else "取得有效的实际设备预览后可进入应用步骤。")
         self.btn_work_verify_result.setEnabled(bool(verify))
         self.btn_work_verify_result.setText("查看复测对照" if not verify or self._verification_matches_preview()
                                            else "查看上次复测")
@@ -4228,10 +4217,7 @@ class MainWindow(QMainWindow):
             self.btn_work_next.setText("前往 A/B 试听" if stage == "audition" else button.text())
         else:
             self.btn_work_next.setText("请稍候")
-        for action in (self.btn_work_measure, self.btn_auto_tune, self.btn_open_audition, self.btn_apply,
-                       self.btn_work_verify, self.btn_work_verify_result, self.btn_work_system_settings):
-            action.setVisible(action is not button)
-        self.btn_work_add.setVisible(self.btn_work_add.isEnabled() and button is not self.btn_work_add)
+        self._show_workflow_actions()
         self.btn_work_demo.setVisible(not self.measurement or selected.get("demo", False))
         for name, step in self.workflow_steps.items():
             recommended = self._next_work_action is not None and name == stage
