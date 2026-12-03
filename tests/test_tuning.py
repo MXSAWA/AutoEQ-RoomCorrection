@@ -99,65 +99,47 @@ class TestParametricCalibration(unittest.TestCase):
         self.assertTrue(restricted)
         self.assertTrue(all(p.frequency < 7000 for p in restricted))
 
-    def test_calibrated_single_point_spectral_tuning_is_broad_and_cut_only(self):
+    def test_single_point_full_range_fits_peaks_and_dips_without_calibration(self):
         f = self.f
-        peak = 5 * np.exp(-0.5 * (np.log2(f / 5500) / 0.44) ** 2)
-        dip = 10 * np.exp(-0.5 * (np.log2(f / 1700) / 0.08) ** 2)
-        args = (f, [peak - dip], np.zeros_like(f), 350, 20000, 48000)
-        self.assertFalse(tuning.fit_spectral_filters(*args, False, single_position=True, max_filters=2))
-        filters = tuning.fit_spectral_filters(*args, True, single_position=True, max_filters=2)
-        self.assertTrue(filters)
-        self.assertLessEqual(len(filters), 2)
-        self.assertTrue(all(-1.5 <= p.gain < 0 and p.q <= 1.65 for p in filters))
-        response = tuning.combined_response(f, filters, 48000)
-        self.assertLess(np.interp(5500, f, response), -0.7)
-        self.assertLessEqual(response.max(), 1e-7)
+        target = np.zeros_like(f)
 
-    def test_repeat_allows_calibrated_wide_treble_lift_without_filling_rolloff(self):
-        f = self.f
-        clean = np.zeros_like(f)
-        broad = -3.9 / (1 + (6400 / f) ** 8)
-        rolloff = -12 * np.maximum(np.log2(f / 6000), 0)
-        notch = -16 * np.exp(-0.5 * (np.log2(f / 9200) / 0.07) ** 2)
+        def bell(center, width):
+            return np.exp(-0.5 * (np.log2(f / center) / width) ** 2)
 
-        def bank(curve, *, repeated, calibrated=True, trusted=None):
-            return tuning.fit_spectral_filters(
-                f, [curve], clean, 350, 20000, 48000, calibrated,
-                single_position=True, repeated=repeated, max_filters=2, trusted=trusted,
-            )
-
-        self.assertEqual(bank(broad, repeated=False), [])
-        self.assertEqual(bank(broad, repeated=True, calibrated=False), [])
-        self.assertEqual(bank(broad, repeated=True, trusted=f < 5000), [])
-        self.assertEqual(bank(rolloff, repeated=True), [])
-        self.assertEqual(bank(notch, repeated=True), [])
-        filters = bank(broad, repeated=True)
-        self.assertTrue(filters)
-        self.assertTrue(all(p.frequency >= 5000 and 0 < p.gain <= 0.7 and p.q <= 1.65 for p in filters))
-        response = tuning.combined_response(f, filters, 48000)
-        hf = f >= 5000
-        self.assertLess(np.linalg.norm((broad + response)[hf]), 0.9 * np.linalg.norm(broad[hf]))
-        self.assertLessEqual(float(response.max()), 1.5)
-
-    def test_uncalibrated_single_stereo_matches_only_relative_treble(self):
-        f = self.f
-        common_mic_response = 8 * np.exp(-0.5 * (np.log2(f / 11000) / 0.5) ** 2)
-        mismatch = 3.4 / (1 + (6400 / f) ** 8)
-        args = (f, [common_mic_response], np.zeros_like(f), 350, 20000, 48000, False)
-        same = tuning.fit_spectral_filters(*args, [common_mic_response] * 2, single_position=True)
-        self.assertEqual(same, [])
-        left = common_mic_response + mismatch
-        filters = tuning.fit_spectral_filters(*args, [left, common_mic_response], single_position=True)
-        self.assertEqual(len(filters), 1)
-        self.assertEqual(filters[0].channel, "L")
-        self.assertGreaterEqual(filters[0].gain, -0.8)
-        self.assertLess(filters[0].gain, 0)
-        correction = tuning.combined_response(np.array([9500.0]), filters, 48000, "L")[0]
-        self.assertLess(correction, -0.3)
-        restricted = tuning.fit_spectral_filters(
-            *args, [left, common_mic_response], single_position=True, trusted=f < 5000,
+        error = -8 * bell(8800, 0.32) - 5 * bell(570, 0.21) + 9 * bell(4100, 0.22)
+        filters = tuning.fit_spectral_filters(
+            f, [error], target, 350, 20000, 48000, False, single_position=True, max_filters=12,
         )
-        self.assertEqual(restricted, [])
+        self.assertTrue(any(p.gain > 4 and 7500 <= p.frequency <= 10000 for p in filters))
+        self.assertTrue(any(p.gain < -5 and 3200 <= p.frequency <= 5100 for p in filters))
+        corrected = error + tuning.combined_response(f, filters, 48000)
+        band = f >= 350
+        self.assertLess(np.linalg.norm(corrected[band]), .4 * np.linalg.norm(error[band]))
+        self.assertTrue(all(p.channel == "all" for p in filters))
+
+        bass = -8 * bell(90, 0.25) + 10 * bell(200, 0.15)
+        low_filters = tuning.fit_listening_position(
+            f, [bass], target, 40, 350, 8, 48000, False, single_position=True,
+        )
+        low_eq = tuning.combined_response(np.array([90., 200.]), low_filters, 48000)
+        self.assertGreater(low_eq[0], 3)
+        self.assertLess(low_eq[1], -5)
+
+    def test_single_point_fits_each_measured_channel_and_respects_available_band(self):
+        f = self.f
+        target = np.zeros_like(f)
+        left = -9 * np.exp(-0.5 * (np.log2(f / 8800) / 0.30) ** 2)
+        right = 8 * np.exp(-0.5 * (np.log2(f / 12000) / 0.24) ** 2)
+        measured = [dsp.mean_power_db((left, right))]
+        args = (f, measured, target, 350, 20000, 48000, False, (left, right))
+        filters = tuning.fit_spectral_filters(*args, single_position=True)
+        self.assertTrue(any(p.channel == "L" and p.gain > 3 for p in filters))
+        self.assertTrue(any(p.channel == "R" and p.gain < -3 for p in filters))
+        for name, error in (("L", left), ("R", right)):
+            corrected = error + tuning.combined_response(f, filters, 48000, name)
+            self.assertLess(np.linalg.norm(corrected), .55 * np.linalg.norm(error))
+        restricted = tuning.fit_spectral_filters(*args, single_position=True, trusted=f < 6000)
+        self.assertTrue(all(p.frequency < 6000 for p in restricted))
 
     def test_repeatable_deep_treble_dip_gets_a_bounded_boost_on_the_affected_channel(self):
         f = self.f
@@ -177,11 +159,6 @@ class TestParametricCalibration(unittest.TestCase):
         self.assertLessEqual(response.max() + preamp, 1e-6)
         for filt in filters:
             np.testing.assert_array_less(np.abs(np.roots(filt.coefficients(fs)[3:])), 1)
-
-        single = tuning.fit_spectral_filters(f, [dip], target, 350, 20000, fs, True,
-                                             single_position=True, repeated=True)
-        self.assertTrue(single)
-        self.assertTrue(all(0 < p.gain <= 1.0 for p in single))
 
     def test_treble_boost_skips_deep_narrow_dips_and_missing_evidence(self):
         f = self.f
