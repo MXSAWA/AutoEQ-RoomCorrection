@@ -486,17 +486,54 @@ BASS_BANDS = ((40, 80), (80, 150), (150, 200))
 DEFAULT_TARGET_TILT = -0.5
 DEFAULT_TREBLE_START = 3000
 AUTO_BASS_OFFSET = 1.5
+HIGH_TREBLE_HZ = 5000
+
+
+def _fit_relative_treble(f, channel_checks, low, high, fs, trusted):
+    """Match broad left/right differences measured by the same uncalibrated mic."""
+    mid_low = max(low, 450)
+    if len(channel_checks) < 2 or mid_low >= 1400 or high < HIGH_TREBLE_HZ * 2 ** 0.85:
+        return []
+    mid = np.geomspace(mid_low, 1800, 48)
+    grid = np.geomspace(HIGH_TREBLE_HZ, high, 144)
+    if trusted is not None:
+        mid = mid[np.interp(mid, f, trusted) > 0.999]
+        usable = np.interp(grid, f, trusted) > 0.999
+    else:
+        usable = np.ones_like(grid, dtype=bool)
+    if len(mid) < 16 or usable.sum() < 24:
+        return []
+    difference = channel_checks[0] - channel_checks[1]
+    error = np.interp(grid, f, difference) - np.median(np.interp(mid, f, difference))
+    best, best_score = None, 0.05
+    for center in np.geomspace(grid[0] * 2 ** 0.35, high / 2 ** 0.43, 23):
+        core = np.abs(np.log2(grid / center)) <= 0.32
+        if not usable[core].all():
+            continue
+        direction = np.sign(np.median(error[core]))
+        supported = np.quantile(direction * error[core], 0.15)
+        if supported < 1.8:
+            continue
+        gain = -round(min(0.8, (supported - 1.0) * 0.4), 1)
+        filt = PeakFilter(round(float(center), 1), gain, 0.85, "L" if direction > 0 else "R")
+        residual = error + direction * filt.response(grid, fs)
+        if np.max(np.abs(residual[usable]) - np.abs(error[usable])) > 0.65:
+            continue
+        score = float(np.mean((error[usable] ** 2 - residual[usable] ** 2)))
+        if score > best_score:
+            best, best_score = filt, score
+    return [best] if best else []
 
 
 def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channel_checks=(), *,
-                         trusted=None, base_filters=(), max_filters=6, single_position=False):
+                         trusted=None, base_filters=(), max_filters=6, single_position=False, repeated=False):
     """Correct persistent tonal errors above the room-EQ range."""
     high = min(high, 20000, fs * 0.45, f[-1])
     low = max(low, f[0], 200)
     if len(positions) < (1 if single_position else 3) or high <= low * 1.35 or not max_filters:
         return []
     if single_position and not calibrated:
-        return []
+        return _fit_relative_treble(f, channel_checks, low, high, fs, trusted)
     grid = np.geomspace(low, high, 360)
     octave = np.log2(grid)
     usable = np.ones(len(grid), dtype=bool) if trusted is None else np.interp(grid, f, trusted) > 0.999
@@ -510,13 +547,16 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
     original = np.array([[np.interp(grid, f, curve - target) for curve in group] for group in groups])
     base = np.array([combined_response(grid, base_filters, fs, name) for name in names])
     errors = original + base[:, None, :]
+    widths = ((0.65, 0.38), (1, 0.30), (1.65, 0.21))
+    if not single_position:
+        widths += ((2.6, 0.14), (3.8, 0.11))
+    high_bins = usable & (grid >= HIGH_TREBLE_HZ)
+    weight_treble = high_bins.sum() >= 12
     candidates = []
     for index in range(0, len(grid), 5):
         center = grid[index]
         offset = octave - octave[index]
-        widths = ((0.65, 0.38), (1, 0.30), (1.65, 0.21))
-        if not single_position:
-            widths += ((2.6, 0.14), (3.8, 0.11))
+        in_treble = center >= HIGH_TREBLE_HZ
         for q, half_width in widths:
             if center < low * 2 ** (half_width / 2) or center > high / 2 ** half_width:
                 continue
@@ -525,7 +565,12 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                 continue
             values = errors[..., core]
             median = np.median(values, axis=-1)
-            cuts = np.maximum(0, np.quantile(values, 0.2, axis=-1).min(axis=1) - 0.55)
+            cut_evidence = np.quantile(values, 0.2, axis=-1)
+            supported = cut_evidence.min(axis=1)
+            if calibrated and in_treble and q <= 1.65 and cut_evidence.shape[1] > 1:
+                neighbors = np.sort(cut_evidence[:, 1:], axis=1)
+                supported = np.minimum(cut_evidence[:, 0], neighbors[:, neighbors.shape[1] // 2])
+            cuts = np.maximum(0, supported - 0.55)
             lifts = np.maximum(0, -np.quantile(values, 0.8, axis=-1).max(axis=1) - 0.7)
 
             shoulders_offset = max(half_width * 1.4, 0.36)
@@ -535,7 +580,6 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                              and usable[shoulder_bins].all())
             if single_position:
                 cuts = np.minimum(np.maximum(0, cuts - 0.6), 1.5)
-                lifts.fill(0)
             elif not calibrated:
                 # An uncalibrated microphone can support a local cut, but not a
                 # broad tonal judgment about the speaker or any automatic lift.
@@ -543,15 +587,25 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                     continue
                 prominent = (median - errors[..., shoulder_bins].max(axis=-1)).min(axis=1)
                 cuts = np.where(prominent >= 1.2, np.minimum(cuts, 1.0), 0)
-                lifts.fill(0)
             else:
                 cuts = np.minimum(cuts, 2.5)
-                if not shoulders_fit or q > 1.65:
-                    lifts.fill(0)
-                else:
-                    recovery = (errors[..., shoulder_bins].min(axis=-1) - median).min(axis=1)
-                    deep = values.min(axis=(1, 2)) < -7
-                    lifts = np.where((recovery >= 0.6) & ~deep, np.minimum(lifts, 1.0), 0)
+
+            if calibrated and q <= 1.65 and (not single_position or (repeated and in_treble)):
+                recovery = (errors[..., shoulder_bins].min(axis=-1) - median).min(axis=1)
+                recoverable = (recovery >= 0.6) & shoulders_fit
+                # Shelf-like deficits can persist to the measured edge, with
+                # no recovery on the right. Require a measured plateau before
+                # allowing a lift and keep the headroom limit below 1 dB.
+                tail = (offset >= 0.30) & (offset <= 0.55)
+                if in_treble and high >= center * 2 ** 0.55 and tail.any() and usable[tail].all():
+                    tail_level = np.median(errors[..., tail], axis=-1)
+                    plateau = ((np.abs(tail_level - median) < 1.25) & (tail_level < -0.7)
+                               & (median > -5.0)).all(axis=1)
+                    recoverable |= plateau
+                deep = values.min(axis=(1, 2)) < -7
+                lifts = np.where(recoverable & ~deep, np.minimum(lifts, 0.7 if single_position else 1.0), 0)
+            else:
+                lifts.fill(0)
 
             for name, mask in masks.items():
                 for cap in (-cuts[mask].min(), lifts[mask].min()):
@@ -569,7 +623,10 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
         # expensive to worsen. The main position carries most of the weight.
         error = np.minimum(np.maximum(np.abs(residual) - 0.4, 0), 8)
         excess = np.maximum(np.abs(residual) - np.maximum(np.abs(errors), 0.75), 0)
-        cost = np.mean((error ** 2 + 2 * excess ** 2)[..., usable], axis=-1)
+        penalties = error ** 2 + 2 * excess ** 2
+        cost = np.mean(penalties[..., usable], axis=-1)
+        if weight_treble:
+            cost = 0.70 * cost + 0.30 * np.mean(penalties[..., high_bins], axis=-1)
         return 0.75 * cost[:, 0] + 0.25 * np.mean(cost, axis=1)
 
     selected = []
@@ -578,6 +635,8 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
     max_cut = 2.0 if single_position else (4.0 if calibrated else 1.5)
     for _ in range(max_filters):
         best, improvement = None, 0.012
+        high_candidate, high_improvement = None, improvement
+        reserve_treble = len(selected) == max_filters - 1 and not any(p.frequency >= HIGH_TREBLE_HZ for p in selected)
         for filt, shape, mask in candidates:
             if any(abs(np.log2(filt.frequency / p.frequency)) < 1 / 6 and np.any(mask & masks[p.channel])
                    for p in selected):
@@ -589,8 +648,14 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                 continue
             after = score(corrected)
             difference = before - after
-            if np.all(difference[mask] > 0) and difference.sum() > improvement:
-                best, improvement = (filt, corrected, after), float(difference.sum())
+            if not np.all(difference[mask] > 0):
+                continue
+            benefit = float(difference.sum())
+            if benefit > improvement:
+                best, improvement = (filt, corrected, after), benefit
+            if reserve_treble and filt.frequency >= HIGH_TREBLE_HZ and benefit > high_improvement:
+                high_candidate, high_improvement = (filt, corrected, after), benefit
+        best = high_candidate or best
         if best is None:
             break
         filt, change, before = best

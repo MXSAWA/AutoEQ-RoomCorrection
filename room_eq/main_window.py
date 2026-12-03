@@ -668,9 +668,12 @@ class MainWindow(QMainWindow):
         navigation = QHBoxLayout()
         back = QPushButton("返回工作台")
         back.clicked.connect(lambda: self.tabs.setCurrentWidget(self.workbench_scroll))
+        self.btn_audition_spatial = QPushButton("调整声像")
+        self.btn_audition_spatial.clicked.connect(lambda: self._open_workbench_stage("spatial"))
         self.btn_finish_audition = QPushButton("前往应用与复测")
         self.btn_finish_audition.clicked.connect(self._finish_audition)
         navigation.addWidget(back)
+        navigation.addWidget(self.btn_audition_spatial)
         navigation.addStretch(1)
         navigation.addWidget(self.btn_finish_audition)
         ab_layout.addLayout(navigation)
@@ -726,40 +729,6 @@ class MainWindow(QMainWindow):
 
         self.audition_waveform = AuditionWaveform()
         player_layout.addWidget(self.audition_waveform, 1)
-        position_controls = QVBoxLayout()
-        self.chk_spatial_experiment = QCheckBox("声像实验")
-        self.chk_spatial_experiment.setToolTip("开启后可单独试听左右偏移和实验性高度感。")
-        position_controls.addWidget(self.chk_spatial_experiment)
-        position_box = QWidget()
-        position_panel = QVBoxLayout(position_box)
-        position_panel.setContentsMargins(0, 0, 0, 0)
-        position_panel.setSpacing(4)
-        position_title = QLabel("声像方向 · B 试听")
-        position_title.setObjectName("sectionTitle")
-        position_title.setToolTip("播放完整方案 B 后，拖动圆点即可实时试听。")
-        position_panel.addWidget(position_title)
-        self.stereo_pad = StereoPositionPad()
-        position_panel.addWidget(self.stereo_pad, 0, Qt.AlignHCenter)
-        self.lbl_stereo_position = QLabel("正前方 · 耳朵高度")
-        self.lbl_stereo_position.setAlignment(Qt.AlignCenter)
-        self.lbl_stereo_position.setObjectName("hint")
-        position_panel.addWidget(self.lbl_stereo_position)
-        self.btn_center_stereo = QPushButton("回到正前方")
-        self.btn_center_stereo.setEnabled(False)
-        self.btn_center_stereo.clicked.connect(lambda: self.stereo_pad.set_position(0, 0))
-        position_panel.addWidget(self.btn_center_stereo)
-        height_hint = QLabel("上下为实验性高度感")
-        height_hint.setObjectName("hint")
-        height_hint.setAlignment(Qt.AlignCenter)
-        height_hint.setToolTip("音箱摆位、听位和歌曲会影响高度感。建议先用 B 试听判断效果。")
-        position_panel.addWidget(height_hint)
-        position_controls.addWidget(position_box)
-        position_controls.addStretch(1)
-        player_content.addLayout(position_controls)
-        position_box.hide()
-        self.chk_spatial_experiment.toggled.connect(position_box.setVisible)
-        self.chk_spatial_experiment.toggled.connect(self._update_position_effect)
-        self.stereo_pad.positionChanged.connect(self._on_stereo_position_changed)
 
         row = QHBoxLayout()
         self.slider_pos = QSlider(Qt.Horizontal)
@@ -893,15 +862,19 @@ class MainWindow(QMainWindow):
         self._audition_page = tab_ab
         self.workflow_steps = {}
         self.workflow_pages = {}
-        for stage, name in (("measure", "测量"), ("plan", "生成方案"), ("audition", "A/B 试听"), ("apply", "应用与复测")):
+        steps = QHBoxLayout()
+        for stage, name in (("measure", "测量"), ("plan", "生成方案"), ("spatial", "声像实验"),
+                            ("audition", "A/B 试听"), ("apply", "应用与复测")):
             button = QPushButton(name)
             button.setObjectName("workflowStep")
             button.setCheckable(True)
             button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
             self.workflow_steps[stage] = button
-        layout.addWidget(ActionGrid(self.workflow_steps.values()))
+            steps.addWidget(button, 1)
+        layout.addLayout(steps)
 
         next_card = QFrame()
+        self.work_next_card = next_card
         next_card.setObjectName("workspaceHero")
         next_row = QHBoxLayout(next_card)
         next_row.setContentsMargins(12, 9, 12, 9)
@@ -916,7 +889,7 @@ class MainWindow(QMainWindow):
         next_row.addWidget(self.btn_work_next)
         layout.addWidget(next_card)
 
-        for stage in ("measure", "plan", "apply"):
+        for stage in ("measure", "plan", "spatial", "apply"):
             page = QWidget()
             page_layout = QVBoxLayout(page)
             page_layout.setContentsMargins(0, 0, 0, 0)
@@ -1056,6 +1029,9 @@ class MainWindow(QMainWindow):
         )))
         plan_page.addWidget(filters)
         plan_page.addStretch(1)
+        spatial_page = self.workflow_pages["spatial"].layout()
+        spatial_page.addWidget(self._build_spatial_controls())
+        spatial_page.addStretch(1)
 
         apply_box = self._group("系统应用")
         self.lbl_work_apply_status = QLabel()
@@ -1087,12 +1063,49 @@ class MainWindow(QMainWindow):
         self.tabs.insertTab(0, self.workbench_scroll, "调音工作台")
         self._open_workbench_stage("measure")
 
+    def _build_spatial_controls(self):
+        panel = self._group("声像方向")
+        layout = panel.layout()
+        self.chk_spatial_experiment = QCheckBox("启用声像实验")
+        self.chk_spatial_experiment.toggled.connect(self._update_position_effect)
+        layout.addWidget(self.chk_spatial_experiment)
+        self.stereo_pad = StereoPositionPad()
+        self.stereo_pad.positionChanged.connect(self._on_stereo_position_changed)
+        row = QHBoxLayout()
+        row.addWidget(self.stereo_pad, 0, Qt.AlignTop)
+        details = QVBoxLayout()
+        self.lbl_stereo_position = QLabel("正前方 · 耳朵高度")
+        self.lbl_stereo_position.setObjectName("sectionTitle")
+        self.lbl_stereo_position.setWordWrap(True)
+        details.addWidget(self.lbl_stereo_position)
+        self.lbl_spatial_hint = QLabel()
+        self.lbl_spatial_hint.setObjectName("hint")
+        self.lbl_spatial_hint.setWordWrap(True)
+        details.addWidget(self.lbl_spatial_hint)
+        self.btn_center_stereo = QPushButton("回到正前方")
+        self.btn_center_stereo.setEnabled(False)
+        self.btn_center_stereo.clicked.connect(lambda: self.stereo_pad.set_position(0, 0))
+        details.addWidget(self.btn_center_stereo)
+        details.addStretch(1)
+        row.addLayout(details, 1)
+        layout.addLayout(row)
+        self.btn_spatial_play = QPushButton("试听完整方案 B")
+        self.btn_spatial_play.clicked.connect(self.btn_play_b.click)
+        self.btn_spatial_stop = QPushButton("停止")
+        self.btn_spatial_stop.setEnabled(False)
+        self.btn_spatial_stop.clicked.connect(self._stop_play)
+        source = QPushButton("前往 A/B 试听")
+        source.clicked.connect(lambda: self.tabs.setCurrentWidget(self._audition_page))
+        layout.addWidget(ActionGrid((self.btn_spatial_play, self.btn_spatial_stop, source)))
+        return panel
+
     def _open_workbench_stage(self, stage):
         if stage == "audition":
             self.workflow_steps[stage].setChecked(False)
             self.tabs.setCurrentWidget(self._audition_page)
             return
         self.tabs.setCurrentWidget(self.workbench_scroll)
+        self.work_next_card.setVisible(stage != "spatial")
         for name, page in self.workflow_pages.items():
             page.setVisible(name == stage)
             self.workflow_steps[name].setChecked(name == stage)
@@ -1833,12 +1846,16 @@ class MainWindow(QMainWindow):
                             (base, self._smoothed_response(base, 12, filters, graphic, channel, balance)),
                             (after, self._smoothed_response(after, 12, channel=channel) + offset),
                         )
-                        errors = [np.sqrt(np.mean((np.interp(focus, point["f"], curve)
-                                                   - focus_reference - focus_target) ** 2))
-                                  for point, curve in responses]
-                        old, modeled, actual = errors
+                        errors = np.stack([np.interp(focus, point["f"], curve) - focus_reference - focus_target
+                                           for point, curve in responses])
+                        old, modeled, actual = np.sqrt(np.mean(errors ** 2, axis=1))
                         lines.append(f"主听位 {fit_low:g}–{fit_high:g} Hz · 原始 {old:.2f} / "
                                      f"预估 {modeled:.2f} / 实测 {actual:.2f} dB RMS")
+                        hf = focus >= tuning.HIGH_TREBLE_HZ
+                        if hf.sum() >= 12:
+                            old, modeled, actual = np.sqrt(np.mean(errors[:, hf] ** 2, axis=1))
+                            lines.append(f"高频 · 与目标偏差 · 原始 {old:.2f} / "
+                                         f"预估 {modeled:.2f} / 实测 {actual:.2f} dB RMS")
                 if any(balance) and stereo:
                     fs = base.get("fs", 48000)
                     left, right = (tuning.combined_response(grid, filters, fs, channel) for channel in channels)
@@ -1978,7 +1995,7 @@ class MainWindow(QMainWindow):
             high = min(high, self.mic_calibration["f"][-1])
         return low, high
 
-    def _measurement_evidence(self, f, *, single_position=False):
+    def _measurement_evidence(self, f, *, single_position=False, spectral=False):
         """Return usable frequency bins and a short report for the current measurement set."""
         points = self.measure_points or [self.measurement]
         if single_position:
@@ -1986,9 +2003,12 @@ class MainWindow(QMainWindow):
         low, high = self._measured_band()
         bins = (f >= low) & (f <= high)
         has_noise = any(point.get("snr") is not None for point in points)
-        trusted = np.ones_like(f, dtype=bool)
-        for point in points:
-            trusted &= tuning.trusted_bins(f, point.get("snr"), point.get("f0", 20), point.get("f1", 20000))
+        masks = np.array([tuning.trusted_bins(f, point.get("snr"), point.get("f0", 20), point.get("f1", 20000))
+                          for point in points])
+        trusted = masks.all(axis=0)
+        if spectral and len(points) >= 3:
+            treble = f >= tuning.HIGH_TREBLE_HZ
+            trusted[treble] = masks[0, treble] & (masks[1:, treble].sum(axis=0) >= len(points) // 2)
         report = []
         if has_noise and bins.any():
             bands = np.geomspace(max(20, low), high, 96)
@@ -2000,9 +2020,10 @@ class MainWindow(QMainWindow):
             base_db = np.atleast_2d(base.get("channel_db", base["raw_db"]))
             repeat_db = np.atleast_2d(repeat.get("channel_db", repeat["raw_db"]))
             changes = []
+            fraction = 3 if spectral else 12
             for original, repeated in zip(base_db, repeat_db, strict=True):
-                first = dsp.smooth_db(f, 10 ** (original / 20), 12)
-                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), 12)
+                first = dsp.smooth_db(f, 10 ** (original / 20), fraction)
+                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), fraction)
                 changes.append(dsp.normalize_log_db(f, first) -
                                dsp.normalize_log_db(f, np.interp(f, repeat["f"], second)))
             delta = np.max(np.abs(changes), axis=0)
@@ -2192,7 +2213,11 @@ class MainWindow(QMainWindow):
         if self._auto_plan is None:
             return "一键调音会检查整个有效测量频段。"
         if self._auto_plan.single_position and self.mic_calibration is None:
-            return "单点方案仅调整低频。导入麦克风校准文件后可启用中高频宽带削减。"
+            if not self._spectral_filters:
+                channels = self.measurement.get("channel_db", ())
+                if channels is None or len(channels) < 2:
+                    return "未校准时，分别扫左右声道可做高频匹配。整体音色需要麦克风校准文件。"
+                return "未找到可信的左右高频差异。整体音色需要麦克风校准文件。"
         if not self.measure_points:
             return "中高频校正需要实际测量。"
         if not self._spectral_filters:
@@ -2206,7 +2231,9 @@ class MainWindow(QMainWindow):
         for filt in active:
             frequency = f"{filt.frequency:.0f} Hz" if filt.frequency < 1000 else f"{filt.frequency / 1000:.2f} kHz"
             changes.append(f"{frequency} {filt.gain:+.1f} dB{labels[filt.channel]}")
-        mode = " · 未校准，仅削峰" if self.mic_calibration is None else ""
+        mode = ""
+        if self.mic_calibration is None:
+            mode = " · 左右高频匹配" if self._auto_plan.single_position else " · 未校准，仅削峰"
         return f"中高频校正 · {len(active)} 段{mode}\n" + " · ".join(changes)
 
     def _apply_bass_target_preset(self):
@@ -2264,6 +2291,8 @@ class MainWindow(QMainWindow):
         return self.stereo_pad.position() if self.chk_spatial_experiment.isChecked() else (0, 0)
 
     def _update_position_effect(self):
+        spec = self._sel_out_spec()
+        self.stereo_pad.setEnabled(bool(spec and spec.get("channels", 2) >= 2 and self.chk_spatial_experiment.isChecked()))
         if self.play_worker is not None and self.btn_play_b.isChecked():
             x, y = self._preview_stereo_position()
             gains = tuple(10 ** (db / 20) for db in tuning.stereo_balance_db(x))
@@ -2395,8 +2424,12 @@ class MainWindow(QMainWindow):
                     reason = ("按单点主听位测量生成的削峰。" if self._auto_plan.single_position
                               else "按主听位拟合的削峰。有相邻测点或主听位原位复测支持。")
                 if kind == "spectral":
-                    reason = ("单点方案。依据校准后的主听位频响生成的宽带削减。"
-                              if self._auto_plan.single_position else "主听位和邻近测点都支持这段中高频修正。")
+                    if self._auto_plan.single_position and self.mic_calibration is None:
+                        reason = "用同一麦克风测得的左右高频差异，做小幅宽带匹配。"
+                    elif self._auto_plan.single_position:
+                        reason = "依据校准后的主听位频响生成的宽带调整。"
+                    else:
+                        reason = "主听位和邻近测点都支持这段中高频修正。"
                 if manual:
                     reason = "手动滤波器，增益可独立编辑。"
                 checkbox = QTableWidgetItem()
@@ -2548,17 +2581,20 @@ class MainWindow(QMainWindow):
             room_filters = self._room_fit_cache[1]
         tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if self._auto_plan else measured_hi
         spectral = ()
+        spectral_trusted = trusted
         if self._auto_plan is not None and (single_position or len(positions) >= 3):
             # Keep the spectral bank stable when auditioning different strengths.
             spectral_key = (f_hi, tone_hi, tilt, bass, room_gain, *target_options.values(), tuple(room_filters))
             if self._spectral_fit_cache is None or self._spectral_fit_cache[0] != spectral_key:
+                spectral_trusted, _ = self._measurement_evidence(f, single_position=single_position, spectral=True)
                 spectral = tuning.fit_spectral_filters(
                     f, positions, target, f_hi, tone_hi, fs, calibrated, fit_channels,
-                    trusted=trusted, base_filters=room_filters,
+                    trusted=spectral_trusted, base_filters=room_filters,
                     max_filters=2 if single_position else 6, single_position=single_position,
+                    repeated=self._repeat_measurement is not None,
                 )
-                self._spectral_fit_cache = spectral_key, spectral
-            spectral = self._spectral_fit_cache[1]
+                self._spectral_fit_cache = spectral_key, spectral, spectral_trusted
+            _, spectral, spectral_trusted = self._spectral_fit_cache
         dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
         self._update_tuning_report(m, room_filters, dip, spectral=spectral)
         strength = self.slider_strength.value() / 100
@@ -2580,7 +2616,7 @@ class MainWindow(QMainWindow):
         )
         self.current_eq["target"] = target
         self.current_eq["room_gain"] = room_gain
-        self._show_main_fit(target, f_lo, tone_hi, trusted)
+        self._show_main_fit(target, f_lo, tone_hi, trusted, spectral_trusted)
         groups = tuning.stereo_groups(spatial, channel_checks)
         self._show_bass_report(f, groups or (spatial,), target, f_lo, usable_hi, trusted, evidence, fs)
         self._position_traces = [(f, db) for db in spatial] if not m.get("demo") else ()
@@ -2752,7 +2788,7 @@ class MainWindow(QMainWindow):
         self.lbl_bass_outcome.setToolTip("按固定频段报告对数频率平均变化。— 表示可用频点不足。数字前置增益另计。")
         self.lbl_bass_outcome.show()
 
-    def _show_main_fit(self, target, low, high, trusted):
+    def _show_main_fit(self, target, low, high, trusted, spectral_trusted):
         point = self.measurement
         high = min(high, point.get("fs", 48000) * 0.45)
         if self._auto_plan is None or not self.measure_points or high <= low:
@@ -2768,9 +2804,16 @@ class MainWindow(QMainWindow):
             grid = grid[np.interp(grid, f, trusted) > 0.999]
         if len(grid) < 8:
             return
-        desired = np.interp(grid, f, target) + self._response_reference(12)
+        reference = self._response_reference(12)
+        desired = np.interp(grid, f, target) + reference
+        treble_low = max(low, tuning.HIGH_TREBLE_HZ)
+        treble = np.geomspace(treble_low, high, 96) if high >= treble_low * 1.25 else np.array([])
+        if spectral_trusted is not None:
+            treble = treble[np.interp(treble, f, spectral_trusted) > 0.999]
+        treble_desired = np.interp(treble, f, target) + reference
         graphic = eq["centers"], eq["gains"]
         summary = [f"主听位预估 · {low:g}–{high:g} Hz · 与目标的偏差"]
+        treble_stats = []
         for channel in ("L", "R") if stereo else ("all",):
             original = self._smoothed_response(point, 12, channel=channel)
             predicted = self._smoothed_response(point, 12, eq["filters"], graphic, channel, eq["balance_db"])
@@ -2778,6 +2821,18 @@ class MainWindow(QMainWindow):
                              for curve in (original, predicted))
             label = {"L": "左声道", "R": "右声道", "all": "测量通道"}[channel]
             summary.append(f"{label} {before:.2f} → {after:.2f} dB RMS")
+            if len(treble) >= 16:
+                original_hf, predicted_hf = (np.interp(treble, f, curve) for curve in (original, predicted))
+                old, new = (np.sqrt(np.mean((curve - treble_desired) ** 2)) for curve in (original_hf, predicted_hf))
+                change = predicted_hf - original_hf
+                treble_stats.append(f"{label} {old:.2f} → {new:.2f} dB RMS · EQ {change.min():+.1f} 至 {change.max():+.1f} dB")
+        if treble_stats:
+            summary = [f"高频 · {treble[0] / 1000:g}–{treble[-1] / 1000:g} kHz · 完整方案", *treble_stats, *summary]
+            if (self.mic_calibration and self._auto_plan.single_position and self._repeat_measurement is None
+                    and not any(p.frequency >= tuning.HIGH_TREBLE_HZ for p in self._spectral_filters)):
+                summary.append("若高频整体偏暗，可做一次主听位原位复测，再生成单点方案。")
+        else:
+            summary.append("高频有效测量不足。检查扫频终点、校准范围和录音底噪。")
         self.lbl_tuning_diagnostics.setText(self.lbl_tuning_diagnostics.text() + "\n" + "\n".join(summary))
 
     def _display_eq(self, f, tone, band, quality_ok, filters=(), manual_filters=(), fs=48000, *, spectral_filters=()):
@@ -3086,6 +3141,8 @@ class MainWindow(QMainWindow):
         self.btn_play_a.setEnabled(False)
         self.btn_play_room.setEnabled(False)
         self.btn_play_b.setEnabled(False)
+        self.btn_spatial_play.setEnabled(False)
+        self.btn_spatial_stop.setEnabled(True)
         data = source["data"]
         if not stereo and data.ndim == 2:
             data = np.mean(data, axis=1)
@@ -3152,6 +3209,7 @@ class MainWindow(QMainWindow):
         worker.finished.connect(self._on_play_finished)
         self._enable_audition_modes()
         self.btn_stop.setEnabled(True)
+        self.btn_spatial_stop.setEnabled(True)
         self.btn_open_audio.setEnabled(False)
         self.play_timer.start()
         worker.start()
@@ -3190,6 +3248,7 @@ class MainWindow(QMainWindow):
         )
         self.btn_play_a.setEnabled(has_source)
         self.btn_play_b.setEnabled(can_play_b and (stereo or not stereo_only))
+        self.btn_spatial_play.setEnabled(self.btn_play_b.isEnabled() and self.chk_spatial_experiment.isChecked())
         self.btn_play_b.setToolTip("当前方案需要立体声输出。" if stereo_only and not stereo
                                    else "播放当前预览的完整 EQ 方案。")
         self.btn_play_room.setEnabled(has_source and eq.get("quality_ok", True)
@@ -3202,6 +3261,7 @@ class MainWindow(QMainWindow):
         self.btn_play_room.setChecked(False)
         self.btn_play_b.setChecked(False)
         self.btn_stop.setEnabled(False)
+        self.btn_spatial_stop.setEnabled(False)
         self.btn_open_audio.setEnabled(True)
 
     def _on_play_failed(self, message: str):
@@ -3292,8 +3352,8 @@ class MainWindow(QMainWindow):
         st = self._apo_state
         spec = self._sel_out_spec()
         stereo = not spec or spec.get("channels", 2) >= 2
-        self.chk_spatial_experiment.setEnabled(stereo or self.chk_spatial_experiment.isChecked())
-        self.stereo_pad.setEnabled(stereo)
+        self.chk_spatial_experiment.setEnabled(bool(spec and stereo) or self.chk_spatial_experiment.isChecked())
+        self.stereo_pad.setEnabled(bool(spec and stereo and self.chk_spatial_experiment.isChecked()))
         self.btn_center_stereo.setEnabled(any(self.stereo_pad.position()))
         installed = bool(st.get("installed"))
         attached = int(st.get("attached") or 0)
@@ -3353,6 +3413,13 @@ class MainWindow(QMainWindow):
         else:
             audition_hint = "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
         self.lbl_audition_hint.setText(audition_hint)
+        if not spec or not stereo:
+            spatial_hint = "请先选择立体声音箱。"
+        elif enabled:
+            spatial_hint = "在 A/B 试听页旁路系统 EQ 后，可播放 B 并实时拖动。"
+        else:
+            spatial_hint = "在 A/B 页载入音频，播放 B 后可实时拖动。左右调整声像，上下模拟高度。"
+        self.lbl_spatial_hint.setText(spatial_hint)
         self._enable_audition_modes()
         self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
         self.btn_check_level.setEnabled(self.btn_work_measure.isEnabled())

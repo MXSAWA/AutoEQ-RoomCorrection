@@ -113,6 +113,62 @@ class TestParametricCalibration(unittest.TestCase):
         self.assertLess(np.interp(5500, f, response), -0.7)
         self.assertLessEqual(response.max(), 1e-7)
 
+    def test_repeat_allows_calibrated_wide_treble_lift_without_filling_rolloff(self):
+        f = self.f
+        clean = np.zeros_like(f)
+        broad = -3.9 / (1 + (6400 / f) ** 8)
+        rolloff = -12 * np.maximum(np.log2(f / 6000), 0)
+        notch = -16 * np.exp(-0.5 * (np.log2(f / 9200) / 0.07) ** 2)
+
+        def bank(curve, *, repeated, calibrated=True, trusted=None):
+            return tuning.fit_spectral_filters(
+                f, [curve], clean, 350, 20000, 48000, calibrated,
+                single_position=True, repeated=repeated, max_filters=2, trusted=trusted,
+            )
+
+        self.assertEqual(bank(broad, repeated=False), [])
+        self.assertEqual(bank(broad, repeated=True, calibrated=False), [])
+        self.assertEqual(bank(broad, repeated=True, trusted=f < 5000), [])
+        self.assertEqual(bank(rolloff, repeated=True), [])
+        self.assertEqual(bank(notch, repeated=True), [])
+        filters = bank(broad, repeated=True)
+        self.assertTrue(filters)
+        self.assertTrue(all(p.frequency >= 5000 and 0 < p.gain <= 0.7 and p.q <= 1.65 for p in filters))
+        response = tuning.combined_response(f, filters, 48000)
+        hf = f >= 5000
+        self.assertLess(np.linalg.norm((broad + response)[hf]), 0.9 * np.linalg.norm(broad[hf]))
+        self.assertLessEqual(float(response.max()), 1.5)
+
+    def test_uncalibrated_single_stereo_matches_only_relative_treble(self):
+        f = self.f
+        common_mic_response = 8 * np.exp(-0.5 * (np.log2(f / 11000) / 0.5) ** 2)
+        mismatch = 3.4 / (1 + (6400 / f) ** 8)
+        args = (f, [common_mic_response], np.zeros_like(f), 350, 20000, 48000, False)
+        same = tuning.fit_spectral_filters(*args, [common_mic_response] * 2, single_position=True)
+        self.assertEqual(same, [])
+        left = common_mic_response + mismatch
+        filters = tuning.fit_spectral_filters(*args, [left, common_mic_response], single_position=True)
+        self.assertEqual(len(filters), 1)
+        self.assertEqual(filters[0].channel, "L")
+        self.assertGreaterEqual(filters[0].gain, -0.8)
+        self.assertLess(filters[0].gain, 0)
+        correction = tuning.combined_response(np.array([9500.0]), filters, 48000, "L")[0]
+        self.assertLess(correction, -0.3)
+        restricted = tuning.fit_spectral_filters(
+            *args, [left, common_mic_response], single_position=True, trusted=f < 5000,
+        )
+        self.assertEqual(restricted, [])
+
+    def test_treble_broad_cut_uses_main_and_corroborating_seat(self):
+        f = self.f
+        clean = np.zeros_like(f)
+        peak = 6 * np.exp(-0.5 * (np.log2(f / 9400) / 0.3) ** 2)
+        args = (f, [peak, peak * 0.8, clean], clean, 350, 20000, 48000, True)
+        bank = tuning.fit_spectral_filters(*args)
+        self.assertTrue(any(p.frequency >= 5000 and p.gain < 0 for p in bank))
+        unsupported = tuning.fit_spectral_filters(f, [peak, clean, clean], *args[2:])
+        self.assertEqual(unsupported, [])
+
     def test_spectral_filters_skip_reflections_deep_null_and_out_of_range_peaks(self):
         f = self.f
         natural = np.zeros_like(f)

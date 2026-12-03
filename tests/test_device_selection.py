@@ -701,6 +701,7 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIn("右声道 · 实测变化与当前 EQ 的预期相符", summary)
             self.assertIn("调整频段与目标的偏差", summary)
             self.assertEqual(summary.count("Hz · 原始 "), 2)
+            self.assertEqual(summary.count("高频 · 与目标偏差"), 2)
 
     def test_prediction_and_verification_keep_the_original_midrange_reference(self):
         from room_eq import dsp
@@ -846,12 +847,18 @@ class TestDeviceSelection(unittest.TestCase):
             self.app.processEvents()
             pad = window.stereo_pad
             self.assertFalse(pad.isVisible())
+            window.btn_audition_spatial.click()
+            self.assertIs(window.tabs.currentWidget(), window.workbench_scroll)
+            self.assertTrue(window.workflow_steps["spatial"].isChecked())
+            self.assertTrue(pad.isVisible())
+            self.assertFalse(pad.isEnabled())
             self.assertFalse(window.chk_spatial_experiment.isChecked())
             window.chk_spatial_experiment.setChecked(True)
-            self.assertTrue(pad.isVisible())
+            self.assertTrue(pad.isEnabled())
             self.assertEqual(pad.position(), (0, 0))
             self.assertEqual(pad.width(), pad.height())
             self.assertTrue(window.btn_play_b.isEnabled())
+            self.assertTrue(window.btn_spatial_play.isEnabled())
             center = pad.rect().center() + QPoint(1, 1)
             upper_right = QPoint(pad.width() - 23, 23)
             QTest.mousePress(pad, Qt.LeftButton, pos=center)
@@ -874,7 +881,7 @@ class TestDeviceSelection(unittest.TestCase):
                 window.chk_spatial_experiment.setChecked(False)
                 window._recompute_pending()
                 player.set_position_effect.assert_called_once_with((1.0, 1.0), 0)
-                self.assertFalse(pad.isVisible())
+                self.assertFalse(pad.isEnabled())
                 self.assertEqual(pad.position(), (100, 100))
                 self.assertFalse(window.current_eq["filters"])
                 self.assertNotIn("Copy:", window.current_eq["text"])
