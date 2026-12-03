@@ -487,6 +487,18 @@ DEFAULT_TARGET_TILT = -0.5
 DEFAULT_TREBLE_START = 3000
 AUTO_BASS_OFFSET = 1.5
 HIGH_TREBLE_HZ = 5000
+MAX_SPECTRAL_LIFT_DB = 1.5
+
+
+def _supported_treble_dip(errors, offset, usable):
+    """Require a broad deficit and reject a sharp null inside its floor."""
+    band = np.abs(offset) <= 1 / 3
+    if not usable[band].all():
+        return np.zeros(errors.shape[0], dtype=bool)
+    levels = errors[..., band]
+    floor, upper = np.quantile(levels, (0.25, 0.8), axis=-1)
+    minimum = levels.min(axis=-1)
+    return ((upper <= -2.5) & (minimum >= -12) & (minimum >= floor - 3)).all(axis=1)
 
 
 def _fit_relative_treble(f, channel_checks, low, high, fs, trusted):
@@ -593,6 +605,7 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
             if calibrated and q <= 1.65 and (not single_position or (repeated and in_treble)):
                 recovery = (errors[..., shoulder_bins].min(axis=-1) - median).min(axis=1)
                 recoverable = (recovery >= 0.6) & shoulders_fit
+                broad_treble = recoverable & _supported_treble_dip(errors, offset, usable) if in_treble else False
                 # Shelf-like deficits can persist to the measured edge, with
                 # no recovery on the right. Require a measured plateau before
                 # allowing a lift and keep the headroom limit below 1 dB.
@@ -603,7 +616,9 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                                & (median > -5.0)).all(axis=1)
                     recoverable |= plateau
                 deep = values.min(axis=(1, 2)) < -7
-                lifts = np.where(recoverable & ~deep, np.minimum(lifts, 0.7 if single_position else 1.0), 0)
+                limit = np.where(broad_treble, 1.0 if single_position else MAX_SPECTRAL_LIFT_DB,
+                                 0.7 if single_position else 1.0)
+                lifts = np.where(recoverable & (~deep | broad_treble), np.minimum(lifts, limit), 0)
             else:
                 lifts.fill(0)
 
@@ -642,7 +657,7 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
                    for p in selected):
                 continue
             corrected = change + shape
-            if corrected.min() < -max_cut or corrected.max() > 1.5:
+            if corrected.min() < -max_cut or corrected.max() > MAX_SPECTRAL_LIFT_DB:
                 continue
             if has_untrusted and np.max(np.abs(corrected[:, untrusted])) > 0.8:
                 continue

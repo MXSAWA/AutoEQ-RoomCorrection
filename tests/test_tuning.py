@@ -159,6 +159,49 @@ class TestParametricCalibration(unittest.TestCase):
         )
         self.assertEqual(restricted, [])
 
+    def test_repeatable_deep_treble_dip_gets_a_bounded_boost_on_the_affected_channel(self):
+        f = self.f
+        fs = 48000
+        target = np.zeros_like(f)
+        dip = -9 * np.exp(-0.5 * (np.log2(f / 8800) / 0.38) ** 2)
+        pairs = [(dip * scale, target) for scale in (1, 0.9, 1.08)]
+        positions = [dsp.mean_power_db(pair) for pair in pairs]
+        channels = [curve for pair in pairs for curve in pair]
+        filters = tuning.fit_spectral_filters(f, positions, target, 350, 20000, fs, True, channels)
+        self.assertTrue(filters)
+        self.assertTrue(all(p.channel == "L" and 0 < p.gain <= 1.5 and p.q <= 1.65 for p in filters))
+        response = tuning.combined_response(f, filters, fs, "L")
+        self.assertGreater(np.interp(8800, f, response), 1.2)
+        np.testing.assert_array_equal(tuning.combined_response(f, filters, fs, "R"), target)
+        preamp = tuning.required_preamp([20, 20000], [0, 0], filters, fs)
+        self.assertLessEqual(response.max() + preamp, 1e-6)
+        for filt in filters:
+            np.testing.assert_array_less(np.abs(np.roots(filt.coefficients(fs)[3:])), 1)
+
+        single = tuning.fit_spectral_filters(f, [dip], target, 350, 20000, fs, True,
+                                             single_position=True, repeated=True)
+        self.assertTrue(single)
+        self.assertTrue(all(0 < p.gain <= 1.0 for p in single))
+
+    def test_treble_boost_skips_deep_narrow_dips_and_missing_evidence(self):
+        f = self.f
+        target = np.zeros_like(f)
+        offset = np.log2(f / 8800)
+        wide = -9 * np.exp(-0.5 * (offset / 0.38) ** 2)
+        narrow = -14 * np.exp(-0.5 * (offset / 0.06) ** 2)
+        for positions, calibrated, trusted in (
+            ([narrow] * 3, True, None),
+            ([wide + narrow] * 3, True, None),
+            ([wide, wide, target], True, None),
+            ([wide] * 3, False, None),
+            ([wide] * 3, True, f < 6000),
+        ):
+            with self.subTest(calibrated=calibrated, limited_band=trusted is not None,
+                              center_depths=tuple(np.interp(8800, f, p) for p in positions)):
+                filters = tuning.fit_spectral_filters(f, positions, target, 350, 20000, 48000, calibrated,
+                                                      trusted=trusted)
+                self.assertFalse(any(p.gain > 0 for p in filters))
+
     def test_treble_broad_cut_uses_main_and_corroborating_seat(self):
         f = self.f
         clean = np.zeros_like(f)

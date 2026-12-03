@@ -2494,9 +2494,12 @@ class MainWindow(QMainWindow):
                 return "未找到可信的左右高频差异。整体音色需要麦克风校准文件。"
         if not self.measure_points:
             return "中高频校正需要实际测量。"
+        repeat_hint = ("\n要评估单点高频增益，请检查主听位重复性，再重新生成方案。"
+                       if self.mic_calibration is not None and self._auto_plan.single_position
+                       and self._repeat_measurement is None else "")
         if not self._spectral_filters:
             return ("中高频保留原声。未检测到可可靠校正的频段。" if self.mic_calibration
-                    else "中高频保留原声。导入麦克风校准文件可启用宽带修正。")
+                    else "中高频保留原声。导入麦克风校准文件可启用宽带修正。") + repeat_hint
         active = (self.current_eq or {}).get("spectral_filters", ())
         if not active:
             return "中高频自动校正已旁路。"
@@ -2508,7 +2511,7 @@ class MainWindow(QMainWindow):
         mode = ""
         if self.mic_calibration is None:
             mode = " · 左右高频匹配" if self._auto_plan.single_position else " · 未校准，仅削峰"
-        return f"中高频校正 · {len(active)} 段{mode}\n" + " · ".join(changes)
+        return f"中高频校正 · {len(active)} 段{mode}\n" + " · ".join(changes) + repeat_hint
 
     def _apply_bass_target_preset(self):
         offset = self.cb_bass_target.currentData()
