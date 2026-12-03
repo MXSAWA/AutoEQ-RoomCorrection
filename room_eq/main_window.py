@@ -2416,7 +2416,7 @@ class MainWindow(QMainWindow):
             high = min(high, self.mic_calibration["f"][-1])
         return low, high
 
-    def _measurement_evidence(self, f, *, single_position=False, spectral=False):
+    def _measurement_evidence(self, f, *, single_position=False):
         """Return usable frequency bins and a short report for the current measurement set."""
         points = self.measure_points or [self.measurement]
         if single_position:
@@ -2427,9 +2427,6 @@ class MainWindow(QMainWindow):
         masks = np.array([tuning.trusted_bins(f, point.get("snr"), point.get("f0", 20), point.get("f1", 20000))
                           for point in points])
         trusted = masks.all(axis=0)
-        if spectral and len(points) >= 3:
-            treble = f >= tuning.HIGH_TREBLE_HZ
-            trusted[treble] = masks[0, treble] & (masks[1:, treble].sum(axis=0) >= len(points) // 2)
         report = []
         if has_noise and bins.any():
             bands = np.geomspace(max(20, low), high, 96)
@@ -2441,10 +2438,9 @@ class MainWindow(QMainWindow):
             base_db = np.atleast_2d(base.get("channel_db", base["raw_db"]))
             repeat_db = np.atleast_2d(repeat.get("channel_db", repeat["raw_db"]))
             changes = []
-            fraction = 3 if spectral else 12
             for original, repeated in zip(base_db, repeat_db, strict=True):
-                first = dsp.smooth_db(f, 10 ** (original / 20), fraction)
-                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), fraction)
+                first = dsp.smooth_db(f, 10 ** (original / 20), 12)
+                second = dsp.smooth_db(repeat["f"], 10 ** (repeated / 20), 12)
                 changes.append(dsp.normalize_log_db(f, first) -
                                dsp.normalize_log_db(f, np.interp(f, repeat["f"], second)))
             delta = np.max(np.abs(changes), axis=0)
@@ -2519,7 +2515,7 @@ class MainWindow(QMainWindow):
         if single_position:
             message = "主听位全频方案已生成。可进入 A/B 试听。"
         elif len(self.measure_points) >= 3:
-            message = "全频方案已生成。可打开校正参数查看各频段调整，或进入 A/B 试听。"
+            message = "多点全频方案已生成。可查看各测点的预估变化，或进入 A/B 试听。"
         else:
             message = "演示方案已生成。"
         self.statusBar().showMessage(message, 6000)
@@ -2557,10 +2553,7 @@ class MainWindow(QMainWindow):
                 stack.enter_context(QSignalBlocker(control))
             self.cb_bass_target.setCurrentIndex(0)
             self.spin_high_limit.setMinimum(max(100, 2 * self._auto_plan.low_hz))
-            self.spin_maxboost.setMaximum(
-                tuning.MAIN_SEAT_ROOM_BOOST_DB if self._auto_plan.single_position
-                else tuning.room_boost_limit(self.mic_calibration is not None)
-            )
+            self.spin_maxboost.setMaximum(self._auto_plan.max_boost)
             for control, value in zip(controls, self._suggested_values(), strict=True):
                 if isinstance(control, QComboBox):
                     control.setCurrentIndex(control.findData(value))
@@ -2644,8 +2637,7 @@ class MainWindow(QMainWindow):
         if not self._spectral_filters:
             if self._auto_plan.single_position:
                 return "主听位的有效中高频范围内暂无值得修正的偏差。"
-            return ("中高频保留原声。未检测到可可靠校正的频段。" if self.mic_calibration
-                    else "中高频保留原声。导入麦克风校准文件可启用宽带修正。")
+            return "有效的中高频范围内，暂无多数测点共同支持的调整。"
         active = (self.current_eq or {}).get("spectral_filters", ())
         if not active:
             return "中高频自动校正已旁路。"
@@ -2654,8 +2646,7 @@ class MainWindow(QMainWindow):
         for filt in active:
             frequency = f"{filt.frequency:.0f} Hz" if filt.frequency < 1000 else f"{filt.frequency / 1000:.2f} kHz"
             changes.append(f"{frequency} {filt.gain:+.1f} dB{labels[filt.channel]}")
-        mode = " · 未校准，仅削峰" if not self._auto_plan.single_position and self.mic_calibration is None else ""
-        return f"中高频校正 · {len(active)} 段{mode}\n" + " · ".join(changes)
+        return f"中高频校正 · {len(active)} 段\n" + " · ".join(changes)
 
     def _apply_bass_target_preset(self):
         offset = self.cb_bass_target.currentData()
@@ -2842,12 +2833,9 @@ class MainWindow(QMainWindow):
                 active = filt not in (self._disabled_manual_filters if manual else self._disabled_room_filters)
                 reason = ("多点均有宽带不足，给予小幅补偿。" if filt.gain > 0
                           else "多点均有明显峰值，给予局部衰减。")
-                if self._auto_plan is not None and self._auto_plan.single_position:
-                    reason = "按主听位频响与目标的偏差拟合。"
-                elif kind == "spectral":
-                    reason = "主听位和邻近测点支持这段中高频修正。"
-                elif self._auto_plan is not None and filt.gain < 0:
-                    reason = "按主听位拟合的削峰。有相邻测点或主听位原位复测支持。"
+                if self._auto_plan is not None:
+                    reason = ("按主听位频响与目标的偏差拟合。" if self._auto_plan.single_position
+                              else "降低多数测点在对应声道上的目标偏差。")
                 if manual:
                     reason = "手动滤波器，增益可独立编辑。"
                 checkbox = QTableWidgetItem()
@@ -2880,6 +2868,9 @@ class MainWindow(QMainWindow):
             lines.append(f"单点全频方案 · {len(filters)} 段低频滤波，仅依据主听位。")
         elif count < 3:
             lines.append("可按主听位生成单点方案，也可继续补测。")
+        elif self._auto_plan is not None:
+            cuts = sum(filt.gain < 0 for filt in filters)
+            lines.append(f"区域全频方案 · 低频削峰 {cuts} 段、补谷 {len(filters) - cuts} 段。")
         elif filters:
             cuts = sum(filt.gain < 0 and filt.channel == "all" for filt in filters)
             side = sum(filt.channel != "all" for filt in filters)
@@ -2898,7 +2889,7 @@ class MainWindow(QMainWindow):
         if measurement.get("channel_peaks"):
             peak_levels = ["{:.1f}".format(20 * np.log10(max(peak, 1e-9))) for peak in measurement["channel_peaks"]]
             lines.append("录音峰值 " + " / ".join(peak_levels) + " dBFS。")
-        if dip:
+        if dip and self._auto_plan is None:
             frequency, depth = dip
             lines.append(f"主听位 {frequency:.0f} Hz 附近有约 {depth:.0f} dB 局部凹陷。建议先小幅移动音箱或座位并重测。")
         self.lbl_tuning_diagnostics.setText(" ".join(lines))
@@ -2909,8 +2900,9 @@ class MainWindow(QMainWindow):
         self._expire_auto_plan()
         delay_ms, trim_db, polarity = self._channel_alignment()
         single_position = bool(self._auto_plan and self._auto_plan.single_position)
+        regional = self._auto_plan is not None and not single_position and len(self.measure_points) >= 3
         with QSignalBlocker(self.spin_maxboost):
-            self.spin_maxboost.setMaximum(tuning.MAIN_SEAT_ROOM_BOOST_DB if single_position
+            self.spin_maxboost.setMaximum(self._auto_plan.max_boost if self._auto_plan is not None and self.measure_points
                                          else tuning.room_boost_limit(self.mic_calibration is not None))
         if not keep_playback:
             player = self.play_worker
@@ -3000,26 +2992,24 @@ class MainWindow(QMainWindow):
                     f, positions, target, f_lo, f_hi, max_cut, fs, calibrated, fit_channels,
                     max_boost=max_boost, max_filters=max_filters, trusted=trusted,
                     repeated=self._repeat_measurement is not None,
-                    single_position=single_position,
+                    single_position=single_position, regional=regional,
                 )
                 self._room_fit_cache = (settings, room_filters)
             room_filters = self._room_fit_cache[1]
         tone_hi = min(measured_hi, self._auto_plan.tone_high_hz) if self._auto_plan else measured_hi
         spectral = ()
-        spectral_trusted = trusted
-        if self._auto_plan is not None and (single_position or len(positions) >= 3):
+        if single_position or regional:
             # Keep the spectral bank stable when auditioning different strengths.
             spectral_key = (f_hi, tone_hi, tilt, bass, room_gain, trim_db, *target_options.values(), tuple(room_filters))
             if self._spectral_fit_cache is None or self._spectral_fit_cache[0] != spectral_key:
-                spectral_trusted, _ = self._measurement_evidence(f, single_position=single_position, spectral=True)
                 spectral = tuning.fit_spectral_filters(
                     f, positions, target, f_hi, tone_hi, fs, calibrated, fit_channels,
-                    trusted=spectral_trusted, base_filters=room_filters,
-                    max_filters=tuning.MAIN_SEAT_SPECTRAL_FILTERS if single_position else 6,
-                    single_position=single_position,
+                    trusted=trusted, base_filters=room_filters,
+                    max_filters=tuning.REGION_SPECTRAL_FILTERS if regional else tuning.MAIN_SEAT_SPECTRAL_FILTERS,
+                    single_position=single_position, regional=regional,
                 )
-                self._spectral_fit_cache = spectral_key, spectral, spectral_trusted
-            _, spectral, spectral_trusted = self._spectral_fit_cache
+                self._spectral_fit_cache = spectral_key, spectral
+            spectral = self._spectral_fit_cache[1]
         dip = tuning.strongest_dip(f, primary, f_lo, f_hi)
         self._update_tuning_report(m, room_filters, dip, spectral=spectral)
         strength = self.slider_strength.value() / 100
@@ -3041,7 +3031,7 @@ class MainWindow(QMainWindow):
         )
         self.current_eq["target"] = target
         self.current_eq["room_gain"] = room_gain
-        self._show_main_fit(target, f_lo, tone_hi, trusted, spectral_trusted)
+        self._show_seat_fit(target, f_lo, tone_hi, trusted)
         report_positions = fit_spatial if single_position else spatial
         report_channels = fit_channels if single_position else channel_checks
         groups = tuning.stereo_groups(report_positions, report_channels)
@@ -3258,14 +3248,15 @@ class MainWindow(QMainWindow):
         self.lbl_bass_outcome.setToolTip("按固定频段报告对数频率平均变化。— 表示可用频点不足。数字前置增益另计。")
         self.lbl_bass_outcome.show()
 
-    def _show_main_fit(self, target, low, high, trusted, spectral_trusted):
+    def _show_seat_fit(self, target, low, high, trusted):
         point = self.measurement
         high = min(high, point.get("fs", 48000) * 0.45)
         if self._auto_plan is None or not self.measure_points or high <= low:
             return
         f = point["f"]
-        data = point.get("channel_db")
-        stereo = data is not None and len(data) == 2
+        regional = not self._auto_plan.single_position
+        points = self.measure_points if regional else [point]
+        stereo = all(seat.get("channel_db") is not None and len(seat["channel_db"]) == 2 for seat in points)
         eq = self.current_eq
         if not stereo and (any(eq["balance_db"]) or any(p.channel != "all" for p in eq["filters"])):
             return
@@ -3274,40 +3265,57 @@ class MainWindow(QMainWindow):
             grid = grid[np.interp(grid, f, trusted) > 0.999]
         if len(grid) < 8:
             return
-        reference = self._response_reference(12)
-        desired = np.interp(grid, f, target) + reference
+        desired = np.interp(grid, f, target)
         treble_low = max(low, tuning.HIGH_TREBLE_HZ)
         treble = np.geomspace(treble_low, high, 96) if high >= treble_low * 1.25 else np.array([])
-        if spectral_trusted is not None:
-            treble = treble[np.interp(treble, f, spectral_trusted) > 0.999]
-        treble_desired = np.interp(treble, f, target) + reference
+        if trusted is not None:
+            treble = treble[np.interp(treble, f, trusted) > 0.999]
+        treble_desired = np.interp(treble, f, target)
         graphic = eq["centers"], eq["gains"]
-        summary = [f"主听位预估 · {low:g}–{high:g} Hz · 与目标的偏差"]
+        scope = "听音区域" if regional else "主听位"
+        summary = [f"{scope}预估 · {low:g}–{high:g} Hz · 与目标的偏差"]
         treble_stats = []
+        treble_details = []
         treble_limits = []
         measurements = []
-        for channel in ("L", "R") if stereo else ("all",):
-            original = self._smoothed_response(point, 12, channel=channel)
-            predicted = self._smoothed_response(point, 12, eq["filters"], graphic, channel, eq["balance_db"])
-            before, after = (np.sqrt(np.mean((np.interp(grid, f, curve) - desired) ** 2))
-                             for curve in (original, predicted))
-            label = {"L": "左声道", "R": "右声道", "all": "测量通道"}[channel]
-            measurements.append((label, f"{before:.2f} → {after:.2f}"))
-            summary.append(f"{label} {before:.2f} → {after:.2f} dB RMS")
-            if len(treble) >= 16:
-                original_hf, predicted_hf = (np.interp(treble, f, curve) for curve in (original, predicted))
-                old, new = (np.sqrt(np.mean((curve - treble_desired) ** 2)) for curve in (original_hf, predicted_hf))
-                change = predicted_hf - original_hf
-                treble_limits.extend((float(change.min()), float(change.max())))
-                treble_stats.append(f"{label} {old:.2f} → {new:.2f} dB RMS · EQ {change.min():+.1f} 至 {change.max():+.1f} dB")
+        channels = ("L", "R") if stereo else ("all",)
+        for index, seat in enumerate(points):
+            seat_f = seat["f"]
+            reference = dsp.log_level_reference(seat_f, self._smoothed_response(seat, 12))
+            position = MEASUREMENT_POINTS[index][0]
+            for channel in channels:
+                original = self._smoothed_response(seat, 12, channel=channel) - reference
+                predicted = self._smoothed_response(seat, 12, eq["filters"], graphic, channel, eq["balance_db"]) - reference
+                errors = tuple(np.sqrt(np.mean((np.interp(grid, seat_f, curve) - desired) ** 2))
+                               for curve in (original, predicted))
+                channel_label = {"L": "左声道", "R": "右声道", "all": "测量通道"}[channel]
+                label = f"{position} {channel_label}" if regional and stereo else position if regional else channel_label
+                measurements.append((label, errors))
+                summary.append(f"{label} {errors[0]:.2f} → {errors[1]:.2f} dB RMS")
+                if len(treble) >= 16:
+                    original_hf, predicted_hf = (np.interp(treble, seat_f, curve) for curve in (original, predicted))
+                    hf_error = [np.mean((curve - treble_desired) ** 2) for curve in (original_hf, predicted_hf)]
+                    treble_stats.append(hf_error)
+                    change = predicted_hf - original_hf
+                    treble_limits.extend((float(change.min()), float(change.max())))
+                    if not regional:
+                        old, new = np.sqrt(hf_error)
+                        treble_details.append(f"{label} {old:.2f} → {new:.2f} dB RMS · EQ {change.min():+.1f} 至 {change.max():+.1f} dB")
         if treble_stats:
-            summary = [f"高频 · {treble[0] / 1000:g}–{treble[-1] / 1000:g} kHz · 完整方案", *treble_stats, *summary]
+            band = f"高频 {treble[0] / 1000:g}–{treble[-1] / 1000:g} kHz"
+            if regional:
+                old, new = np.sqrt(np.mean(treble_stats, axis=0))
+                summary.append(f"{band} · {old:.2f} → {new:.2f} dB RMS")
+            else:
+                summary.extend((band, *treble_details))
         else:
             summary.append("高频有效测量不足。检查扫频终点、校准范围和录音底噪。")
-        if len({values for _, values in measurements}) == 1:
-            metrics = f"目标偏差　{measurements[0][1]} dB RMS"
+        if regional or len({values for _, values in measurements}) == 1:
+            old, new = np.sqrt(np.mean(np.square([values for _, values in measurements]), axis=0))
+            label = "区域目标偏差" if regional else "目标偏差"
+            metrics = f"{label}　{old:.2f} → {new:.2f} dB RMS"
         else:
-            metrics = "目标偏差（dB RMS）\n" + "\n".join(f"{label}　{values}" for label, values in measurements)
+            metrics = "目标偏差（dB RMS）\n" + "\n".join(f"{label}　{old:.2f} → {new:.2f}" for label, (old, new) in measurements)
         if treble_limits:
             metrics += f"\n高频 EQ　{min(treble_limits):+.1f} 至 {max(treble_limits):+.1f} dB"
         self.lbl_plan_metrics.setText(metrics)
@@ -3979,7 +3987,7 @@ class MainWindow(QMainWindow):
                 room_text = "演示目标"
             elif plan.room_strength:
                 high = min(plan.high_hz, plan.tone_high_hz)
-                room_text = f"主听位拟合 {plan.low_hz}–{high:g} Hz，滤波增益 {plan.room_strength}%"
+                room_text = f"低频校正 {plan.low_hz}–{high:g} Hz，滤波增益 {plan.room_strength}%"
             else:
                 room_text = "建议保留当前低频"
             auto_text = (
@@ -3990,14 +3998,14 @@ class MainWindow(QMainWindow):
             )
         self.lbl_auto_plan.setText(auto_text)
         single_plan = self._auto_plan is not None and self._auto_plan.single_position
-        note = "本方案针对主听位。"
+        note = "本方案针对主听位。" if single_plan else f"本方案按 {completed} 个测点等权拟合听音区域。"
         delay_ms = (self.current_eq or {}).get("delay_ms", (0, 0))
         if any(delay_ms):
             note += f" 延迟 左 {delay_ms[0]:.2f} ms · 右 {delay_ms[1]:.2f} ms。"
         if self.mic_calibration is None:
             note += " 麦克风未校准，测量会包含麦克风自身的频响。"
         self.lbl_single_fit_note.setText(note)
-        self.lbl_single_fit_note.setVisible(single_plan)
+        self.lbl_single_fit_note.setVisible(self._auto_plan is not None and completed > 0)
         self.btn_work_demo.setText("退出演示" if demo_loaded else "加载演示")
         self.btn_work_demo.setEnabled(available and (not self.measurement or demo_loaded))
         self.btn_work_demo.setToolTip("已有实测数据，测量结果在本次运行中保留。" if self.measurement and not demo_loaded

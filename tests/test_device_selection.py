@@ -640,14 +640,15 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.spin_treble_start.value(), 3000)
             self.assertIn("3 kHz 起降", window.lbl_auto_plan.text())
             self.assertEqual(window.spin_tone_high.value(), 0)
-            self.assertFalse(window.spin_spectral_strength.isEnabled())
-            self.assertIn("中高频保留原声", window.lbl_auto_plan.text())
+            self.assertEqual(window.spin_maxboost.value(), 4)
+            self.assertIn("3 个测点等权", window.lbl_single_fit_note.text())
+            self.assertIn("麦克风未校准", window.lbl_single_fit_note.text())
+            self.assertIn("区域目标偏差", window.lbl_plan_metrics.text())
             self.assertEqual(window.slider_strength.value(), window._auto_plan.room_strength)
             self.assertGreater(window.slider_strength.value(), 0)
             self.assertLess(np.interp(110, f, window.current_eq["corr"]), -2)
-            self.assertGreater(np.interp(50, f, window.current_eq["corr"]), -1)
             self.assertLessEqual(np.max(window.current_eq["gains"]), 0)
-            self.assertEqual(window.current_eq["preamp"], 0)
+            self.assertLessEqual(window.current_eq["preamp"], 0)
             self.assertIn("正在预览智能建议", window.lbl_sidebar_plan.text())
             self.assertIn("非峰值低频", window.lbl_bass_outcome.text())
             self.assertFalse(window.btn_advanced.isChecked())
@@ -715,31 +716,30 @@ class TestDeviceSelection(unittest.TestCase):
             window._recompute()
             window.btn_auto_tune.click()
 
-            (boost,) = window.current_eq["filters"]
-            self.assertGreater(boost.gain, 0)
-            self.assertIn(boost.apo_line(), window.current_eq["text"])
-            self.assertLessEqual(window.current_eq["preamp"], -boost.gain)
-            self.assertGreater(np.interp(153, f, window.current_eq["corr"]), 0.8)
-            self.assertIn("宽带不足", window.room_filter_table.item(0, 2).toolTip())
+            boosts = [filt for filt in window.current_eq["room_filters"] if filt.gain > 0]
+            self.assertTrue(boosts)
+            for boost in boosts:
+                self.assertIn(boost.apo_line(), window.current_eq["text"])
+            self.assertLessEqual(window.current_eq["preamp"], -np.max(window.current_eq["corr"]))
+            self.assertGreater(np.interp(153, f, window.current_eq["corr"]), 2)
+            self.assertIn("多数测点", window.room_filter_table.item(0, 2).toolTip())
 
             window.spin_maxboost.setValue(0)
             window._update_timer.stop()
             window._recompute()
-            self.assertEqual(window.current_eq["filters"], [])
-            self.assertEqual(window.current_eq["preamp"], 0)
+            self.assertFalse(any(filt.gain > 0 for filt in window.current_eq["room_filters"]))
 
             window.spin_maxboost.setValue(1)
             window._update_timer.stop()
             window._recompute()
-            (limited_boost,) = window.current_eq["filters"]
-            self.assertGreater(limited_boost.gain, 0)
-            self.assertLessEqual(limited_boost.gain, 1)
+            limited = window.current_eq["room_filters"]
+            self.assertTrue(any(filt.gain > 0 for filt in limited))
+            self.assertTrue(all(filt.gain <= 1 for filt in limited))
 
             window.room_filter_table.item(0, 0).setCheckState(Qt.Unchecked)
             window._update_timer.stop()
             window._recompute()
-            self.assertEqual(window.current_eq["filters"], [])
-            self.assertEqual(window.current_eq["preamp"], 0)
+            self.assertNotIn(limited[0], window.current_eq["room_filters"])
 
     def test_repeated_main_position_preserves_other_points_and_masks_unstable_peak(self):
         with patch.object(audio, "list_devices", return_value=([], [])), \
@@ -762,7 +762,8 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIn("主听位重复差", window.lbl_bass_outcome.text())
             self.assertIsNone(window._auto_plan)
             window.btn_auto_tune.click()
-            self.assertEqual(window.current_eq["filters"], [])
+            self.assertGreater(np.interp(110, f, window.current_eq["corr"]), -1.5)
+            self.assertFalse(any(90 <= filt.frequency <= 130 for filt in window.current_eq["room_filters"]))
 
     def test_stereo_auto_lock_manual_and_verification_use_same_channel_routing(self):
         from room_eq import dsp, tuning
@@ -790,10 +791,14 @@ class TestDeviceSelection(unittest.TestCase):
             np.testing.assert_allclose(window.current_eq["target"], original_target)
             self.assertIn("4.7 kHz 起降", window.lbl_auto_plan.text())
             self.assertTrue(window.current_eq["room_filters"])
-            self.assertTrue(all(filt.channel == "L" for filt in window.current_eq["room_filters"]))
-            self.assertEqual(np.interp(110, f, window.current_eq["channel_corr"][1]), 0)
+            self.assertTrue(any(filt.channel == "L" and filt.gain < -3 for filt in window.current_eq["room_filters"]))
+            eq_at_peak = [np.interp(110, f, curve) for curve in window.current_eq["channel_corr"]]
+            self.assertLess(eq_at_peak[0], -5)
+            self.assertGreater(eq_at_peak[1] - eq_at_peak[0], 5)
             self.assertIn("80–150 Hz", window.lbl_bass_outcome.text())
-            self.assertIn("主听位预估", window.lbl_tuning_diagnostics.text())
+            self.assertIn("听音区域预估", window.lbl_tuning_diagnostics.text())
+            self.assertIn("左侧测点 左声道", window.lbl_tuning_diagnostics.text())
+            self.assertIn("右侧测点 右声道", window.lbl_tuning_diagnostics.text())
             self.assertIn("左声道", window.lbl_tuning_diagnostics.text())
             self.assertIn("右声道", window.lbl_tuning_diagnostics.text())
             manual = tuning.PeakFilter(2200, -2, 1, "R")
@@ -802,7 +807,8 @@ class TestDeviceSelection(unittest.TestCase):
             eq = window.current_eq
             self.assertNotIn(manual, eq["room_filters"])
             self.assertIn(manual, tuning.parse_filters(eq["text"]))
-            synthetic_after = [original + eq["channel_corr"][index] for index, original in enumerate((left, right))]
+            synthetic_after = [original + eq["channel_corr"][index] + eq["preamp"]
+                               for index, original in enumerate((left, right))]
             window.verify_curve = dict(point, raw_db=dsp.mean_power_db(synthetic_after), channel_db=synthetic_after)
             with patch.object(QMessageBox, "information") as message:
                 window._report_verification(eq)

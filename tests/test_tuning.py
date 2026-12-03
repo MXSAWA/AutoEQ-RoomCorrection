@@ -141,6 +141,38 @@ class TestParametricCalibration(unittest.TestCase):
         restricted = tuning.fit_spectral_filters(*args, single_position=True, trusted=f < 6000)
         self.assertTrue(all(p.frequency < 6000 for p in restricted))
 
+    def test_regional_filters_improve_each_seat_without_boosting_a_local_notch(self):
+        f = self.f
+        target = np.zeros_like(f)
+
+        def bell(center, width):
+            return np.exp(-0.5 * (np.log2(f / center) / width) ** 2)
+
+        left = 8 * bell(115, 0.18) - 8 * bell(8800, 0.34)
+        right = -6 * bell(170, 0.39) + 8 * bell(4100, 0.31)
+        local_notch = 12 * bell(1600, 0.08)
+        pairs = [(left * (1 + shift), right * (1 - shift)) for shift in (0, -0.13, 0.1)]
+        pairs[0] = (left - local_notch, right)
+        positions = [dsp.mean_power_db(pair) for pair in pairs]
+        channels = [trace for pair in pairs for trace in pair]
+        plan = tuning.plan_auto_tune(f, positions, 20, 20000, 48000, channel_checks=channels)
+        self.assertEqual(plan.max_boost, 4)
+        room = tuning.fit_listening_position(f, positions, target, 30, 350, plan.max_cut, 48000, False, channels,
+                                             regional=True, max_filters=plan.max_filters)
+        high = tuning.fit_spectral_filters(f, positions, target, 350, 20000, 48000, False, channels, regional=True,
+                                           max_filters=tuning.REGION_SPECTRAL_FILTERS, base_filters=room)
+        eq = np.stack([tuning.combined_response(f, room + high, 48000, channel) for channel in ("L", "R")])
+        self.assertLess(np.interp(115, f, eq[0]), -5)
+        self.assertGreater(np.interp(170, f, eq[1]), 3)
+        self.assertGreater(np.interp(8800, f, eq[0]), 4)
+        self.assertLess(np.interp(4100, f, eq[1]), -5)
+        self.assertLess(abs(np.interp(1600, f, eq[0])), 0.8)
+        self.assertTrue(all(-8 <= band.gain <= 4 for band in room))
+        self.assertTrue(all(-9 <= band.gain <= 5 for band in high))
+        before = np.sqrt(np.mean(np.square(pairs), axis=(1, 2)))
+        after = np.sqrt(np.mean(np.square(np.array(pairs) + eq), axis=(1, 2)))
+        self.assertTrue(np.all(after < before * 0.6))
+
     def test_repeatable_deep_treble_dip_gets_a_bounded_boost_on_the_affected_channel(self):
         f = self.f
         fs = 48000

@@ -14,6 +14,12 @@ MAIN_SEAT_ROOM_FILTERS = 6
 MAIN_SEAT_SPECTRAL_CUT_DB = 10.0
 MAIN_SEAT_SPECTRAL_BOOST_DB = 6.0
 MAIN_SEAT_SPECTRAL_FILTERS = 12
+REGION_ROOM_CUT_DB = 8.0
+REGION_ROOM_BOOST_DB = 4.0
+REGION_ROOM_FILTERS = 6
+REGION_SPECTRAL_CUT_DB = 9.0
+REGION_SPECTRAL_BOOST_DB = 5.0
+REGION_SPECTRAL_FILTERS = 10
 
 
 def usable_sweep_bands(snr, low, high):
@@ -354,10 +360,10 @@ def fit_auto_room_filters(f, positions, target, low, high, max_cut, fs, calibrat
     return sorted([*cuts, best], key=lambda filt: filt.frequency) if best else cuts
 
 
-def _fit_main_seat(f, positions, target, low, high, fs, channel_checks, *,
-                   max_cut, max_boost, max_filters, trusted, base_filters=()):
-    """Fit signed PEQ to the main seat on a log grid, using the measured channels."""
-    if len(f) == 0 or len(positions) == 0 or not max_filters or not (max_cut or max_boost):
+def _fit_seats(f, positions, target, low, high, fs, channel_checks, *,
+               max_cut, max_boost, max_filters, trusted, base_filters=(), regional=False):
+    """Fit signed PEQ to one seat or equally weighted seats on a log grid."""
+    if len(f) == 0 or len(positions) < (3 if regional else 1) or not max_filters or not (max_cut or max_boost):
         return []
     low = max(low, 20, f[0])
     high = min(high, 20000, fs * 0.45, f[-1])
@@ -370,11 +376,14 @@ def _fit_main_seat(f, positions, target, low, high, fs, channel_checks, *,
     untrusted = ~usable
     has_untrusted = untrusted.any()
 
-    stereo = len(channel_checks) >= 2
+    if regional:
+        groups = stereo_groups(positions, channel_checks) or (positions,)
+    else:
+        groups = tuple((curve,) for curve in channel_checks[:2]) if len(channel_checks) >= 2 else (positions[:1],)
+    stereo = len(groups) == 2
     names = ("L", "R") if stereo else ("all",)
-    traces = channel_checks[:2] if stereo else positions[:1]
     base = np.array([combined_response(grid, base_filters, fs, name) for name in names])
-    errors = np.array([np.interp(grid, f, trace - target) for trace in traces]) + base
+    errors = np.array([[np.interp(grid, f, trace - target) for trace in group] for group in groups]) + base[:, None, :]
     scopes = [("all", np.ones(len(names), dtype=bool))]
     if stereo:
         scopes.extend((("L", np.array([True, False])), ("R", np.array([False, True]))))
@@ -393,28 +402,39 @@ def _fit_main_seat(f, positions, target, low, high, fs, channel_checks, *,
     basis = np.array([PeakFilter(center, 1, q).response(grid[usable], fs) for center, q in shapes])
     weights = np.where(grid[usable] >= HIGH_TREBLE_HZ, 1.6, 1.0)
     norm = (basis ** 2) @ weights
+    boost_limit = np.where(np.tile(qs, len(centers)) <= 3.2, max_boost, 0) if regional else max_boost
+    majority = errors.shape[1] // 2 + 1
+    # A shared correction can trade a little performance at one seat for a larger
+    # improvement elsewhere. Bound the accumulated cost of that trade at each seat.
+    seat_limit = (np.sqrt(np.average(errors[..., usable] ** 2, weights=weights, axis=-1)) + 0.75) ** 2
     selected = []
     response = np.zeros_like(base)
     blocked = np.zeros((len(names), len(shapes)), dtype=bool)
     for _ in range(max_filters):
-        residual = (errors + response)[:, usable]
-        projection = -np.einsum("cf,kf->ck", residual * weights, basis)
+        residual = (errors + response[:, None, :])[..., usable]
+        projection = -np.einsum("cpf,kf->cpk", residual * weights, basis)
         best = None
         best_score = 0.012
         for name, mask in scopes:
             coefficients = projection[mask]
-            gain = np.round(np.clip(coefficients.mean(axis=0) / norm, -max_cut, max_boost), 1)
+            gain = np.round(np.clip(coefficients.mean(axis=(0, 1)) / norm, -max_cut, boost_limit), 1)
             scope_base = base[mask]
             lower = min(-max_cut - 3.0, scope_base.min())
             upper = max(max_boost + 1.0, scope_base.max())
             # Rank candidates with the linear approximation, then score the exact RBJ response.
-            estimate = (gain * (2 * coefficients - gain * norm)).min(axis=0)
+            estimate = np.full(len(shapes), -np.inf)
+            fractions = (1.0, 0.6)
+            for fraction in fractions if regional else fractions[:1]:
+                trial = gain * fraction
+                benefit = trial * (2 * coefficients - trial * norm)
+                supported = ((benefit > 0).sum(axis=1) >= majority).all(axis=0)
+                estimate[supported] = np.maximum(estimate[supported], benefit.mean(axis=1).min(axis=0)[supported])
             estimate[blocked[mask].any(axis=0)] = -np.inf
             for index in np.argsort(estimate)[-10:][::-1]:
                 if estimate[index] <= 0:
                     break
                 center, q = shapes[index]
-                for fraction in (1.0, 0.6):
+                for fraction in fractions:
                     filt = PeakFilter(center, round(float(gain[index]) * fraction, 1), q, name)
                     shape = filt.response(grid, fs)
                     corrected = response[mask] + shape
@@ -423,8 +443,14 @@ def _fit_main_seat(f, positions, target, low, high, fs, channel_checks, *,
                         continue
                     if has_untrusted and np.max(np.abs(corrected[:, untrusted])) > 1.5:
                         continue
-                    remaining = errors[mask][:, usable] + corrected[:, usable]
-                    score = np.mean((residual[mask] ** 2 - remaining ** 2) * weights, axis=1)
+                    remaining = errors[mask][..., usable] + corrected[:, None, usable]
+                    remaining_cost = remaining ** 2
+                    if regional and np.any(np.average(remaining_cost, weights=weights, axis=-1) > seat_limit[mask]):
+                        continue
+                    benefit = np.mean((residual[mask] ** 2 - remaining_cost) * weights, axis=-1)
+                    if not np.all((benefit > 0).sum(axis=1) >= majority):
+                        continue
+                    score = benefit.mean(axis=1)
                     if np.all(score > 0) and score.sum() > best_score:
                         best = filt, index, mask, corrected
                         best_score = float(score.sum())
@@ -438,12 +464,14 @@ def _fit_main_seat(f, positions, target, low, high, fs, channel_checks, *,
 
 
 def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=(), *,
-                           max_boost=None, max_filters=6, trusted=None, repeated=False, single_position=False):
+                           max_boost=None, max_filters=6, trusted=None, repeated=False, single_position=False,
+                           regional=False):
     """Fit the main seat per channel. Nearby seats and repeats qualify peaks."""
-    if single_position:
-        return _fit_main_seat(f, positions, target, low, high, fs, channel_checks, max_cut=max_cut,
-                              max_boost=MAIN_SEAT_ROOM_BOOST_DB if max_boost is None else max_boost,
-                              max_filters=max_filters, trusted=trusted)
+    if single_position or regional:
+        default_boost = REGION_ROOM_BOOST_DB if regional else MAIN_SEAT_ROOM_BOOST_DB
+        return _fit_seats(f, positions, target, low, high, fs, channel_checks, max_cut=max_cut,
+                          max_boost=default_boost if max_boost is None else max_boost,
+                          max_filters=max_filters, trusted=trusted, regional=regional)
     from scipy.optimize import least_squares
     from scipy.signal import find_peaks
 
@@ -627,12 +655,13 @@ def _supported_treble_dip(errors, offset, usable):
 
 
 def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channel_checks=(), *,
-                         trusted=None, base_filters=(), max_filters=6, single_position=False):
+                         trusted=None, base_filters=(), max_filters=6, single_position=False, regional=False):
     """Correct persistent tonal errors above the room-EQ range."""
-    if single_position:
-        return _fit_main_seat(f, positions, target, low, high, fs, channel_checks,
-                              max_cut=MAIN_SEAT_SPECTRAL_CUT_DB, max_boost=MAIN_SEAT_SPECTRAL_BOOST_DB,
-                              max_filters=max_filters, trusted=trusted, base_filters=base_filters)
+    if single_position or regional:
+        return _fit_seats(f, positions, target, low, high, fs, channel_checks,
+                          max_cut=REGION_SPECTRAL_CUT_DB if regional else MAIN_SEAT_SPECTRAL_CUT_DB,
+                          max_boost=REGION_SPECTRAL_BOOST_DB if regional else MAIN_SEAT_SPECTRAL_BOOST_DB,
+                          max_filters=max_filters, trusted=trusted, base_filters=base_filters, regional=regional)
     high = min(high, 20000, fs * 0.45, f[-1])
     low = max(low, f[0], 200)
     if len(positions) < 3 or high <= low * 1.35 or not max_filters:
@@ -766,7 +795,7 @@ def fit_spectral_filters(f, positions, target, low, high, fs, calibrated, channe
 
 def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=False, channel_checks=(), trusted=None,
                    target_shape=None, room_gain=None, repeated=False, single_position=False):
-    """Derive a descending target and conservative adjustments from measured responses."""
+    """Derive a descending target and PEQ settings from measured responses."""
     _, supported, upper = dsp.spatial_room_response(responses)
     high = int(min(measured_high, 20000, fs * 0.45, f[-1]))
     floor = min(200, max(20, measured_low))
@@ -809,20 +838,15 @@ def plan_auto_tune(f, responses, measured_low, measured_high, fs, calibrated=Fal
     target = dsp.room_target_db(f, supported, tilt, bass, search_low, bass_fc=bass_fc,
                                 treble_start_hz=treble_start, trusted=trusted, room_gain=room_gain)
 
-    groups = stereo_groups(responses, channel_checks)
-    main = np.max([group[0] for group in groups], axis=0) if groups else responses[0]
-    excess = band_values(main - target, search_low, search_high)
-    max_cut = round(float(np.clip(np.quantile(excess, 0.97), 3.5, 8)), 1) if len(excess) else 3.5
-    if single_position:
-        max_cut = MAIN_SEAT_ROOM_CUT_DB
-    max_filters = MAIN_SEAT_ROOM_FILTERS if single_position else 6
+    regional = not single_position and len(responses) >= 3
+    max_cut = REGION_ROOM_CUT_DB if regional else MAIN_SEAT_ROOM_CUT_DB if single_position else 3.5
+    max_filters = REGION_ROOM_FILTERS if regional else MAIN_SEAT_ROOM_FILTERS
+    max_boost = REGION_ROOM_BOOST_DB if regional else MAIN_SEAT_ROOM_BOOST_DB if single_position else 0
     filters = fit_listening_position(f, responses, target, search_low, search_high, max_cut, fs, calibrated,
                                      channel_checks, max_filters=max_filters, trusted=trusted, repeated=repeated,
-                                     single_position=single_position)
-    boost = next((p for p in filters if p.gain > 0), None)
+                                     max_boost=max_boost, single_position=single_position, regional=regional)
     strength = 100 if filters else 0
 
-    max_boost = MAIN_SEAT_ROOM_BOOST_DB if single_position else room_boost_limit(calibrated) if boost else 0
     return AutoTunePlan(low, control_high, tilt, bass, max_cut, strength, high,
                         max_boost, bass_fc, treble_start,
                         max_filters, single_position=single_position)
