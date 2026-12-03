@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, Signal, QVariantAnimation
+from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout, QLabel,
     QMenu, QSizePolicy, QStyle, QStyleOptionSpinBox, QWidget,
@@ -87,11 +87,17 @@ class StereoPositionPad(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._position = (0, 0)
-        self.setFixedSize(144, 144)
+        self._dragging = False
+        self._highlight = 0.0
+        self._feedback = QVariantAnimation(self)
+        self._feedback.setDuration(150)
+        self._feedback.setEasingCurve(QEasingCurve.OutCubic)
+        self._feedback.valueChanged.connect(self._set_highlight)
+        self.setFixedSize(208, 208)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setAccessibleName("声像方向控制板")
         self.setToolTip("拖动圆点或按方向键。横向调整左右，纵向模拟高度感。Home 键回到中心。")
-        self.setCursor(Qt.CrossCursor)
+        self.setCursor(Qt.OpenHandCursor)
 
     def position(self):
         return self._position
@@ -111,9 +117,36 @@ class StereoPositionPad(QWidget):
         point = event.position() - grid.center()
         self.set_position(round(200 * point.x() / grid.width()), round(-200 * point.y() / grid.height()))
 
+    def _set_highlight(self, value):
+        self._highlight = value
+        self.update()
+
+    def _animate_feedback(self):
+        level = 0.0
+        if self.isEnabled():
+            level = 1.0 if self._dragging else 0.55 if self.underMouse() or self.hasFocus() else 0.0
+        self._feedback.stop()
+        self._feedback.setStartValue(self._highlight)
+        self._feedback.setEndValue(level)
+        self._feedback.start()
+        self.update()
+
+    def event(self, event):
+        handled = super().event(event)
+        kind = event.type()
+        if kind in (QEvent.EnabledChange, QEvent.UngrabMouse) and (not self.isEnabled() or kind == QEvent.UngrabMouse):
+            self._dragging = False
+            self.setCursor(Qt.OpenHandCursor)
+        if kind in (QEvent.Enter, QEvent.Leave, QEvent.FocusIn, QEvent.FocusOut, QEvent.EnabledChange, QEvent.UngrabMouse):
+            self._animate_feedback()
+        return handled
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.setFocus(Qt.MouseFocusReason)
+            self._dragging = True
+            self.setCursor(Qt.ClosedHandCursor)
+            self._animate_feedback()
             self._move_to(event)
             event.accept()
         else:
@@ -129,6 +162,9 @@ class StereoPositionPad(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton:
             self._move_to(event)
+            self._dragging = False
+            self.setCursor(Qt.OpenHandCursor)
+            self._animate_feedback()
             event.accept()
         else:
             super().mouseReleaseEvent(event)
@@ -147,36 +183,91 @@ class StereoPositionPad(QWidget):
             return
         event.accept()
 
+    @staticmethod
+    def _draw_glow(painter, center, radius, color):
+        clear = QColor(color)
+        clear.setAlpha(0)
+        gradient = QRadialGradient(center, radius)
+        gradient.setColorAt(0, color)
+        gradient.setColorAt(1, clear)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QBrush(gradient))
+        painter.drawEllipse(center, radius, radius)
+
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.setPen(QPen(QColor("#5499aa" if self.hasFocus() else "#2d435b"), 1))
-        painter.setBrush(QColor(COLORS["bg"]))
-        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 7, 7)
+        enabled = self.isEnabled()
+        highlight = self._highlight if enabled else 0
+        frame = QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
+        edge = QLinearGradient(frame.topLeft(), frame.bottomRight())
+        edge.setColorAt(0, QColor("#abf5ef" if self.hasFocus() and enabled else "#547890"))
+        edge.setColorAt(0.52, QColor("#30455e"))
+        edge.setColorAt(1, QColor("#6359a0" if enabled else "#34455d"))
+        painter.setPen(QPen(QBrush(edge), 1.35))
+        painter.setBrush(QColor("#101c2d"))
+        painter.drawRoundedRect(frame, 23, 23)
+
+        surface = frame.adjusted(4, 4, -4, -4)
+        fill = QLinearGradient(surface.bottomLeft(), surface.topRight())
+        fill.setColorAt(0.0, QColor("#1c294c" if enabled else "#182437"))
+        fill.setColorAt(0.50, QColor("#18394f" if enabled else "#203249"))
+        fill.setColorAt(1.0, QColor("#255975" if enabled else "#26394e"))
+        mask = QPainterPath()
+        mask.addRoundedRect(surface, 19, 19)
+        painter.save()
+        painter.setClipPath(mask)
+        painter.fillRect(surface, fill)
+        if enabled:
+            self._draw_glow(painter, surface.topLeft() + QPointF(42, 28), 136,
+                            QColor(79, 234, 207, 112 + round(24 * highlight)))
+            self._draw_glow(painter, surface.bottomRight() - QPointF(24, 8), 140,
+                            QColor(137, 108, 242, 130))
+        painter.restore()
+
         grid = self._grid()
         center = grid.center()
-        painter.setPen(QPen(QColor("#293e55"), 1))
-        painter.drawRect(grid)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(219, 238, 255, 43 if enabled else 24), 1))
+        painter.drawRoundedRect(grid, 9, 9)
         for fraction in (0.25, 0.75):
             x, y = grid.left() + fraction * grid.width(), grid.top() + fraction * grid.height()
             painter.drawLine(QPointF(x, grid.top()), QPointF(x, grid.bottom()))
             painter.drawLine(QPointF(grid.left(), y), QPointF(grid.right(), y))
-        painter.setPen(QPen(QColor("#45637d"), 1, Qt.DashLine))
+        painter.setPen(QPen(QColor(220, 240, 255, 72 if enabled else 37), 1, Qt.DotLine))
         painter.drawLine(QPointF(center.x(), grid.top()), QPointF(center.x(), grid.bottom()))
         painter.drawLine(QPointF(grid.left(), center.y()), QPointF(grid.right(), center.y()))
-        painter.setPen(QColor(COLORS["fg"]))
+        painter.setPen(QPen(QColor(225, 247, 255, 150 if enabled else 73), 1))
+        painter.drawEllipse(center, 3, 3)
+
+        label_font = painter.font()
+        label_font.setPixelSize(11)
+        label_font.setWeight(QFont.DemiBold)
+        painter.setFont(label_font)
+        painter.setPen(QColor("#e4f7ff" if enabled else "#9caec5"))
         for label, x, y in (
-            ("上", center.x(), 11), ("下", center.x(), self.height() - 11),
-            ("左", 11, center.y()), ("右", self.width() - 11, center.y()),
+            ("上", center.x(), 14), ("下", center.x(), self.height() - 14),
+            ("左", 14, center.y()), ("右", self.width() - 14, center.y()),
         ):
             painter.drawText(QRectF(x - 10, y - 9, 20, 18), Qt.AlignCenter, label)
+
         x, y = self._position
         point = QPointF(center.x() + grid.width() * x / 200, center.y() - grid.height() * y / 200)
-        painter.setPen(QPen(QColor("#31756e"), 1))
-        painter.drawLine(center, point)
-        painter.setPen(QPen(QColor("#0d2630"), 2))
-        painter.setBrush(QColor("#71ebd4" if self.isEnabled() else "#647484"))
-        painter.drawEllipse(point, 7, 7)
+        if enabled:
+            painter.save()
+            painter.setClipPath(mask)
+            self._draw_glow(painter, point, 23 + 8 * highlight, QColor(116, 250, 228, 138 + round(45 * highlight)))
+            painter.restore()
+            painter.setPen(QPen(QColor(206, 255, 246, 111 + round(57 * highlight)), 1))
+            painter.drawLine(QPointF(point.x(), grid.top()), QPointF(point.x(), grid.bottom()))
+            painter.drawLine(QPointF(grid.left(), point.y()), QPointF(grid.right(), point.y()))
+        radius = 8 + 2 * highlight
+        painter.setPen(QPen(QColor("#e8fff9" if enabled else "#91a3b9"), 1.8))
+        painter.setBrush(QColor("#143640" if enabled else "#27394e"))
+        painter.drawEllipse(point, radius, radius)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#baf9ea" if enabled else "#9cacc0"))
+        painter.drawEllipse(point, 3 + highlight, 3 + highlight)
 
 
 class ActionGrid(QWidget):
