@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
-from PySide6.QtCore import Qt, QTimer, QUrl, QSettings, QSignalBlocker
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, QSettings, QSignalBlocker
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
@@ -86,6 +86,20 @@ class WorkspaceHeading(QFrame):
         direction = QBoxLayout.LeftToRight if event.size().width() >= 650 else QBoxLayout.TopToBottom
         self.layout().setDirection(direction)
         super().resizeEvent(event)
+
+
+class WorkspaceHeader(QFrame):
+    def event(self, event):
+        if event.type() in (QEvent.Resize, QEvent.LayoutRequest):
+            layout = self.layout()
+            if layout is not None:
+                margins = layout.contentsMargins()
+                required = margins.left() + margins.right() + layout.spacing()
+                required += sum(layout.itemAt(i).sizeHint().width() for i in range(layout.count()))
+                direction = QBoxLayout.LeftToRight if self.width() >= required else QBoxLayout.TopToBottom
+                if layout.direction() != direction:
+                    layout.setDirection(direction)
+        return super().event(event)
 
 
 class MainWindow(QMainWindow):
@@ -189,45 +203,54 @@ class MainWindow(QMainWindow):
         shell = QVBoxLayout(central)
         shell.setContentsMargins(18, 0, 18, 0)
         shell.setSpacing(5)
-        header = QFrame()
+        header = WorkspaceHeader()
         header.setObjectName("header")
-        header_layout = QHBoxLayout(header)
+        header_layout = QBoxLayout(QBoxLayout.LeftToRight, header)
         header_layout.setContentsMargins(8, 13, 4, 13)
         header_layout.setSpacing(7)
+        navigation = QHBoxLayout()
+        navigation.setSpacing(7)
+        navigation.setAlignment(Qt.AlignLeft)
+        header_layout.addLayout(navigation)
+        header_actions = QHBoxLayout()
+        header_actions.setSpacing(7)
+        header_actions.addStretch()
+        header_layout.addLayout(header_actions, 1)
         icon = QApplication.windowIcon()
         if not icon.isNull():
             mark = QLabel()
             mark.setPixmap(icon.pixmap(32, 32))
-            header_layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignVCenter)
+            navigation.addWidget(mark, 0, Qt.AlignmentFlag.AlignVCenter)
         title = QLabel(APP_NAME)
         title.setObjectName("appTitle")
-        header_layout.addWidget(title)
+        navigation.addWidget(title)
         self.workspace_nav = QTabBar()
         self.workspace_nav.setAccessibleName("工作区导航")
-        self.workspace_nav.setUsesScrollButtons(True)
+        self.workspace_nav.setUsesScrollButtons(False)
+        self.workspace_nav.setElideMode(Qt.ElideNone)
+        self.workspace_nav.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
         self.workspace_nav.setExpanding(False)
         self.workspace_nav.setDrawBase(False)
-        header_layout.addWidget(self.workspace_nav)
-        header_layout.addStretch()
+        navigation.addWidget(self.workspace_nav)
         self.btn_settings = QPushButton("设置")
         self.btn_settings.setObjectName("utilityButton")
         self.btn_settings.setCheckable(True)
         self.btn_settings.setAccessibleName("显示设置侧栏")
         self.btn_settings.setToolTip("音频接口、测量、校正参数和系统接入")
         self.btn_settings.toggled.connect(self._set_settings_panel)
-        header_layout.addWidget(self.btn_settings)
+        header_actions.addWidget(self.btn_settings)
         self.btn_theme = QPushButton("深色" if self._theme == "light" else "浅色")
         self.btn_theme.setObjectName("utilityButton")
         self.btn_theme.setAccessibleName("切换深浅主题")
         self.btn_theme.clicked.connect(self._toggle_theme)
-        header_layout.addWidget(self.btn_theme)
+        header_actions.addWidget(self.btn_theme)
         self.btn_updates = QPushButton("软件更新")
         self.btn_updates.setObjectName("utilityButton")
         self.btn_updates.clicked.connect(self.show_updates)
-        header_layout.addWidget(self.btn_updates)
+        header_actions.addWidget(self.btn_updates)
         self.eq_badge = QLabel("系统 EQ · 检测中")
         self.eq_badge.setObjectName("eqBadge")
-        header_layout.addWidget(self.eq_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        header_actions.addWidget(self.eq_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         shell.addWidget(header)
         self.measure_strip = QFrame()
         self.measure_strip.setObjectName("measureStrip")
@@ -568,7 +591,7 @@ class MainWindow(QMainWindow):
         self.btn_toggle.setMinimumWidth(105)
         self.btn_toggle.clicked.connect(self._toggle_eq)
         self.btn_toggle.setEnabled(False)
-        header_layout.addWidget(self.btn_toggle)
+        header_actions.addWidget(self.btn_toggle)
         persistent_hint = QLabel("退出 AutoEQ 后，系统 EQ 会继续生效。要恢复原声，请点顶部「停用系统 EQ」。")
         persistent_hint.setObjectName("hint")
         persistent_hint.setWordWrap(True)
@@ -915,10 +938,11 @@ class MainWindow(QMainWindow):
         self.update_panel.worker_idle.connect(self._close_after_update_cancel)
         self._build_settings_dock(shell)
         self._build_tuning_workspace(audition_scroll)
-        for index in range(self.tabs.count()):
-            label = self.tabs.tabText(index)
-            self.workspace_nav.addTab("工作台" if index == 0 else label)
-        self.workspace_nav.currentChanged.connect(self.tabs.setCurrentIndex)
+        self._workspace_pages = (self.workbench_scroll, self.analysis_tabs, self.help_page)
+        for page in self._workspace_pages:
+            self.workspace_nav.addTab("工作台" if page is self.workbench_scroll else self.tabs.tabText(self.tabs.indexOf(page)))
+        self.workspace_nav.currentChanged.connect(self._select_workspace_tab)
+        self.workspace_nav.tabBarClicked.connect(self._select_workspace_tab)
         self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(self._update_workspace_context)
         self.analysis_tabs.currentChanged.connect(self._refresh_time_domain)
@@ -1046,12 +1070,18 @@ class MainWindow(QMainWindow):
             self.sidebar_buttons[key].setChecked(key == section)
         self.sidebar_scroll.verticalScrollBar().setValue(0)
 
+    def _select_workspace_tab(self, index):
+        if index >= 0:
+            self.tabs.setCurrentWidget(self._workspace_pages[index])
+
     def _update_workspace_context(self):
+        page = self.tabs.currentWidget()
+        active = page if page in self._workspace_pages else self.workbench_scroll
         with QSignalBlocker(self.workspace_nav):
-            self.workspace_nav.setCurrentIndex(self.tabs.currentIndex())
-        if self.tabs.currentWidget() is self.workbench_scroll:
+            self.workspace_nav.setCurrentIndex(self._workspace_pages.index(active))
+        if page is self.workbench_scroll:
             self._show_sidebar(self._workbench_sidebar_section)
-        elif self.tabs.currentWidget() is not self.help_page:
+        elif page is not self.help_page:
             self._show_sidebar("tuning")
         self._update_settings_dock()
         self._refresh_time_domain()

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QToolButton
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from room_eq import audio, apo, tuning
@@ -113,7 +113,26 @@ class TestDeviceSelection(unittest.TestCase):
             reopened.btn_target_options.click()
             self.assertTrue(reopened.spin_tilt.isVisible())
             tab_bar = reopened.workspace_nav
-            self.assertTrue(tab_bar.rect().contains(tab_bar.tabRect(reopened.tabs.count() - 1)))
+            self.assertEqual([tab_bar.tabText(i) for i in range(tab_bar.count())], ["工作台", "分析", "使用说明"])
+            self.assertEqual(tab_bar.elideMode(), Qt.ElideNone)
+            reopened.workflow_steps["audition"].click()
+            self.assertIs(reopened.tabs.currentWidget(), reopened._audition_page)
+            self.assertEqual(tab_bar.currentIndex(), 0)
+            QTest.mouseClick(tab_bar, Qt.LeftButton, pos=tab_bar.tabRect(0).center())
+            self.assertIs(reopened.tabs.currentWidget(), bench)
+            reopened.eq_badge.setMinimumWidth(450)
+            QTest.qWait(20)
+            self.assertGreater(reopened.btn_settings.geometry().top(), tab_bar.geometry().bottom())
+            for index, page in ((1, reopened.analysis_tabs), (2, reopened.help_page), (0, bench)):
+                QTest.mouseClick(tab_bar, Qt.LeftButton, pos=tab_bar.tabRect(index).center())
+                self.app.processEvents()
+                self.assertIs(reopened.tabs.currentWidget(), page)
+                self.assertTrue(all(tab_bar.rect().contains(tab_bar.tabRect(i)) for i in range(tab_bar.count())))
+                self.assertFalse(any(button.isVisible() for button in tab_bar.findChildren(QToolButton)))
+            self.assertFalse(tab_bar.usesScrollButtons())
+            reopened.eq_badge.setMinimumWidth(0)
+            QTest.qWait(20)
+            self.assertGreater(reopened.btn_settings.geometry().left(), tab_bar.geometry().right())
             with patch.object(reopened.update_dialog, "raise_"), patch.object(reopened.update_dialog, "activateWindow"):
                 reopened.btn_updates.click()
             self.assertTrue(reopened.update_dialog.isVisible())
