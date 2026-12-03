@@ -316,11 +316,15 @@ class ResponseOverview(QWidget):
         self.frequencies = np.geomspace(20, 20000, 160)
         self.target = None
         self.response = None
+        self.prediction = None
+        self.verification = None
         self.sweep_progress = None
 
-    def set_curves(self, f, target=None, response=None):
+    def set_curves(self, f, target=None, response=None, *, prediction=None, verification=None):
         self.target = None if target is None else np.interp(self.frequencies, f, target)
         self.response = None if response is None else np.interp(self.frequencies, f, response)
+        self.prediction = None if prediction is None else np.interp(self.frequencies, f, prediction)
+        self.verification = None if verification is None else np.interp(self.frequencies, f, verification)
         self.update()
 
     def set_sweep_progress(self, value):
@@ -355,7 +359,7 @@ class ResponseOverview(QWidget):
             painter.setPen(QPen(QColor("#71ebd4"), 1.2))
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
 
-        curves = [curve for curve in (self.target, self.response) if curve is not None]
+        curves = [curve for curve in (self.target, self.response, self.prediction, self.verification) if curve is not None]
         low = min([-4] + [float(np.min(curve)) for curve in curves])
         high = max([6] + [float(np.max(curve)) for curve in curves])
         painter.save()
@@ -374,7 +378,7 @@ class ResponseOverview(QWidget):
 
         if curves:
             color = COLORS["smooth"] if self.response is not None else COLORS["target"]
-            line = curve_path(curves[-1])
+            line = curve_path(self.response if self.response is not None else self.target)
             area = QPainterPath(line)
             area.lineTo(plot.bottomRight())
             area.lineTo(plot.bottomLeft())
@@ -396,6 +400,11 @@ class ResponseOverview(QWidget):
             if self.target is not None and self.response is not None:
                 painter.setPen(QPen(QColor(COLORS["target"]), 1.25, Qt.PenStyle.DashLine))
                 painter.drawPath(curve_path(self.target))
+            for curve, color, line_style in ((self.prediction, "corr", Qt.DashLine),
+                                             (self.verification, "verify", Qt.SolidLine)):
+                if curve is not None:
+                    painter.setPen(QPen(QColor(COLORS[color]), 1.8, line_style))
+                    painter.drawPath(curve_path(curve))
         painter.restore()
 
         font = QFont("Segoe UI")

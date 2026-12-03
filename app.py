@@ -94,6 +94,10 @@ QPushButton:checked { background: #183c49; }
 QPushButton:disabled { color: #788ea5; background: #142034; border-color: #28374b; }
 QPushButton#workflowStep:checked { background: #173748; color: #e5f6ff; border-color: #538798; }
 QPushButton#workflowStep[recommended="true"] { border-color: #65ead2; color: #9af5e2; }
+QPushButton#viewSegment { background: #122034; border-color: #2a3c52; padding: 6px 6px; }
+QPushButton#viewSegment:hover { background: #1a3046; }
+QPushButton#viewSegment:checked { background: #223c50; border-color: #5e8296; color: #ecfbff; font-weight: 600; }
+QPushButton#viewSegment:focus, QPushButton#workflowStep:focus { border-color: #a1f6e6; }
 QPushButton#primary, QPushButton#measureAction {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #67f1d4, stop:1 #55c9f8);
     color: #092233; border: 1px solid #64e8d5; font-weight: 700;
@@ -119,6 +123,18 @@ QTabBar::tab { background: #111e31; color: #9eb8d2; padding: 8px 5px;
     border: 1px solid #22354e; border-radius: 8px; margin: 0 2px 6px 0; }
 QTabBar::tab:selected { background: #173748; color: #87f2da; border-color: #3e817f; font-weight: 600; }
 QTabBar::tab:hover { color: #e5fbff; border-color: #52839a; }
+QTabWidget#mainNavigation > QTabBar::tab {
+    background: #122033; color: #afc5dc; padding: 8px 14px; border-radius: 9px;
+}
+QTabWidget#mainNavigation > QTabBar::tab:selected {
+    background: #1d3a4f; color: #d9fff3; border-color: #4d8b90; font-weight: 600;
+}
+QTabWidget#analysisNavigation::pane { background: transparent; border: none; }
+QTabWidget#analysisNavigation > QTabBar::tab { padding: 5px 10px; margin: 5px 4px 0 0; }
+QFrame#planSurface { background: #142338; border: 1px solid #2d475f; border-radius: 14px; }
+QLabel#planTitle { font-size: 16px; font-weight: 700; color: #edf7ff; }
+QLabel#planPhase { background: #203c4c; color: #c4f5ec; border-radius: 8px; padding: 3px 8px; }
+QLabel#planMetrics { color: #e2eefb; font-weight: 600; }
 QSlider::groove:horizontal { height: 4px; background: #2a405b; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #4bceb9; border-radius: 2px; }
 QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: #85f1d8; }

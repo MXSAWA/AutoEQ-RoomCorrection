@@ -89,8 +89,22 @@ class TestDeviceSelection(unittest.TestCase):
                 reopened.btn_work_verify.mapTo(bench.viewport(), button_corner)
             ))
             self.assertEqual([reopened.tabs.tabText(i) for i in range(reopened.tabs.count())], [
-                "调音工作台", "响应与校正", "时域分析", "实时频谱", "A/B 试听", "EQ 配置", "使用说明",
+                "调音工作台", "分析", "A/B 试听", "使用说明",
             ])
+            self.assertEqual([reopened.analysis_tabs.tabText(i) for i in range(reopened.analysis_tabs.count())], [
+                "响应与校正", "时域分析", "实时频谱",
+            ])
+            self.assertTrue(reopened.sidebar_buttons["system"].isChecked())
+            reopened.sidebar_buttons["measure"].click()
+            self.assertTrue(reopened.spin_duration.isVisible())
+            self.assertFalse(reopened.btn_target_options.isVisible())
+            reopened.workflow_steps["plan"].click()
+            self.app.processEvents()
+            self.assertTrue(reopened.sidebar_buttons["tuning"].isChecked())
+            self.assertTrue(reopened.btn_target_options.isVisible())
+            self.assertFalse(reopened.spin_tilt.isVisible())
+            reopened.btn_target_options.click()
+            self.assertTrue(reopened.spin_tilt.isVisible())
             tab_bar = reopened.tabs.tabBar()
             self.assertTrue(tab_bar.rect().contains(tab_bar.tabRect(reopened.tabs.count() - 1)))
             with patch.object(reopened.update_dialog, "raise_"), patch.object(reopened.update_dialog, "activateWindow"):
@@ -138,6 +152,10 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.btn_work_next.text(), "一键智能调音")
             window.btn_work_next.click()
             self.assertTrue(window.workflow_steps["plan"].isChecked())
+            self.assertTrue(window.sidebar_buttons["tuning"].isChecked())
+            self.assertEqual(window.lbl_plan_phase.text(), "多点预览")
+            self.assertIsNotNone(window.plan_overview.prediction)
+            self.assertIn("高频 EQ", window.lbl_plan_metrics.text())
             self.assertEqual(window.btn_work_next.text(), "前往 A/B 试听")
             window.btn_work_next.click()
             self.assertEqual(window.tabs.tabText(window.tabs.currentIndex()), "A/B 试听")
@@ -160,13 +178,17 @@ class TestDeviceSelection(unittest.TestCase):
             with patch.object(window, "_report_verification"):
                 window._verify_eq = state["eq"]
                 window._finish_verify_measure(point)
+            self.assertEqual(window.lbl_plan_phase.text(), "已应用并复测")
+            self.assertIsNotNone(window.plan_overview.verification)
             self.assertEqual(window.btn_work_next.text(), "查看复测对照")
             window.btn_work_next.click()
-            self.assertEqual(window.tabs.currentWidget(), window.response_scroll)
+            self.assertIs(window.tabs.currentWidget(), window.analysis_tabs)
+            self.assertIs(window.analysis_tabs.currentWidget(), window.response_scroll)
             legend = window.plot_resp.plotItem.legend
             self.assertEqual(legend.getLabel(window.plot_resp.verify).text, "复测（当前方案）")
             window.spin_tone_high.setValue(-1)
             window._recompute_pending()
+            self.assertIsNone(window.plan_overview.verification)
             self.assertEqual(legend.getLabel(window.plot_resp.verify).text, "复测（当时方案）")
             window.slider_level.setValue(window.slider_level.value() - 1)
             self.assertEqual(window.btn_work_next.text(), "重测主听位")
@@ -372,7 +394,8 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.spin_bass.value(), 0)
             self.assertTrue(window.btn_work_response.isEnabled())
             window.btn_work_response.click()
-            self.assertEqual(window.tabs.tabText(window.tabs.currentIndex()), "响应与校正")
+            self.assertIs(window.tabs.currentWidget(), window.analysis_tabs)
+            self.assertIs(window.analysis_tabs.currentWidget(), window.response_scroll)
             log_f, target = window.plot_resp.target.getData()
             low, mid, high = np.interp(np.log10([80, 1000, 10000]), log_f, target)
             self.assertAlmostEqual(low, 1.82, places=2)
@@ -540,8 +563,8 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.current_eq["preamp"], 0)
             self.assertIn("正在预览智能建议", window.lbl_sidebar_plan.text())
             self.assertIn("非峰值低频", window.lbl_bass_outcome.text())
-            self.assertTrue(window.btn_advanced.isChecked())
-            self.assertTrue(window.btn_tone_options.isChecked())
+            self.assertFalse(window.btn_advanced.isChecked())
+            self.assertFalse(window.btn_tone_options.isChecked())
             window.spin_bass_fc.setValue(220)
             window._update_timer.stop()
             window._recompute()
@@ -643,7 +666,7 @@ class TestDeviceSelection(unittest.TestCase):
             window.measurement = point
             window.measure_points = [point] * 3
             window._recompute()
-            window.btn_sidebar_auto.click()
+            window.btn_auto_tune.click()
             self.assertTrue(window.current_eq["filters"])
             repeated = dict(point, repeat_primary=True, raw_db=np.zeros_like(peak))
             window._on_measure_finished(repeated)
@@ -651,7 +674,7 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertIs(window.measurement, point)
             self.assertIn("主听位重复差", window.lbl_bass_outcome.text())
             self.assertIsNone(window._auto_plan)
-            window.btn_sidebar_auto.click()
+            window.btn_auto_tune.click()
             self.assertEqual(window.current_eq["filters"], [])
 
     def test_stereo_auto_lock_manual_and_verification_use_same_channel_routing(self):
@@ -676,7 +699,7 @@ class TestDeviceSelection(unittest.TestCase):
             window._recompute()
             original_target = window.current_eq["target"].copy()
             window.chk_lock_target.setChecked(True)
-            window.btn_sidebar_auto.click()
+            window.btn_auto_tune.click()
             np.testing.assert_allclose(window.current_eq["target"], original_target)
             self.assertIn("4.7 kHz 起降", window.lbl_auto_plan.text())
             self.assertTrue(window.current_eq["room_filters"])
@@ -752,8 +775,9 @@ class TestDeviceSelection(unittest.TestCase):
             window = MainWindow(settings=MemorySettings())
             self.addCleanup(window.close)
             panel = window.time_domain
-            window.btn_time_domain.click()
-            self.assertIs(window.tabs.currentWidget(), panel)
+            window._show_analysis(panel)
+            self.assertIs(window.tabs.currentWidget(), window.analysis_tabs)
+            self.assertIs(window.analysis_tabs.currentWidget(), panel)
             self.assertIs(panel.charts.currentWidget(), panel.empty)
             self.assertFalse(panel.view.isEnabled())
             window._run_demo()
@@ -797,7 +821,7 @@ class TestDeviceSelection(unittest.TestCase):
             window = MainWindow(settings=MemorySettings())
             self.addCleanup(window.close)
             window.show()
-            window.tabs.setCurrentWidget(window.response_scroll)
+            window._show_analysis(window.response_scroll)
             window.resize(1280, 820)
             self.app.processEvents()
             sizes = [(plot.width(), plot.height()) for plot in (window.plot_resp, window.plot_corr)]
