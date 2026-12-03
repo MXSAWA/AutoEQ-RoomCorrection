@@ -15,6 +15,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, QSettings, QSignalBlocker
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
+    QTabBar,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -43,10 +45,11 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
+from .theme import THEMES, apply_theme, current_colors
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
-    COLORS, ActionGrid, AuditionWaveform, CorrectionPlot, ResponseOverview, ResponsePlot, RtaPlot, SelectBox,
+    ActionGrid, AuditionWaveform, CorrectionPlot, QuickAdjustButton, ResponseOverview, ResponsePlot, RtaPlot, SelectBox,
     StepSpinBox, StereoPositionPad, ToggleSwitch,
 )
 from .workers import (
@@ -78,10 +81,22 @@ def _segmented_track(compact=False):
     return frame, layout
 
 
+class WorkspaceHeading(QFrame):
+    def resizeEvent(self, event):
+        direction = QBoxLayout.LeftToRight if event.size().width() >= 650 else QBoxLayout.TopToBottom
+        self.layout().setDirection(direction)
+        super().resizeEvent(event)
+
+
 class MainWindow(QMainWindow):
     def __init__(self, settings=None):
         super().__init__()
         self._settings = settings if settings is not None else QSettings("RoomEQ", "RoomEQ")
+        theme = str(self._settings.value("ui/theme", "light"))
+        self._theme = theme if theme in THEMES else "light"
+        app = QApplication.instance()
+        if app.property("autoEqTheme") != self._theme:
+            apply_theme(app, self._theme)
         self.setWindowTitle(f"{APP_NAME} 房间声学校正 v{__version__}")
         self.resize(1280, 820)
         self.setMinimumSize(920, 560)
@@ -150,6 +165,7 @@ class MainWindow(QMainWindow):
         self.play_timer.timeout.connect(self._tick_playback)
 
         self._build_ui()
+        self._update_help_style()
         self._refresh_devices()
         self._update_apo_status()
         self._recompute()
@@ -160,29 +176,42 @@ class MainWindow(QMainWindow):
     def _build_ui(self):
         central = QWidget()
         shell = QVBoxLayout(central)
-        shell.setContentsMargins(18, 14, 18, 8)
-        shell.setSpacing(12)
+        shell.setContentsMargins(18, 0, 18, 0)
+        shell.setSpacing(5)
         header = QFrame()
         header.setObjectName("header")
         header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(16, 9, 14, 9)
-        header_layout.setSpacing(10)
+        header_layout.setContentsMargins(8, 13, 4, 13)
+        header_layout.setSpacing(7)
         icon = QApplication.windowIcon()
         if not icon.isNull():
             mark = QLabel()
-            mark.setPixmap(icon.pixmap(44, 44))
+            mark.setPixmap(icon.pixmap(32, 32))
             header_layout.addWidget(mark, 0, Qt.AlignmentFlag.AlignVCenter)
-        brand = QVBoxLayout()
-        brand.setSpacing(0)
         title = QLabel(APP_NAME)
         title.setObjectName("appTitle")
-        subtitle = QLabel("房间声学校正")
-        subtitle.setObjectName("brandSubtitle")
-        brand.addWidget(title)
-        brand.addWidget(subtitle)
-        header_layout.addLayout(brand)
+        header_layout.addWidget(title)
+        self.workspace_nav = QTabBar()
+        self.workspace_nav.setAccessibleName("工作区导航")
+        self.workspace_nav.setUsesScrollButtons(True)
+        self.workspace_nav.setExpanding(False)
+        self.workspace_nav.setDrawBase(False)
+        header_layout.addWidget(self.workspace_nav)
         header_layout.addStretch()
+        self.btn_settings = QPushButton("设置")
+        self.btn_settings.setObjectName("utilityButton")
+        self.btn_settings.setCheckable(True)
+        self.btn_settings.setAccessibleName("显示设置侧栏")
+        self.btn_settings.setToolTip("音频接口、测量、校正参数和系统接入")
+        self.btn_settings.toggled.connect(self._set_settings_panel)
+        header_layout.addWidget(self.btn_settings)
+        self.btn_theme = QPushButton("深色" if self._theme == "light" else "浅色")
+        self.btn_theme.setObjectName("utilityButton")
+        self.btn_theme.setAccessibleName("切换深浅主题")
+        self.btn_theme.clicked.connect(self._toggle_theme)
+        header_layout.addWidget(self.btn_theme)
         self.btn_updates = QPushButton("软件更新")
+        self.btn_updates.setObjectName("utilityButton")
         self.btn_updates.clicked.connect(self.show_updates)
         header_layout.addWidget(self.btn_updates)
         self.eq_badge = QLabel("系统 EQ · 检测中")
@@ -225,16 +254,11 @@ class MainWindow(QMainWindow):
         self.panel_splitter.addWidget(self.sidebar_scroll)
 
         # ---- 音频设备 ----
-        box_dev = self._group("音频设备", grid=True)
+        box_dev = self._group("音频接口", grid=True)
         left_layout.addWidget(box_dev)
         grid = box_dev.layout()
-        grid.addWidget(QLabel("音箱"), 0, 0)
         self.cb_out = SelectBox()
-        grid.addWidget(self.cb_out, 0, 1)
-        grid.addWidget(QLabel("麦克风"), 1, 0)
         self.cb_in = SelectBox()
-        grid.addWidget(self.cb_in, 1, 1)
-        grid.setColumnStretch(1, 1)
         for combo in (self.cb_out, self.cb_in):
             combo.setMinimumWidth(0)
             combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -245,15 +269,15 @@ class MainWindow(QMainWindow):
         self.cb_in.currentIndexChanged.connect(lambda _: self._remember_device("input"))
         self.btn_refresh = QPushButton("刷新设备列表")
         self.btn_refresh.clicked.connect(self._refresh_devices)
-        grid.addWidget(self.btn_refresh, 2, 0, 1, 2)
+        grid.addWidget(self.btn_refresh, 0, 0)
         self.chk_all_devices = ToggleSwitch("显示全部音频接口（高级）")
         self.chk_all_devices.setToolTip("精简模式保留麦克风的 MME 兼容接口；全部模式还会显示 DirectSound 等接口。")
         self.chk_all_devices.toggled.connect(self._refresh_devices)
-        grid.addWidget(self.chk_all_devices, 3, 0, 1, 2)
+        grid.addWidget(self.chk_all_devices, 1, 0)
         self.lbl_device_count = QLabel("")
         self.lbl_device_count.setObjectName("hint")
         self.lbl_device_count.setWordWrap(True)
-        grid.addWidget(self.lbl_device_count, 4, 0, 1, 2)
+        grid.addWidget(self.lbl_device_count, 2, 0)
 
         self.sidebar_sections = {}
         self.sidebar_buttons = {}
@@ -530,7 +554,7 @@ class MainWindow(QMainWindow):
         self.btn_apply.setEnabled(False)
         self.btn_toggle = QPushButton("启用已保存 EQ")
         self.btn_toggle.setObjectName("eqToggle")
-        self.btn_toggle.setMinimumWidth(128)
+        self.btn_toggle.setMinimumWidth(105)
         self.btn_toggle.clicked.connect(self._toggle_eq)
         self.btn_toggle.setEnabled(False)
         header_layout.addWidget(self.btn_toggle)
@@ -863,15 +887,9 @@ class MainWindow(QMainWindow):
         self.help_page = tab_help
         help_layout = QVBoxLayout(tab_help)
         help_layout.setContentsMargins(14, 12, 14, 12)
-        browser = QTextBrowser()
-        browser.setOpenExternalLinks(True)
-        browser.document().setDefaultStyleSheet(
-            "a { color: #aceadf; } h1, h2, h3 { color: #faf6ff; }"
-            "h2 { margin-top: 20px; } code { color: #dcd0fa; }"
-        )
-        browser.setMarkdown(Path(__file__).with_name("guide.md").read_text(encoding="utf-8"))
-        browser.document().setDocumentMargin(12)
-        help_layout.addWidget(browser)
+        self.help_browser = QTextBrowser()
+        self.help_browser.setOpenExternalLinks(True)
+        help_layout.addWidget(self.help_browser)
         self.tabs.addTab(tab_help, "使用说明")
         self.update_panel = UpdatePanel(self._settings)
         self.update_dialog = QDialog(self)
@@ -884,7 +902,13 @@ class MainWindow(QMainWindow):
         self.update_panel.release_found.connect(self._show_update_indicator)
         self.update_panel.install_requested.connect(self._request_update_install)
         self.update_panel.worker_idle.connect(self._close_after_update_cancel)
+        self._build_settings_dock(shell)
         self._build_tuning_workspace(audition_scroll)
+        for index in range(self.tabs.count()):
+            label = self.tabs.tabText(index)
+            self.workspace_nav.addTab("工作台" if index == 0 else label)
+        self.workspace_nav.currentChanged.connect(self.tabs.setCurrentIndex)
+        self.tabs.tabBar().hide()
         self.tabs.currentChanged.connect(self._update_workspace_context)
         self.analysis_tabs.currentChanged.connect(self._refresh_time_domain)
         for tabs in (self.tabs, self.analysis_tabs):
@@ -893,18 +917,107 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(central)
         try:
-            sidebar_width = int(self._settings.value("ui/sidebar_width", 326))
+            self._sidebar_width = int(self._settings.value("ui/sidebar_width", 326))
         except (TypeError, ValueError, OverflowError):
-            sidebar_width = 326
-        max_width = self.width() - shell.contentsMargins().left() - shell.contentsMargins().right()
-        max_width -= self.panel_splitter.handleWidth()
-        sidebar_width = min(max(sidebar_width, self.sidebar_scroll.minimumWidth()), max_width - self.tabs.minimumWidth())
-        self.panel_splitter.setSizes([sidebar_width, max_width - sidebar_width])
-        self.panel_splitter.splitterMoved.connect(
-            lambda *_: self._settings.setValue("ui/sidebar_width", self.panel_splitter.sizes()[0])
-        )
+            self._sidebar_width = 326
+        self.sidebar_scroll.hide()
+        self.panel_splitter.splitterMoved.connect(self._save_sidebar_width)
         for button in self.findChildren(QPushButton):
             button.setCursor(Qt.PointingHandCursor)
+
+    def _build_settings_dock(self, shell):
+        self.settings_dock = QFrame()
+        self.settings_dock.setObjectName("settingsDock")
+        dock = QHBoxLayout(self.settings_dock)
+        dock.setContentsMargins(6, 14, 6, 10)
+        dock.setSpacing(12)
+        devices = QGridLayout()
+        devices.setHorizontalSpacing(8)
+        devices.setVerticalSpacing(7)
+        for row, (name, control) in enumerate((("音箱", self.cb_out), ("麦克风", self.cb_in))):
+            label = QLabel(name)
+            label.setBuddy(control)
+            control.setAccessibleName(name)
+            devices.addWidget(label, row, 0)
+            devices.addWidget(control, row, 1)
+        devices.setColumnStretch(1, 1)
+        dock.addLayout(devices, 4)
+
+        self.plan_dock = QWidget()
+        self.plan_dock.setObjectName("planDock")
+        self.plan_dock_layout = QHBoxLayout(self.plan_dock)
+        self.plan_dock_layout.setContentsMargins(0, 0, 0, 0)
+        self.plan_dock_layout.setSpacing(12)
+        self.btn_dock_room = QuickAdjustButton()
+        self.btn_dock_tone = QuickAdjustButton()
+        for button, key in ((self.btn_dock_room, "room"), (self.btn_dock_tone, "tone")):
+            button.clicked.connect(lambda _, adjustment=key: self._open_quick_adjustment(adjustment))
+        self.plan_dock_layout.addWidget(self._dock_divider())
+        controls = QVBoxLayout()
+        controls.setSpacing(7)
+        controls.addWidget(self.btn_dock_room)
+        controls.addWidget(self.btn_dock_tone)
+        self.plan_dock_layout.addLayout(controls, 3)
+        self.plan_dock_layout.addWidget(self._dock_divider())
+        dock.addWidget(self.plan_dock, 9)
+        dock.addStretch(5)
+        self._dock_layout = dock
+        self.plan_dock.hide()
+        shell.addWidget(self.settings_dock)
+
+    @staticmethod
+    def _dock_divider():
+        divider = QFrame()
+        divider.setObjectName("dockDivider")
+        return divider
+
+    def _set_settings_panel(self, visible):
+        self.sidebar_scroll.setVisible(visible)
+        if visible:
+            total = self.panel_splitter.width() - self.panel_splitter.handleWidth()
+            width = max(self.sidebar_scroll.minimumWidth(), min(self._sidebar_width, total - self.tabs.minimumWidth()))
+            self.panel_splitter.setSizes([width, total - width])
+
+    def _save_sidebar_width(self, *_):
+        width = self.panel_splitter.sizes()[0]
+        if width:
+            self._sidebar_width = width
+            self._settings.setValue("ui/sidebar_width", width)
+
+    def _open_settings(self, section):
+        self._show_sidebar(section)
+        self.btn_settings.setChecked(True)
+
+    def _open_quick_adjustment(self, key):
+        self._open_settings("tuning")
+        button = self.btn_advanced if key == "room" else self.btn_tone_options
+        button.setChecked(True)
+        button.setFocus()
+        first = self.spin_low_limit if key == "room" else self.spin_tone_low
+        self.sidebar_scroll.ensureWidgetVisible(first, 0, 72)
+
+    def _toggle_theme(self):
+        self._theme = "dark" if self._theme == "light" else "light"
+        apply_theme(QApplication.instance(), self._theme)
+        self._settings.setValue("ui/theme", self._theme)
+        self.btn_theme.setText("浅色" if self._theme == "dark" else "深色")
+        colors = current_colors()
+        for panel in (self.plot_resp, self.plot_corr, self.plot_rta, self.time_domain):
+            panel.apply_theme(colors)
+        self._refresh_plan_legend()
+        self._update_help_style()
+
+    def _update_help_style(self):
+        browser = self.help_browser
+        scroll = browser.verticalScrollBar()
+        offset = scroll.value()
+        colors = current_colors()
+        browser.document().setDefaultStyleSheet(
+            f"a {{ color: {colors['active_text']}; }} h2 {{ margin-top: 20px; }}"
+        )
+        browser.setMarkdown(Path(__file__).with_name("guide.md").read_text(encoding="utf-8"))
+        browser.document().setDocumentMargin(12)
+        scroll.setValue(offset)
 
     @staticmethod
     def _disclosure_button(label, content):
@@ -923,11 +1036,31 @@ class MainWindow(QMainWindow):
         self.sidebar_scroll.verticalScrollBar().setValue(0)
 
     def _update_workspace_context(self):
+        with QSignalBlocker(self.workspace_nav):
+            self.workspace_nav.setCurrentIndex(self.tabs.currentIndex())
         if self.tabs.currentWidget() is self.workbench_scroll:
             self._show_sidebar(self._workbench_sidebar_section)
         elif self.tabs.currentWidget() is not self.help_page:
             self._show_sidebar("tuning")
+        self._update_settings_dock()
         self._refresh_time_domain()
+
+    def _update_settings_dock(self):
+        page = self.tabs.currentWidget()
+        plan = page is self.workbench_scroll and self._workbench_stage == "plan"
+        self.plan_dock.setVisible(plan)
+        self._dock_layout.setStretch(self._dock_layout.count() - 1, 0 if plan else 6)
+        self.settings_dock.setVisible(page is not self.help_page)
+        self._set_dock_padding(plan)
+
+    def _set_dock_padding(self, plan):
+        extra = max(0, min(60, self.height() - 640)) if plan else 0
+        self._dock_layout.setContentsMargins(6, 14 + extra // 3, 6, 10 + 2 * extra // 3)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "plan_dock"):
+            self._set_dock_padding(not self.plan_dock.isHidden())
 
     def _show_analysis(self, page):
         self.analysis_tabs.setCurrentWidget(page)
@@ -937,8 +1070,8 @@ class MainWindow(QMainWindow):
         workbench = QWidget()
         workbench.setObjectName("workspaceBody")
         layout = QVBoxLayout(workbench)
-        layout.setContentsMargins(14, 14, 14, 12)
-        layout.setSpacing(9)
+        layout.setContentsMargins(2, 9, 2, 6)
+        layout.setSpacing(8)
 
         self.workbench_scroll = QScrollArea()
         self.workbench_scroll.setWidgetResizable(True)
@@ -947,21 +1080,44 @@ class MainWindow(QMainWindow):
         self._audition_page = tab_ab
         self.workflow_steps = {}
         self.workflow_pages = {}
-        workflow_track, steps = _segmented_track()
-        for stage, name in (("measure", "测量"), ("plan", "生成方案"), ("apply", "应用与复测"),
-                            ("spatial", "声像实验")):
+        heading = WorkspaceHeading()
+        heading_layout = QBoxLayout(QBoxLayout.TopToBottom, heading)
+        heading_layout.setContentsMargins(5, 10, 4, 13)
+        heading_layout.setSpacing(6)
+        self.workbench_title = QLabel()
+        self.workbench_title.setObjectName("workspaceTitle")
+        heading_layout.addWidget(self.workbench_title, 1)
+        steps = QHBoxLayout()
+        steps.setSpacing(4)
+        for stage, name in (("measure", "1  测量"), ("plan", "2  方案"), ("audition", "3  试听"),
+                            ("apply", "4  应用与复测"), ("spatial", "声像实验")):
             button = QPushButton(name)
             button.setObjectName("workflowStep")
             button.setCheckable(True)
-            button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
+            if stage == "audition":
+                button.clicked.connect(lambda: self.tabs.setCurrentWidget(self._audition_page))
+            else:
+                button.clicked.connect(lambda _, step=stage: self._open_workbench_stage(step))
             self.workflow_steps[stage] = button
-            steps.addWidget(button, 1)
-        layout.addWidget(workflow_track)
+            steps.addWidget(button)
+            if stage in ("measure", "plan", "audition"):
+                rule = QFrame()
+                rule.setObjectName("sectionRule")
+                rule.setFixedHeight(1)
+                steps.addWidget(rule, 1, Qt.AlignVCenter)
+        self.workflow_steps["spatial"].setToolTip("拖动控制板，调整试听 B 的声像位置")
+        heading_layout.addLayout(steps, 3)
+        layout.addWidget(heading)
+        heading_rule = QFrame()
+        heading_rule.setObjectName("sectionRule")
+        heading_rule.setFixedHeight(1)
+        layout.addWidget(heading_rule)
 
         next_card = QFrame()
         self.work_next_card = next_card
         next_card.setObjectName("workspaceHero")
         next_row = QHBoxLayout(next_card)
+        self._work_next_home = next_row
         next_row.setContentsMargins(12, 9, 12, 9)
         self.lbl_work_next = QLabel()
         self.lbl_work_next.setObjectName("sectionTitle")
@@ -993,9 +1149,6 @@ class MainWindow(QMainWindow):
         intro = QVBoxLayout()
         intro.setSpacing(6)
         intro.addStretch()
-        title = QLabel("测点与实测响应")
-        title.setObjectName("workspaceTitle")
-        intro.addWidget(title)
         self.lbl_work_count = QLabel()
         self.lbl_work_count.setObjectName("sectionTitle")
         intro.addWidget(self.lbl_work_count)
@@ -1018,34 +1171,31 @@ class MainWindow(QMainWindow):
         auto_panel = QFrame()
         auto_panel.setObjectName("planSurface")
         auto_layout = QVBoxLayout(auto_panel)
-        auto_layout.setContentsMargins(13, 10, 13, 11)
+        auto_layout.setContentsMargins(4, 0, 4, 0)
         auto_layout.setSpacing(7)
         plan_header = QHBoxLayout()
-        plan_title = QLabel("主听位校正")
-        plan_title.setObjectName("planTitle")
-        plan_header.addWidget(plan_title)
+        self.lbl_plan_legend = QLabel()
+        self.lbl_plan_legend.setObjectName("planLegend")
+        self.lbl_plan_legend.setWordWrap(True)
+        self.lbl_plan_legend.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        plan_header.addWidget(self.lbl_plan_legend, 1)
         self.lbl_plan_phase = QLabel()
         self.lbl_plan_phase.setObjectName("planPhase")
         plan_header.addWidget(self.lbl_plan_phase)
-        plan_header.addStretch(1)
         self.btn_auto_tune = QPushButton("一键智能调音")
+        self.btn_auto_tune.setObjectName("utilityButton")
         self.btn_auto_tune.clicked.connect(self._auto_tune)
         plan_header.addWidget(self.btn_auto_tune)
         auto_layout.addLayout(plan_header)
-        self.plan_overview = ResponseOverview()
-        self.plan_overview.setMinimumHeight(110)
+        self.plan_overview = ResponseOverview(expanded=True)
+        self.plan_overview.setMinimumHeight(180)
         self.plan_overview.setAccessibleName("主听位原始频响、校正预估与复测")
         auto_layout.addWidget(self.plan_overview, 1)
-        self.lbl_plan_legend = QLabel()
-        self.lbl_plan_legend.setObjectName("hint")
-        self.lbl_plan_legend.setWordWrap(True)
-        self.lbl_plan_legend.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        auto_layout.addWidget(self.lbl_plan_legend)
         self.lbl_plan_metrics = QLabel()
         self.lbl_plan_metrics.setObjectName("planMetrics")
         self.lbl_plan_metrics.setWordWrap(True)
-        self.lbl_plan_metrics.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        auto_layout.addWidget(self.lbl_plan_metrics)
+        self.lbl_plan_metrics.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.plan_dock_layout.addWidget(self.lbl_plan_metrics, 4)
         self.lbl_auto_plan = QLabel()
         self.lbl_auto_plan.setObjectName("hint")
         self.lbl_auto_plan.setWordWrap(True)
@@ -1134,12 +1284,14 @@ class MainWindow(QMainWindow):
         self.btn_work_verify = QPushButton("复测已应用 EQ")
         self.btn_work_verify.clicked.connect(self._start_verify_measure)
         filter_layout.addWidget(ActionGrid((self.btn_try_room, self.btn_reset_room)))
-        plan_actions = QHBoxLayout()
-        plan_actions.addWidget(self.btn_work_response, 1)
-        plan_actions.addWidget(self.btn_open_audition, 1)
-        auto_layout.addLayout(plan_actions)
+        self._plan_actions = QVBoxLayout()
+        self._plan_actions.setSpacing(7)
+        self._plan_actions.addWidget(self.btn_open_audition)
+        self._plan_actions.addWidget(self.btn_work_response)
+        self.plan_dock_layout.addLayout(self._plan_actions, 2)
         self.btn_plan_details = self._disclosure_button("校正诊断与低频试听选项", filters)
-        plan_page.addWidget(self.btn_plan_details)
+        self.btn_plan_details.setObjectName("utilityButton")
+        plan_page.addWidget(self.btn_plan_details, 0, Qt.AlignLeft)
         plan_page.addWidget(filters)
         spatial_page = self.workflow_pages["spatial"].layout()
         spatial_page.addWidget(self._build_spatial_controls())
@@ -1151,7 +1303,7 @@ class MainWindow(QMainWindow):
         self.lbl_work_apply_status.setWordWrap(True)
         apply_box.layout().addWidget(self.lbl_work_apply_status)
         self.btn_work_system_settings = QPushButton("查看系统 EQ 设置")
-        self.btn_work_system_settings.clicked.connect(lambda: self._show_sidebar("system"))
+        self.btn_work_system_settings.clicked.connect(lambda: self._open_settings("system"))
         apply_actions = QHBoxLayout()
         apply_actions.addWidget(self.btn_apply, 1)
         apply_actions.addWidget(self.btn_work_system_settings, 1)
@@ -1212,13 +1364,21 @@ class MainWindow(QMainWindow):
         return panel
 
     def _open_workbench_stage(self, stage):
+        self._workbench_stage = stage
         self._workbench_sidebar_section = {"measure": "measure", "apply": "system"}.get(stage, "tuning")
         self.tabs.setCurrentWidget(self.workbench_scroll)
         self._show_sidebar(self._workbench_sidebar_section)
-        self.work_next_card.setVisible(stage != "spatial")
+        self.workbench_title.setText({"measure": "测点与实测响应", "plan": "主听位校正",
+                                      "apply": "应用与复测", "spatial": "声像实验"}[stage])
+        self.work_next_card.setVisible(stage not in ("plan", "spatial"))
+        actions = self._plan_actions if stage == "plan" else self._work_next_home
+        if actions.indexOf(self.btn_work_next) < 0:
+            actions.insertWidget(0 if stage == "plan" else actions.count(), self.btn_work_next)
         for name, page in self.workflow_pages.items():
             page.setVisible(name == stage)
-            self.workflow_steps[name].setChecked(name == stage)
+        for name, button in self.workflow_steps.items():
+            button.setChecked(name == stage)
+        self._update_settings_dock()
         self.workbench_scroll.verticalScrollBar().setValue(0)
 
     def _run_next_work_action(self):
@@ -2207,7 +2367,7 @@ class MainWindow(QMainWindow):
         if single_position:
             message = "主听位方案已生成。可直接试听，也可补测左右两点。"
         elif len(self.measure_points) >= 3:
-            message = "全频方案已填入左侧。可查看各频段调整，或进入 A/B 试听。"
+            message = "全频方案已生成。可打开校正参数查看各频段调整，或进入 A/B 试听。"
         else:
             message = "演示方案已生成。"
         self.statusBar().showMessage(message, 6000)
@@ -2262,10 +2422,12 @@ class MainWindow(QMainWindow):
                                         f"低频目标 {self.spin_bass.value():+.1f} dB")
         room = f"房间校正 · {self.spin_low_limit.value():g}–{self.spin_high_limit.value():g} Hz"
         self.btn_advanced.setText(room + ("  −" if self.btn_advanced.isChecked() else "  ＋"))
+        self.btn_dock_room.setText(room)
         tone = "全频 EQ"
         if self._spectral_filters:
             tone += f" · 中高频 {self.spin_spectral_strength.value():g}%"
         self.btn_tone_options.setText(tone + ("  −" if self.btn_tone_options.isChecked() else "  ＋"))
+        self.btn_dock_tone.setText(tone)
         self.spin_spectral_strength.setEnabled(bool(self._spectral_filters))
         self.lbl_auto_upper.setText(self._spectral_summary())
         controls = self._tuning_controls()
@@ -2757,7 +2919,7 @@ class MainWindow(QMainWindow):
         elif scoped and not has_stereo_base:
             summary += " 分声道预估需要左右分别测量。"
         elif np.any(gain_range):
-            summary += " 蓝色虚线为所选测点的 EQ 预估。"
+            summary += "「校正后预估」虚线对应当前测点。"
         self.lbl_eq_summary.setText(summary)
         self._refresh_apo_ui()
         self._refresh_time_domain()
@@ -2776,7 +2938,7 @@ class MainWindow(QMainWindow):
         eq = self.current_eq
         if not point or not eq or "target" not in eq:
             self.plan_overview.set_curves(self.plan_overview.frequencies)
-            self.lbl_plan_legend.setText("完成主听位测量后可查看频响。")
+            self._refresh_plan_legend()
             return
         f = point["f"]
         fraction = float(self.cb_smooth.currentData() or 6)
@@ -2793,14 +2955,25 @@ class MainWindow(QMainWindow):
             verification = np.interp(f, self.verify_curve["f"], self._verified_response(fraction, reference))
         self.plan_overview.set_curves(f, target=eq["target"], response=original - reference,
                                       prediction=prediction, verification=verification)
-        legend = [("smooth", "原始实测"), ("target", "目标")]
-        if prediction is not None:
-            legend.append(("corr", "校正预估"))
-        if verification is not None:
-            legend.append(("verify", "应用后复测"))
-        self.lbl_plan_legend.setText("　".join(f'<span style="color:{COLORS[color]}">● {label}</span>'
-                                              for color, label in legend))
-        self.lbl_plan_legend.setAccessibleName("，".join(label for _, label in legend))
+        self._refresh_plan_legend()
+
+    def _refresh_plan_legend(self):
+        plot = self.plan_overview
+        if plot.response is None:
+            self.lbl_plan_legend.setText("完成主听位测量后可查看频响。")
+            self.lbl_plan_legend.setAccessibleName(self.lbl_plan_legend.text())
+            return
+        colors = current_colors()
+        legend = [("smooth", "━", "原始实测"), ("target", "┄", "目标")]
+        if plot.prediction is not None:
+            legend.append(("corr", "┄", "校正预估"))
+        if plot.verification is not None:
+            legend.append(("verify", "━", "应用后复测"))
+        self.lbl_plan_legend.setText("　".join(
+            f'<span style="color:{colors[color]}; font-weight:700">{mark}{mark}</span> '
+            f'<span style="color:{colors["text"]}">{label}</span>' for color, mark, label in legend
+        ))
+        self.lbl_plan_legend.setAccessibleName("，".join(label for _, _, label in legend))
 
     def _update_position_traces(self):
         positions = self._position_traces
@@ -2968,7 +3141,7 @@ class MainWindow(QMainWindow):
             before, after = (np.sqrt(np.mean((np.interp(grid, f, curve) - desired) ** 2))
                              for curve in (original, predicted))
             label = {"L": "左声道", "R": "右声道", "all": "测量通道"}[channel]
-            measurements.append(f"{label} {before:.2f} → {after:.2f}")
+            measurements.append((label, f"{before:.2f} → {after:.2f}"))
             summary.append(f"{label} {before:.2f} → {after:.2f} dB RMS")
             if len(treble) >= 16:
                 original_hf, predicted_hf = (np.interp(treble, f, curve) for curve in (original, predicted))
@@ -2983,7 +3156,10 @@ class MainWindow(QMainWindow):
                 summary.append("若高频整体偏暗，可做一次主听位原位复测，再生成单点方案。")
         else:
             summary.append("高频有效测量不足。检查扫频终点、校准范围和录音底噪。")
-        metrics = "目标偏差　" + "　".join(measurements) + " dB RMS"
+        if len({values for _, values in measurements}) == 1:
+            metrics = f"目标偏差　{measurements[0][1]} dB RMS"
+        else:
+            metrics = "目标偏差（dB RMS）\n" + "\n".join(f"{label}　{values}" for label, values in measurements)
         if treble_limits:
             metrics += f"\n高频 EQ　{min(treble_limits):+.1f} 至 {max(treble_limits):+.1f} dB"
         self.lbl_plan_metrics.setText(metrics)
@@ -3560,7 +3736,7 @@ class MainWindow(QMainWindow):
         self.btn_audition_bypass_system.setVisible(enabled)
         self.btn_audition_bypass_system.setEnabled(bool(saved) and ready and available)
         if not spec:
-            audition_hint = "请先在左侧选择播放用的音箱。"
+            audition_hint = "请先在下方选择播放用的音箱。"
         elif enabled:
             audition_hint = ("先旁路 AutoEQ 系统 EQ，以免试听时重复校正。" if ready
                              else "请先完成系统接入，再旁路 AutoEQ 系统 EQ。")
@@ -3708,7 +3884,7 @@ class MainWindow(QMainWindow):
             tip = "演示模式。可查看方案、频响和试听效果。"
         elif not self.btn_work_measure.isEnabled():
             button = self.btn_refresh
-            tip = "先在左侧选择音箱和麦克风。设备列表为空时可刷新。"
+            tip = "先在下方选择音箱和麦克风。设备列表为空时可刷新。"
         elif not points or selected.get("setup") != self._measurement_setup():
             button = self.btn_work_measure
             tip = ("设备或扫频设置已改变。恢复原设置，或重测主听位。"
@@ -3755,6 +3931,7 @@ class MainWindow(QMainWindow):
                 button = self.btn_apply if not apply_issue else self.btn_work_system_settings
             tip = apply_status
         self.lbl_work_next.setText(tip)
+        self.btn_work_next.setToolTip(tip)
         self._next_work_action = (stage, button) if button is not None and button.isEnabled() else None
         self.btn_work_next.setEnabled(self._next_work_action is not None)
         if self._next_work_action:

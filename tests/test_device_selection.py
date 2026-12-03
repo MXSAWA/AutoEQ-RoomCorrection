@@ -34,24 +34,28 @@ class TestDeviceSelection(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def test_splitter_drag_restores_width_and_keeps_compact_actions_reachable(self):
-        from app import QSS, configure_font
+        from app import configure_style, configure_font
 
         settings = MemorySettings()
         previous_style = self.app.styleSheet()
         previous_font = self.app.font()
         previous_theme = self.app.style().objectName()
+        previous_palette = self.app.palette()
+        self.addCleanup(self.app.setProperty, "autoEqTheme", self.app.property("autoEqTheme"))
+        self.addCleanup(self.app.setPalette, previous_palette)
         self.addCleanup(self.app.setStyleSheet, previous_style)
         self.addCleanup(self.app.setFont, previous_font)
         self.addCleanup(self.app.setStyle, previous_theme)
-        self.app.setStyle("Fusion")
         configure_font(self.app)
-        self.app.setStyleSheet(QSS)
+        configure_style(self.app)
         with patch.object(audio, "list_devices", return_value=([], [])), \
              patch.object(audio, "default_pair", return_value=(None, None)), \
              patch.object(apo, "read_state", return_value={"installed": False}):
             window = MainWindow(settings=settings)
             self.addCleanup(window.close)
             window.show()
+            self.assertTrue(window.sidebar_scroll.isHidden())
+            window.btn_settings.click()
             self.app.processEvents()
             handle = window.panel_splitter.handle(1)
             start = handle.rect().center()
@@ -67,6 +71,7 @@ class TestDeviceSelection(unittest.TestCase):
             reopened = MainWindow(settings=settings)
             self.addCleanup(reopened.close)
             reopened.show()
+            reopened.btn_settings.click()
             self.app.processEvents()
             self.assertEqual(reopened.panel_splitter.sizes()[0], width)
             reopened.resize(reopened.minimumSize())
@@ -105,7 +110,7 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertFalse(reopened.spin_tilt.isVisible())
             reopened.btn_target_options.click()
             self.assertTrue(reopened.spin_tilt.isVisible())
-            tab_bar = reopened.tabs.tabBar()
+            tab_bar = reopened.workspace_nav
             self.assertTrue(tab_bar.rect().contains(tab_bar.tabRect(reopened.tabs.count() - 1)))
             with patch.object(reopened.update_dialog, "raise_"), patch.object(reopened.update_dialog, "activateWindow"):
                 reopened.btn_updates.click()
@@ -126,6 +131,34 @@ class TestDeviceSelection(unittest.TestCase):
             viewport = response.viewport()
             visible_axis = reopened.plot_corr.mapTo(viewport, axis_point)
             self.assertTrue(viewport.rect().contains(visible_axis), (viewport.rect(), visible_axis))
+
+    def test_preview_theme_switch_keeps_curves_and_ranges_and_persists_choice(self):
+        from room_eq.theme import THEMES
+
+        settings = MemorySettings()
+        with patch.object(audio, "list_devices", return_value=([], [])), \
+             patch.object(audio, "default_pair", return_value=(None, None)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=settings)
+            self.addCleanup(window.close)
+            window._run_demo()
+            window._show_analysis(window.response_scroll)
+            plot = window.plot_resp
+            plot.set_axis_ranges(45, 1500, -10, 12)
+            ranges = plot.viewRange()
+            measured = plot.smooth.getData()[1].copy()
+            window.btn_theme.click()
+            self.assertEqual(settings.value("ui/theme"), "dark")
+            self.assertEqual(plot.smooth.opts["pen"].color().name(), THEMES["dark"]["smooth"])
+            np.testing.assert_array_equal(plot.smooth.getData()[1], measured)
+            self.assertEqual(plot.viewRange(), ranges)
+            self.assertIs(window.tabs.currentWidget(), window.analysis_tabs)
+            reopened = MainWindow(settings=settings)
+            self.addCleanup(reopened.close)
+            self.assertEqual(reopened.btn_theme.text(), "浅色")
+            reopened.btn_theme.click()
+            self.assertEqual(settings.value("ui/theme"), "light")
+            self.assertEqual(reopened.plot_resp.smooth.opts["pen"].color().name(), THEMES["light"]["smooth"])
 
     def test_workbench_recommends_next_action_and_opens_the_correct_pages(self):
         devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]

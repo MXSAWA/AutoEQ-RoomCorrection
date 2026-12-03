@@ -4,30 +4,43 @@ from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, QSize, Qt, Signal, QVariantAnimation
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRect, QRectF, QSize, Qt, Signal, QVariantAnimation
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QRadialGradient
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QGridLayout, QLabel,
-    QMenu, QSizePolicy, QStyle, QStyleOptionButton, QStyleOptionComboBox, QStyleOptionSpinBox, QStylePainter, QWidget,
+    QMenu, QPushButton, QSizePolicy, QStyle, QStyleOptionButton, QStyleOptionComboBox, QStyleOptionSpinBox,
+    QStylePainter, QWidget,
 )
 
-COLORS = {
-    "bg": "#151620",
-    "fg": "#b9bace",
-    "raw": "#777a91",
-    "smooth": "#71ebd4",
-    "target": "#edc576",
-    "corr": "#81b1ff",
-    "rta": "#61d3fa",
-    "peak": "#8b93a5",
-    "ref": "#c792ea",
-    "verify": "#ff9f43",
-}
+from .theme import THEMES, current_colors
+
+COLORS = THEMES["dark"]
 
 # 让所有图表跟随应用的深色主题
 pg.setConfigOptions(
     background=COLORS["bg"], foreground=COLORS["fg"], antialias=True
 )
+
+
+def recolor_curve(curve, color):
+    pen = pg.mkPen(curve.opts["pen"])
+    pen.setColor(QColor(color))
+    curve.setPen(pen)
+
+
+def apply_plot_theme(plot, colors):
+    plot.setBackground(colors["bg"])
+    for axis in (plot.getAxis("left"), plot.getAxis("bottom")):
+        axis.setPen(colors["fg"])
+        axis.setTextPen(colors["fg"])
+        axis.setTickPen(colors["zero"])
+    legend = plot.getPlotItem().legend
+    if legend is not None:
+        legend.setBrush(colors["panel"])
+        legend.setPen(colors["border"])
+        legend.setLabelTextColor(colors["text"])
+        for _, label in legend.items:
+            label.setText(label.text)
 
 
 def _downsample(f: np.ndarray, y: np.ndarray, n: int = 6000):
@@ -63,8 +76,27 @@ class SelectBox(QComboBox):
         arrow.lineTo(x, y + 2)
         arrow.lineTo(x + 3.5, y - 1.5)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(QColor("#e6e1f4" if self.isEnabled() else "#9293a6"), 1.5, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        colors = current_colors()
+        painter.setPen(QPen(QColor(colors["text" if self.isEnabled() else "disabled"]), 1.5,
+                            Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPath(arrow)
+
+
+class QuickAdjustButton(QPushButton):
+    """Open a settings section with a native disclosure indicator."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("quickAdjust")
+        self.setProperty("disclosure", True)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.rect = QRect(self.width() - 20, (self.height() - 10) // 2, 10, 10)
+        painter = QPainter(self)
+        self.style().drawPrimitive(QStyle.PE_IndicatorArrowDown, option, painter, self)
 
 
 class ToggleSwitch(QCheckBox):
@@ -101,18 +133,19 @@ class ToggleSwitch(QCheckBox):
         if self.layoutDirection() == Qt.LayoutDirection.RightToLeft:
             position = 1.0 - position
         enabled = self.isEnabled()
-        track = "#7cd8c1" if self.isChecked() else "#424456"
-        edge = "#b7fae9" if self.hasFocus() or self.underMouse() else "#717388"
+        colors = current_colors()
+        track = colors["accent"] if self.isChecked() else colors["handle"]
+        edge = colors["accent"] if self.hasFocus() or self.underMouse() else colors["handle"]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QColor(edge if enabled else "#4d5062"))
-        painter.setBrush(QColor(track if enabled else "#292b38"))
+        painter.setPen(QColor(edge if enabled else colors["border"]))
+        painter.setBrush(QColor(track if enabled else colors["panel"]))
         painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
         diameter = rect.height() - 5
         knob = QRectF(rect.left() + 2.5 + position * (rect.width() - rect.height()), rect.top() + 2.5,
                       diameter, diameter)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#fbf9ff" if enabled else "#8d8fa2"))
+        painter.setBrush(QColor(colors["switch_knob" if enabled else "disabled"]))
         painter.drawEllipse(knob)
 
 
@@ -126,6 +159,7 @@ class StepSpinBox(QDoubleSpinBox):
 
         option = QStyleOptionSpinBox()
         self.initStyleOption(option)
+        colors = current_colors()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         buttons = (
@@ -138,9 +172,9 @@ class StepSpinBox(QDoubleSpinBox):
                 continue
             enabled = self.isEnabled() and bool(option.stepEnabled & step)
             active = enabled and bool(option.activeSubControls & control)
-            surface = "#3b5056" if active else "#292b3a" if enabled else "#212330"
+            surface = colors["active" if active else "button" if enabled else "panel"]
             painter.fillRect(rect, QColor(surface))
-            painter.setPen(QColor("#4a4b60"))
+            painter.setPen(QColor(colors["border"]))
             painter.drawLine(rect.topLeft(), rect.bottomLeft())
             if direction < 0:
                 painter.drawLine(rect.bottomLeft(), rect.bottomRight())
@@ -149,7 +183,7 @@ class StepSpinBox(QDoubleSpinBox):
             arrow = QPainterPath(QPointF(x - 4, y - 2 * direction))
             arrow.lineTo(x, y + 2 * direction)
             arrow.lineTo(x + 4, y - 2 * direction)
-            color = "#b5f9e8" if active else "#eceaf9" if enabled else "#8f95ab"
+            color = colors["active_text" if active else "text" if enabled else "disabled"]
             painter.setPen(QPen(QColor(color), 1.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.drawPath(arrow)
 
@@ -384,11 +418,12 @@ class ActionGrid(QWidget):
 class ResponseOverview(QWidget):
     """Compact logarithmic preview of the target or current response."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, expanded=False):
         super().__init__(parent)
+        self.expanded = expanded
         self.setMinimumSize(185, 98)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self.frequencies = np.geomspace(20, 20000, 160)
+        self.frequencies = np.geomspace(20, 20000, 600 if expanded else 160)
         self.target = None
         self.response = None
         self.prediction = None
@@ -409,10 +444,12 @@ class ResponseOverview(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colors = current_colors()
         card = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QColor("#404154"))
-        painter.setBrush(QColor(COLORS["bg"]))
-        painter.drawRoundedRect(card, 11, 11)
+        if not self.expanded:
+            painter.setPen(QColor(colors["border"]))
+            painter.setBrush(QColor(colors["bg"]))
+            painter.drawRoundedRect(card, 8, 8)
 
         curves = [curve for curve in (self.target, self.response, self.prediction, self.verification) if curve is not None]
         low = min([-4] + [float(np.min(curve)) for curve in curves])
@@ -421,39 +458,46 @@ class ResponseOverview(QWidget):
         low = int(np.floor(low / step)) * step
         high = int(np.ceil(high / step)) * step
 
-        plot = card.adjusted(40, 12, -18, -21)
+        plot = card.adjusted(67 if self.expanded else 42, 13, -26, -28 if self.expanded else -21)
         font = QFont("Segoe UI")
-        font.setPixelSize(11)
+        font.setPixelSize(14 if self.expanded else 11)
         painter.setFont(font)
         for value in range(low, high + step, step):
             y = plot.bottom() - (value - low) * plot.height() / (high - low)
-            painter.setPen(QColor("#535669" if value == 0 else "#2e3041"))
+            painter.setPen(QColor(colors["zero" if value == 0 else "grid"]))
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
-            painter.setPen(QColor(COLORS["fg"]))
+            painter.setPen(QColor(colors["fg"]))
             label = f"{value:+d}" if value else "0"
-            if value == high:
+            if self.expanded or value == high:
                 label += " dB"
-            painter.drawText(QRectF(card.left() + 3, y - 7, 35, 14), Qt.AlignRight | Qt.AlignVCenter, label)
+            painter.drawText(QRectF(card.left() + 1, y - 10, plot.left() - card.left() - 10, 20),
+                             Qt.AlignRight | Qt.AlignVCenter, label)
 
         ticks = [(20, "20 Hz"), (100, "100"), (1000, "1k"), (20000, "20 kHz")]
-        if plot.width() > 300:
+        if self.expanded and plot.width() > 570:
+            ticks = [(20, "20 Hz"), (50, "50"), (100, "100"), (200, "200"), (500, "500"),
+                     (1000, "1k"), (2000, "2k"), (5000, "5k"), (10000, "10k"), (20000, "20 kHz")]
+        elif plot.width() > 300:
             ticks.insert(3, (5000, "5k"))
         for freq, label in ticks:
             x = plot.left() + np.log10(freq / 20) / 3 * plot.width()
-            painter.setPen(QColor("#2e3041"))
+            painter.setPen(QColor(colors["grid"]))
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
-            painter.setPen(QColor(COLORS["fg"]))
-            painter.drawText(QRectF(x - 20, plot.bottom() + 2, 40, 16), Qt.AlignCenter, label)
+            painter.setPen(QColor(colors["fg"]))
+            painter.drawText(QRectF(x - 28, plot.bottom() + 3, 56, 18), Qt.AlignCenter, label)
 
         if self.sweep_progress is not None:
             x = plot.left() + self.sweep_progress * plot.width()
             beam = QRectF(x - 22, plot.top(), 44, plot.height())
             highlight = QLinearGradient(beam.topLeft(), beam.topRight())
-            highlight.setColorAt(0, QColor(71, 222, 213, 0))
-            highlight.setColorAt(0.5, QColor(71, 222, 213, 68))
-            highlight.setColorAt(1, QColor(71, 222, 213, 0))
+            tint = QColor(colors["accent"])
+            tint.setAlpha(0)
+            highlight.setColorAt(0, tint)
+            highlight.setColorAt(1, tint)
+            tint.setAlpha(55)
+            highlight.setColorAt(0.5, tint)
             painter.fillRect(beam.intersected(plot), highlight)
-            painter.setPen(QPen(QColor("#71ebd4"), 1.2))
+            painter.setPen(QPen(QColor(colors["accent"]), 1.2))
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
 
         painter.save()
@@ -471,33 +515,30 @@ class ResponseOverview(QWidget):
             return path
 
         if curves:
-            color = COLORS["smooth"] if self.response is not None else COLORS["target"]
+            color = colors["smooth"] if self.response is not None else colors["target"]
             line = curve_path(self.response if self.response is not None else self.target)
-            area = QPainterPath(line)
-            area.lineTo(plot.bottomRight())
-            area.lineTo(plot.bottomLeft())
-            area.closeSubpath()
-            gradient = QLinearGradient(plot.topLeft(), plot.bottomLeft())
-            tint = QColor(color)
-            tint.setAlpha(68)
-            gradient.setColorAt(0, tint)
-            tint.setAlpha(0)
-            gradient.setColorAt(1, tint)
-            painter.fillPath(area, gradient)
+            if not self.expanded:
+                area = QPainterPath(line)
+                area.lineTo(plot.bottomRight())
+                area.lineTo(plot.bottomLeft())
+                area.closeSubpath()
+                gradient = QLinearGradient(plot.topLeft(), plot.bottomLeft())
+                tint = QColor(color)
+                tint.setAlpha(50)
+                gradient.setColorAt(0, tint)
+                tint.setAlpha(0)
+                gradient.setColorAt(1, tint)
+                painter.fillPath(area, gradient)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            glow = QColor(color)
-            glow.setAlpha(42)
-            painter.setPen(QPen(glow, 6))
-            painter.drawPath(line)
-            painter.setPen(QPen(QColor(color), 2))
+            painter.setPen(QPen(QColor(color), 2.4))
             painter.drawPath(line)
             if self.target is not None and self.response is not None:
-                painter.setPen(QPen(QColor(COLORS["target"]), 1.25, Qt.PenStyle.DashLine))
+                painter.setPen(QPen(QColor(colors["target"]), 1.6, Qt.PenStyle.DashLine))
                 painter.drawPath(curve_path(self.target))
             for curve, color, line_style in ((self.prediction, "corr", Qt.DashLine),
                                              (self.verification, "verify", Qt.SolidLine)):
                 if curve is not None:
-                    painter.setPen(QPen(QColor(COLORS[color]), 1.8, line_style))
+                    painter.setPen(QPen(QColor(colors[color]), 1.8, line_style))
                     painter.drawPath(curve_path(curve))
         painter.restore()
 
@@ -534,29 +575,30 @@ class AuditionWaveform(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        colors = current_colors()
         panel = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        painter.setPen(QColor("#424355"))
-        painter.setBrush(QColor(COLORS["bg"]))
+        painter.setPen(QColor(colors["border"]))
+        painter.setBrush(QColor(colors["bg"]))
         painter.drawRoundedRect(panel, 13, 13)
         plot = panel.adjusted(13, 11, -13, -11)
         middle = plot.center().y()
-        painter.setPen(QColor("#2d2f42"))
+        painter.setPen(QColor(colors["grid"]))
         for i in range(9):
             x = plot.left() + i * plot.width() / 8
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
         if not len(self.peaks):
-            painter.setPen(QColor(COLORS["fg"]))
+            painter.setPen(QColor(colors["fg"]))
             painter.drawText(plot, Qt.AlignmentFlag.AlignCenter, "打开音频文件或载入测试信号")
             return
         cursor = plot.left() + self.position * plot.width()
-        read = QPen(QColor("#65e8d1"), 2)
-        unread = QPen(QColor("#948bbf"), 2)
+        read = QPen(QColor(colors["smooth"]), 2)
+        unread = QPen(QColor(colors["raw"]), 2)
         for index, peak in enumerate(self.peaks):
             x = plot.left() + (index + 0.5) * plot.width() / len(self.peaks)
             height = max(0.5, 0.46 * peak * plot.height())
             painter.setPen(read if x <= cursor else unread)
             painter.drawLine(QPointF(x, middle - height), QPointF(x, middle + height))
-        painter.setPen(QPen(QColor("#a1fdeb"), 1.2))
+        painter.setPen(QPen(QColor(colors["accent"]), 1.2))
         painter.drawLine(QPointF(cursor, plot.top()), QPointF(cursor, plot.bottom()))
 
 
@@ -613,13 +655,21 @@ class FrequencyPlot(pg.PlotWidget):
             self.addItem(line, ignoreBounds=True)
         self.cursor_readout = QLabel(self.viewport())
         self.cursor_readout.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.cursor_readout.setStyleSheet(
-            "color:#faf6ff; background:#2e2e41; border:1px solid #666781; border-radius:7px; padding:4px 7px;"
-        )
         self.cursor_readout.hide()
         self.viewport().setMouseTracking(True)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._axis_menu)
+
+    def apply_theme(self, colors):
+        apply_plot_theme(self, colors)
+        for line in (self.cursor_x, self.cursor_y):
+            line.setPen(colors["cursor"], width=1, style=Qt.DashLine)
+        self.cursor_readout.setStyleSheet(
+            f"color:{colors['text']}; background:{colors['panel']}; border:1px solid {colors['border']};"
+            "border-radius:7px; padding:4px 7px;"
+        )
+        for curve, token in self._theme_curves:
+            recolor_curve(curve, colors[token])
 
     def _move_cursor(self, position):
         view = self.getViewBox()
@@ -692,7 +742,7 @@ class FrequencyPlot(pg.PlotWidget):
         limits = menu.addAction("设置坐标范围…")
         reset = menu.addAction("恢复默认坐标范围")
         legend = self.getPlotItem().legend
-        if legend is not None:
+        if legend is not None and legend.items:
             menu.addSeparator()
             show_legend = menu.addAction("显示图例")
             show_legend.setCheckable(True)
@@ -788,6 +838,16 @@ class ResponsePlot(FrequencyPlot):
                 ("主听位", "左侧测点", "右侧测点", "左侧外测点", "右侧外测点"), self.position_curves
             )
         )
+        self._theme_curves = (
+            (self.raw, "raw"), (self.smooth, "smooth"), (self.target, "target"), (self.ref, "ref"),
+            (self.verify, "verify"), (self.prediction, "corr"), *zip(self.channel_curves, ("left", "right")),
+        )
+        self.apply_theme(current_colors())
+
+    def apply_theme(self, colors):
+        super().apply_theme(colors)
+        for curve, color in zip(self.position_curves, colors["positions"], strict=True):
+            recolor_curve(curve, color)
 
     def set_positions(self, positions, *, excluded=None):
         for index, curve in enumerate(self.position_curves):
@@ -867,11 +927,19 @@ class CorrectionPlot(FrequencyPlot):
         self.addItem(self.zero)
         self.curve = self.plot(pen=pg.mkPen(COLORS["corr"], width=2.2))
         self.addLegend(offset=(-12, -12), labelTextColor="#d5e7f7")
+        self.plotItem.legend.setOpacity(0)
         self.channel_curves = [self.plot(pen=pg.mkPen(color, width=1.8)) for color in ("#be94f2", "#f4a76b")]
         self._cursor_traces = (("EQ 增益", self.curve), ("左", self.channel_curves[0]), ("右", self.channel_curves[1]))
+        self._theme_curves = ((self.curve, "corr"), *zip(self.channel_curves, ("left", "right")))
+        self.apply_theme(current_colors())
+
+    def apply_theme(self, colors):
+        super().apply_theme(colors)
+        self.zero.setPen(colors["zero"], style=Qt.DashLine)
 
     def set_data(self, f, corr_db, channels=()):
         legend = self.plotItem.legend
+        legend.setOpacity(1 if channels else 0)
         if channels:
             self.curve.setData([], [])
             for index, (curve, db) in enumerate(zip(self.channel_curves, channels, strict=True)):
@@ -897,6 +965,8 @@ class RtaPlot(FrequencyPlot):
         self.curve = self.plot(pen=pg.mkPen(COLORS["rta"], width=1.8))
         self.peak = self.plot(pen=pg.mkPen(COLORS["peak"], width=1, style=Qt.DashLine))
         self._cursor_traces = (("频谱", self.curve), ("峰值", self.peak))
+        self._theme_curves = ((self.curve, "rta"), (self.peak, "peak"))
+        self.apply_theme(current_colors())
 
     def set_data(self, f, db, peak_db=None):
         self.curve.setData(f, db)

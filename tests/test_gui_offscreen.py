@@ -69,12 +69,15 @@ class TestFrequencyPlot(unittest.TestCase):
 
 class TestStepSpinBox(unittest.TestCase):
     def test_dark_theme_shows_arrows_and_preserves_native_stepping(self):
-        from app import QSS
+        from room_eq.theme import apply_theme
 
         app = QApplication.instance() or QApplication([])
+        self.addCleanup(app.setProperty, "autoEqTheme", app.property("autoEqTheme"))
+        self.addCleanup(app.setPalette, app.palette())
+        self.addCleanup(app.setStyleSheet, app.styleSheet())
+        apply_theme(app, "dark")
         spin = StepSpinBox()
         self.addCleanup(spin.close)
-        spin.setStyleSheet(QSS)
         spin.setRange(3, 30)
         spin.setValue(10)
         spin.show()

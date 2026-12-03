@@ -8,7 +8,8 @@ from PySide6.QtCore import QRectF, QSignalBlocker, Qt
 from PySide6.QtWidgets import QGridLayout, QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
 from . import dsp, tuning
-from .widgets import COLORS, FrequencyAxis, SelectBox
+from .theme import current_colors
+from .widgets import COLORS, FrequencyAxis, SelectBox, apply_plot_theme, recolor_curve
 
 
 class TimeDomainPanel(QWidget):
@@ -73,9 +74,7 @@ class TimeDomainPanel(QWidget):
             cursor.setZValue(10)
             self.decay_plot.addItem(cursor, ignoreBounds=True)
             cursor.hide()
-        color_map = pg.ColorMap([0, .28, .58, .82, 1], [
-            COLORS["bg"], "#454270", "#237f94", "#63d4a9", "#f7d284",
-        ])
+        color_map = pg.ColorMap([0, .28, .58, .82, 1], current_colors()["decay"])
         self.color_bar = pg.ColorBarItem(values=(-50, 0), colorMap=color_map, label="相对电平 dB", interactive=False)
         self.color_bar.setImageItem(self.decay_image, insert_in=self.decay_plot.getPlotItem())
         self.charts.addWidget(self.decay_plot)
@@ -105,6 +104,19 @@ class TimeDomainPanel(QWidget):
         for control in (self.channel, self.view, self.stage, self.window_ms):
             control.currentIndexChanged.connect(self._render)
         self._update_channels()
+        self.apply_theme(current_colors())
+
+    def apply_theme(self, colors):
+        for plot in (self.decay_plot, self.impulse_plot):
+            apply_plot_theme(plot, colors)
+        self.color_bar.setColorMap(pg.ColorMap([0, .28, .58, .82, 1], colors["decay"]))
+        axis = self.color_bar.getAxis("right")
+        axis.setPen(colors["fg"])
+        axis.setTextPen(colors["fg"])
+        for cursor in self.decay_cursor:
+            cursor.setPen(colors["cursor"], style=Qt.DashLine)
+        for curve, token in zip(self.impulse_curves, ("smooth", "corr", "verify"), strict=True):
+            recolor_curve(curve, colors[token])
 
     def set_measurements(self, points, eq, verified):
         keep_point = bool(points and self._points and points[0][1] is self._points[0][1])
