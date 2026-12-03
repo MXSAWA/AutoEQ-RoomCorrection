@@ -6,6 +6,8 @@ from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
 
+DEFAULT_THEME = "dark"
+
 THEMES = {
     "light": {
         "window": "#faf8f6", "panel": "#f2f0ed", "field": "#fcfaf8", "button": "#f3f1ef",
@@ -169,7 +171,7 @@ QToolTip { background: $panel; color: $text; border: 1px solid $border; padding:
 
 def current_colors():
     app = QApplication.instance()
-    return THEMES.get(app.property("autoEqTheme") if app else None, THEMES["dark"])
+    return THEMES.get(app.property("autoEqTheme") if app else None, THEMES[DEFAULT_THEME])
 
 
 def apply_theme(app, name):

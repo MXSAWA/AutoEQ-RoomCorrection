@@ -170,6 +170,8 @@ class TestDeviceSelection(unittest.TestCase):
              patch.object(apo, "read_state", return_value={}):
             window = MainWindow(settings=settings)
             self.addCleanup(window.close)
+            self.assertEqual(self.app.property("autoEqTheme"), "dark")
+            self.assertEqual(window.btn_theme.text(), "浅色")
             window._run_demo()
             window._show_analysis(window.response_scroll)
             plot = window.plot_resp
@@ -177,17 +179,17 @@ class TestDeviceSelection(unittest.TestCase):
             ranges = plot.viewRange()
             measured = plot.smooth.getData()[1].copy()
             window.btn_theme.click()
-            self.assertEqual(settings.value("ui/theme"), "dark")
-            self.assertEqual(plot.smooth.opts["pen"].color().name(), THEMES["dark"]["smooth"])
+            self.assertEqual(settings.value("ui/theme"), "light")
+            self.assertEqual(plot.smooth.opts["pen"].color().name(), THEMES["light"]["smooth"])
             np.testing.assert_array_equal(plot.smooth.getData()[1], measured)
             self.assertEqual(plot.viewRange(), ranges)
             self.assertIs(window.tabs.currentWidget(), window.analysis_tabs)
             reopened = MainWindow(settings=settings)
             self.addCleanup(reopened.close)
-            self.assertEqual(reopened.btn_theme.text(), "浅色")
+            self.assertEqual(reopened.btn_theme.text(), "深色")
             reopened.btn_theme.click()
-            self.assertEqual(settings.value("ui/theme"), "light")
-            self.assertEqual(reopened.plot_resp.smooth.opts["pen"].color().name(), THEMES["light"]["smooth"])
+            self.assertEqual(settings.value("ui/theme"), "dark")
+            self.assertEqual(reopened.plot_resp.smooth.opts["pen"].color().name(), THEMES["dark"]["smooth"])
 
     def test_workbench_recommends_next_action_and_opens_the_correct_pages(self):
         devices = [{"name": "Test audio", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}]

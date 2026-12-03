@@ -43,10 +43,10 @@ def configure_font(app):
 
 
 def configure_style(app):
-    from room_eq.theme import apply_theme
+    from room_eq.theme import DEFAULT_THEME, apply_theme
 
     app.setStyle("Fusion")
-    apply_theme(app, "light")
+    apply_theme(app, DEFAULT_THEME)
 
 
 def main() -> int:

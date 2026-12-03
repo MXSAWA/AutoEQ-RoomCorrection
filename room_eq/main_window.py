@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
-from .theme import THEMES, apply_theme, current_colors
+from .theme import DEFAULT_THEME, THEMES, apply_theme, current_colors
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
@@ -106,8 +106,8 @@ class MainWindow(QMainWindow):
     def __init__(self, settings=None):
         super().__init__()
         self._settings = settings if settings is not None else QSettings("RoomEQ", "RoomEQ")
-        theme = str(self._settings.value("ui/theme", "light"))
-        self._theme = theme if theme in THEMES else "light"
+        theme = str(self._settings.value("ui/theme", DEFAULT_THEME))
+        self._theme = theme if theme in THEMES else DEFAULT_THEME
         app = QApplication.instance()
         if app.property("autoEqTheme") != self._theme:
             apply_theme(app, self._theme)
