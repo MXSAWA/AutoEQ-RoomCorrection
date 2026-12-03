@@ -14,6 +14,23 @@ from room_eq import apo  # noqa: E402
 
 
 class TestConfigBlock(unittest.TestCase):
+    def test_delay_and_polarity_survive_system_bypass_round_trip(self):
+        from room_eq import tuning
+
+        text = "\n".join(("Channel: all", tuning.balance_apo_line((-3, 0), (-1, 1)),
+                          *tuning.delay_apo_lines((.71, 0))))
+        with tempfile.TemporaryDirectory() as directory:
+            file = os.path.join(directory, "config.txt")
+            for enabled in (True, False, True):
+                with open(file, "w", encoding="utf-8") as handle:
+                    handle.write(apo.build_block(text, 0, enabled))
+                state = apo.read_state(file)
+                self.assertEqual(state["enabled"], enabled)
+                self.assertEqual(state["eq"]["text"], text)
+                self.assertEqual(tuning.parse_delay_ms(state["eq"]["text"]), (.71, 0))
+                self.assertEqual(tuning.parse_polarity(state["eq"]["text"]), (-1, 1))
+                self.assertEqual(tuning.parse_balance_db(state["eq"]["text"]), (-3, 0))
+
     def test_stereo_balance_survives_system_bypass_round_trip(self):
         from room_eq import tuning
 

@@ -97,11 +97,16 @@ class MeasurementWorker(QThread):
                     return
             self._checking_level = False
             responses, impulses, peaks, noise_checks = [], [], [], []
+            arrival_difference_ms = None
             for self._sweep_index in range(self._sweep_count):
                 if self._cancel.is_set():
                     raise audio.MeasurementCancelled()
                 params["channel"] = self._sweep_index
                 self.sweep_started.emit(self._sweep_index, self._sweep_count)
+                params["timing_probe"] = (
+                    bool(params.get("measure_alignment")) and self._sweep_count == 2
+                    and self._sweep_index == 0 and not params.get("extra_point")
+                )
                 fs, rec, sweep = self._record_channel(params)
                 if self._cancel.is_set():
                     raise audio.MeasurementCancelled()
@@ -110,6 +115,10 @@ class MeasurementWorker(QThread):
                 params["samplerate"] = fs
                 f1 = min(float(params["f1"]), fs / 2 * 0.95)
                 lead = int(params.get("noise_preroll", 0) * fs)
+                if params["timing_probe"]:
+                    sweep_end = lead + len(sweep) + int(params.get("tail", 1.5) * fs)
+                    arrival_difference_ms = audio.stereo_arrival_difference(rec[sweep_end:], fs)
+                    rec = rec[:sweep_end]
                 if lead:
                     check = dsp.sweep_snr(rec, fs, lead, len(sweep))
                     if check is not None:
@@ -143,6 +152,7 @@ class MeasurementWorker(QThread):
                     "snr": snr,
                     "clip": clip,
                     "channels": self._sweep_count,
+                    "arrival_difference_ms": arrival_difference_ms,
                     "extra_point": params.get("extra_point", False),
                     "repeat_primary": params.get("repeat_primary", False),
                     "point_index": params.get("point_index", 0),
@@ -362,7 +372,7 @@ class PrepareWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, data: np.ndarray, fs_in: float, fs_out: float, h=None, parent=None, filters=(), *, perceptual=False,
-                 room_filters=None, force_stereo=False):
+                 room_filters=None, force_stereo=False, delay_ms=(0, 0), trim_db=(0, 0), polarity=(1, 1)):
         super().__init__(parent)
         self.data = np.asarray(data, dtype=np.float64)
         self.fs_in = float(fs_in)
@@ -372,12 +382,14 @@ class PrepareWorker(QThread):
         self.room_filters = tuple(room_filters) if room_filters is not None else None
         self.perceptual = perceptual
         self.force_stereo = force_stereo
+        self.delay_ms, self.trim_db, self.polarity = delay_ms, trim_db, polarity
 
     def run(self):
         try:
             self.ready.emit(dsp.prepare_audition_pair(
                 self.data, self.fs_in, self.fs_out, self.h, self.filters, include_room=True, perceptual=self.perceptual,
                 room_filters=self.room_filters, force_stereo=self.force_stereo,
+                delay_ms=self.delay_ms, trim_db=self.trim_db, polarity=self.polarity,
             ))
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))

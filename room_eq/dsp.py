@@ -430,14 +430,27 @@ def programme_loudness_power(data, fs):
     return float(np.mean(blocks[blocks >= 0.1 * np.mean(blocks)]))
 
 
+def delay_audio(samples, fs, delay_ms):
+    """Delay a channel to the nearest sample and preserve the original buffer length."""
+    shift = round(delay_ms * fs / 1000)
+    if not shift:
+        return samples
+    result = np.zeros_like(samples)
+    if shift < len(samples):
+        result[shift:] = samples[:-shift]
+    return result
+
+
 def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_room=False, perceptual=False,
-                          room_filters=None, force_stereo=False):
+                          room_filters=None, force_stereo=False, delay_ms=(0, 0), trim_db=(0, 0),
+                          polarity=(1, 1)):
     """保留声道、补偿 FIR 延迟，并对 A/B 使用相同的峰值余量。"""
     a = np.asarray(resample_fft(data, fs_in, fs_out), dtype=float)
     if a.size == 0 or not np.all(np.isfinite(a)):
         raise ValueError("试听音频为空或包含无效采样")
     room_filters = filters if room_filters is None else room_filters
-    stereo = force_stereo or any(filt.channel != "all" for filt in (*filters, *room_filters))
+    aligned = any(delay_ms) or any(trim_db) or polarity != (1, 1)
+    stereo = force_stereo or aligned or any(filt.channel != "all" for filt in (*filters, *room_filters))
     if stereo and (a.ndim == 1 or a.shape[1] == 1):
         a = np.repeat(a.reshape(-1, 1), 2, axis=1)
     if filters or room_filters:
@@ -449,6 +462,11 @@ def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_ro
         b = room = a
     if h is not None:
         b = apply_aligned_fir(b, h)
+    if aligned:
+        b = np.column_stack([
+            delay_audio(b[:, index], fs_out, delay_ms[index]) * polarity[index] * 10 ** (trim_db[index] / 20)
+            for index in range(2)
+        ])
     signals = {False: a, True: b}
     if include_room and room_filters:
         signals["room"] = room

@@ -11,6 +11,35 @@ from room_eq.workers import MeasurementWorker, PlayWorker
 import sounddevice as sd
 
 
+class TestStereoAlignment(unittest.TestCase):
+    def test_shared_capture_measures_relative_delay_and_rejects_inconsistent_probes(self):
+        fs = 48000
+        signal, spacing, tail = audio.timing_signal(fs)
+        rng = np.random.default_rng(2)
+        for shift in (35, -48):
+            recording = rng.normal(0, .0001, 4 * spacing + tail)
+            for index, channel in enumerate(audio.TIMING_CHANNELS):
+                # Common clock drift cancels across the repeated pairs.
+                start = index * spacing + 1300 + index + shift * channel
+                recording[start:start + len(signal)] += signal * (.02 if channel else .03)
+            self.assertAlmostEqual(audio.stereo_arrival_difference(recording, fs), shift * 1000 / fs, delta=.02)
+            recording[spacing:2*spacing] = 0
+            self.assertIsNone(audio.stereo_arrival_difference(recording, fs))
+
+    def test_full_audition_applies_delay_trim_and_polarity(self):
+        fs = 48000
+        data = np.zeros((4800, 2))
+        data[50] = 1
+        pair = dsp.prepare_audition_pair(
+            data, fs, fs, include_room=True, delay_ms=(.75, 0), trim_db=(-6, 0), polarity=(-1, 1),
+        )
+        self.assertEqual(tuple(np.argmax(np.abs(pair[False]), axis=0)), (50, 50))
+        self.assertEqual(tuple(np.argmax(np.abs(pair[True]), axis=0)), (86, 50))
+        self.assertAlmostEqual(pair[True][86, 0] / pair[True][50, 1], -10 ** (-6/20), places=6)
+        self.assertIn(86, np.flatnonzero(pair[True][:, 0]))
+        self.assertEqual(np.count_nonzero(pair[True][:, 0]), 1)
+
+
 class TestSpatialTuning(unittest.TestCase):
     def setUp(self):
         self.f = np.geomspace(20, 20000, 2048)

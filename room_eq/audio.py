@@ -206,6 +206,53 @@ def _open_with_retry(kind: str, idx: int, fs: int, spec: dict | None, callback, 
     raise RuntimeError(f"无法打开{kind}设备")
 
 
+TIMING_CHANNELS = (0, 1, 1, 0)
+
+
+def timing_signal(fs):
+    """Identical probes for left and right, with room for the recorded tail."""
+    signal = dsp.exponential_sweep(fs, 1200, min(8500, fs * .4), .055, 1, fade=.008)
+    return signal, round(.22 * fs), round(.40 * fs)
+
+
+def stereo_arrival_difference(recording, fs):
+    """Measure right minus left in ms within a single input/output capture."""
+    from scipy.signal import correlate
+
+    signal, spacing, tail = timing_signal(fs)
+    size = spacing * len(TIMING_CHANNELS) + tail
+    if len(recording) != size:
+        return None
+    recording = np.asarray(recording, dtype=float)
+    correlated = np.abs(correlate(recording, signal.astype(float), mode="valid", method="fft"))
+    starts = np.arange(len(TIMING_CHANNELS)) * spacing
+    search = round(.30 * fs)
+    envelopes = np.array([correlated[start:start + search] for start in starts])
+    best = int(np.argmax(np.min(envelopes, axis=0)))
+    # A channel can arrive earlier or later than the capture's shared latency.
+    # Build the initial anchor from all four probes with a tolerance for that difference.
+    if np.min(envelopes[:, best]) < .25 * np.min(envelopes.max(axis=1)):
+        best = int(np.argmax(envelopes[0]))
+    radius = round(.020 * fs)
+    arrivals = []
+    signal_energy = float(signal @ signal)
+    for start in starts:
+        lo = max(1, start + best - radius)
+        hi = min(len(correlated) - 1, start + best + radius + 1)
+        index = lo + int(np.argmax(correlated[lo:hi]))
+        match = recording[index:index + len(signal)]
+        if correlated[index] < .16 * np.sqrt(signal_energy * np.dot(match, match)) or np.max(np.abs(match)) < .0004:
+            return None
+        before, peak, after = correlated[index - 1:index + 2]
+        curvature = 2 * (2 * peak - before - after)
+        fraction = (after - before) / curvature if curvature > 0 else 0
+        arrivals.append((index - start + fraction) * 1000 / fs)
+    differences = arrivals[1] - arrivals[0], arrivals[2] - arrivals[3]
+    if abs(differences[0] - differences[1]) > .18 or max(map(abs, differences)) > 18:
+        return None
+    return round(sum(differences) / 2, 3)
+
+
 def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_event=None):
     """同步执行扫频测量（在后台线程中调用）。
 
@@ -245,6 +292,16 @@ def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_ev
     total = lead + len(sweep) + int(tail * fs)
     out_buf = np.zeros(total, dtype=np.float32)
     out_buf[lead : lead + len(sweep)] = sweep
+    if params.get("timing_probe"):
+        signal, spacing, tail_frames = timing_signal(fs)
+        pulses = np.zeros((out_buf.size + spacing * len(TIMING_CHANNELS) + tail_frames, 2), dtype=np.float32)
+        pulses[:out_buf.size, channel] = out_buf
+        for index, speaker in enumerate(TIMING_CHANNELS):
+            start = out_buf.size + index * spacing
+            pulses[start:start + len(signal), speaker] = signal * amplitude * .55
+        total = len(pulses)
+    else:
+        pulses = None
     rec = np.zeros(total, dtype=np.float32)
     out_pos = {"pos": 0}
     in_pos = {"pos": 0}
@@ -261,7 +318,10 @@ def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_ev
         p = out_pos["pos"]
         n = min(frames, total - p)
         outdata.fill(0)
-        outdata[:n, channel] = out_buf[p : p + n]
+        if pulses is None:
+            outdata[:n, channel] = out_buf[p : p + n]
+        else:
+            outdata[:n] = pulses[p : p + n]
         out_pos["pos"] += n
         if progress_cb is not None:
             progress_cb(out_pos["pos"], total)

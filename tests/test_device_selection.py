@@ -300,6 +300,34 @@ class TestDeviceSelection(unittest.TestCase):
             self.assertEqual(window.cb_response_point.currentText(), "主听位（最新）")
             self.assertEqual(window.cb_response_point.count(), 1)
 
+    def test_main_seat_applies_measured_delay_and_can_add_trim_and_polarity(self):
+        device = {"name": "Stereo test", "hostapi": 0, "max_output_channels": 2, "max_input_channels": 1}
+        with patch.object(audio, "list_devices", return_value=([device], [{"name": "Windows WASAPI"}])), \
+             patch.object(audio, "default_pair", return_value=(0, 0)), \
+             patch.object(apo, "read_state", return_value={}):
+            window = MainWindow(settings=MemorySettings())
+            self.addCleanup(window.close)
+            f = np.geomspace(20, 20000, 1600)
+            baseline = np.zeros_like(f)
+            window._on_measure_finished({
+                "f": f, "fs": 48000, "f0": 20, "f1": 20000, "raw_db": baseline,
+                "channel_db": (baseline + 3, baseline), "arrival_difference_ms": .731,
+                "channels": 2, "clip": .25, "setup": window._measurement_setup(),
+            })
+            window.btn_work_next.click()
+            self.assertEqual(window.current_eq["delay_ms"], (.73, 0))
+            self.assertEqual(tuning.parse_delay_ms(window.current_eq["text"]), (.73, 0))
+            self.assertIn("左 0.73 ms", window.lbl_single_fit_note.text())
+            window.btn_match_stereo_level.click()
+            self.assertEqual(window.current_eq["trim_db"], (-3, 0))
+            window.alignment_controls[1][2].setChecked(True)
+            window._recompute_pending()
+            self.assertEqual(tuning.parse_polarity(window.current_eq["text"]), (1, -1))
+            window.chk_auto_alignment.setChecked(False)
+            window.alignment_controls[0][0].setValue(.42)
+            window.btn_auto_tune.click()
+            self.assertEqual(window.current_eq["delay_ms"], (.42, 0))
+
     def test_workbench_separates_microphone_position_from_sweep_channel(self):
         devices = [{
             "name": "Test audio", "hostapi": 0,

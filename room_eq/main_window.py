@@ -112,6 +112,7 @@ class MainWindow(QMainWindow):
         self._measure_pending = False
         self._active_measurement = None
         self._last_level_setup = None
+        self._alignment_output = None
         self._level_check_passed = False
         self.current_eq = None
         self._verify_eq = None
@@ -1299,6 +1300,7 @@ class MainWindow(QMainWindow):
         plan_page.addWidget(self.btn_plan_details, 0, Qt.AlignLeft)
         plan_page.addWidget(filters)
         spatial_page = self.workflow_pages["spatial"].layout()
+        spatial_page.addWidget(self._build_alignment_controls())
         spatial_page.addWidget(self._build_spatial_controls())
         spatial_page.addStretch(1)
 
@@ -1331,6 +1333,138 @@ class MainWindow(QMainWindow):
         workbench.setProperty("workspacePage", True)
         self.tabs.insertTab(0, self.workbench_scroll, "调音工作台")
         self._open_workbench_stage("measure")
+
+    def _build_alignment_controls(self):
+        self.alignment_panel = panel = self._group("左右声道校准")
+        layout = panel.layout()
+        grid = QGridLayout()
+        for column, label in enumerate(("声道", "延迟", "电平", "反相")):
+            grid.addWidget(QLabel(label), 0, column)
+        self.alignment_controls = []
+        for row, label in enumerate(("左", "右"), 1):
+            delay = StepSpinBox()
+            delay.setRange(0, 60)
+            delay.setDecimals(2)
+            delay.setSingleStep(.05)
+            delay.setSuffix(" ms")
+            delay.setAccessibleName(f"{label}声道延迟")
+            trim = StepSpinBox()
+            trim.setRange(-12, 0)
+            trim.setSingleStep(.1)
+            trim.setDecimals(1)
+            trim.setSuffix(" dB")
+            trim.setAccessibleName(f"{label}声道电平衰减")
+            flip = ToggleSwitch("")
+            flip.setAccessibleName(f"{label}声道反相")
+            delay.valueChanged.connect(self._manual_delay_changed)
+            trim.valueChanged.connect(self._alignment_changed)
+            flip.toggled.connect(self._alignment_changed)
+            self.alignment_controls.append((delay, trim, flip))
+            grid.addWidget(QLabel(label), row, 0)
+            grid.addWidget(delay, row, 1)
+            grid.addWidget(trim, row, 2)
+            grid.addWidget(flip, row, 3)
+        layout.addLayout(grid)
+        self.chk_auto_alignment = ToggleSwitch("单点调音自动对齐左右时间")
+        self.chk_auto_alignment.setChecked(True)
+        layout.addWidget(self.chk_auto_alignment)
+        self.lbl_alignment = QLabel()
+        self.lbl_alignment.setObjectName("hint")
+        self.lbl_alignment.setWordWrap(True)
+        layout.addWidget(self.lbl_alignment)
+        self.btn_measured_alignment = QPushButton("使用实测延迟")
+        self.btn_measured_alignment.clicked.connect(lambda: self._apply_measured_alignment())
+        distance = QPushButton("按距离对齐…")
+        distance.clicked.connect(self._alignment_distance_dialog)
+        self.btn_match_stereo_level = QPushButton("匹配左右电平")
+        self.btn_match_stereo_level.clicked.connect(self._match_stereo_level)
+        reset = QPushButton("重置声道校准")
+        reset.clicked.connect(self._reset_alignment)
+        layout.addWidget(ActionGrid((self.btn_measured_alignment, distance, self.btn_match_stereo_level, reset)))
+        return panel
+
+    def _alignment_changed(self, *_):
+        self._alignment_output = self._measurement_setup()[0][0]
+        self._schedule_update()
+
+    def _manual_delay_changed(self, *_):
+        self.chk_auto_alignment.setChecked(False)
+        self._alignment_changed()
+
+    def _channel_alignment(self):
+        spec = self._sel_out_spec()
+        if not spec or spec.get("channels", 2) < 2 or self._alignment_output != self._measurement_setup()[0][0]:
+            return (0, 0), (0, 0), (1, 1)
+        return (
+            tuple(delay.value() for delay, _, _ in self.alignment_controls),
+            tuple(trim.value() for _, trim, _ in self.alignment_controls),
+            tuple(-1 if flip.isChecked() else 1 for _, _, flip in self.alignment_controls),
+        )
+
+    def _reset_alignment(self):
+        for delay, trim, flip in self.alignment_controls:
+            with QSignalBlocker(delay), QSignalBlocker(trim), QSignalBlocker(flip):
+                delay.setValue(0)
+                trim.setValue(0)
+                flip.setChecked(False)
+        self._alignment_output = None
+        self.chk_auto_alignment.setChecked(True)
+        self._schedule_update()
+
+    def _set_channel_delays(self, right_minus_left):
+        for (control, _, _), delay in zip(
+            self.alignment_controls, (max(0, right_minus_left), max(0, -right_minus_left)), strict=True
+        ):
+            with QSignalBlocker(control):
+                control.setValue(delay)
+        self._alignment_output = self._measurement_setup()[0][0]
+
+    def _alignment_measurement(self):
+        point = self.measurement
+        return point if point and point.get("setup") == self._measurement_setup() and point.get("channels") == 2 else {}
+
+    def _apply_measured_alignment(self, *, refresh=True):
+        difference = self._alignment_measurement().get("arrival_difference_ms")
+        if difference is not None:
+            self._set_channel_delays(difference if abs(difference) >= .08 else 0)
+            if refresh:
+                self._recompute()
+        elif not refresh:
+            self._set_channel_delays(0)
+
+    def _alignment_distance_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("按听音距离对齐")
+        layout = QVBoxLayout(dialog)
+        fields = QGridLayout()
+        left, right = self._numeric_controls(fields, (
+            ("左箱到主听位", 1, 2000, 100, 1, " cm", "测量从左音箱到主听位耳朵中心的距离。"),
+            ("右箱到主听位", 1, 2000, 100, 1, " cm", "测量从右音箱到主听位耳朵中心的距离。"),
+        ), live=False)
+        layout.addLayout(fields)
+        actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        actions.accepted.connect(dialog.accept)
+        actions.rejected.connect(dialog.reject)
+        layout.addWidget(actions)
+        if dialog.exec():
+            self.chk_auto_alignment.setChecked(False)
+            self._set_channel_delays((right.value() - left.value()) * 10 / 343)
+            self._recompute()
+
+    def _match_stereo_level(self):
+        point = self._alignment_measurement()
+        if point.get("channel_db") is None:
+            return
+        low, high = max(300, point["f0"]), min(2000, point["f1"])
+        if high <= low:
+            return
+        grid = np.geomspace(low, high, 100)
+        difference = float(np.median(np.interp(grid, point["f"], point["channel_db"][0] - point["channel_db"][1])))
+        for (_, trim, _), gain in zip(self.alignment_controls, (-max(0, difference), min(0, difference)), strict=True):
+            with QSignalBlocker(trim):
+                trim.setValue(gain)
+        self._alignment_output = self._measurement_setup()[0][0]
+        self._recompute()
 
     def _build_spatial_controls(self):
         panel = self._group("声像方向")
@@ -1430,7 +1564,7 @@ class MainWindow(QMainWindow):
             layout.setSpacing(7)
         return box
 
-    def _numeric_controls(self, layout, fields):
+    def _numeric_controls(self, layout, fields, *, live=True):
         controls = []
         for row, (name, minimum, maximum, default, step, suffix, hint) in enumerate(fields):
             control = StepSpinBox()
@@ -1441,7 +1575,8 @@ class MainWindow(QMainWindow):
             control.setSuffix(suffix)
             control.setAccessibleName(name)
             control.setToolTip(hint)
-            control.valueChanged.connect(self._schedule_update)
+            if live:
+                control.valueChanged.connect(self._schedule_update)
             label = QLabel(name)
             label.setBuddy(control)
             layout.addWidget(label, row, 0)
@@ -1465,6 +1600,8 @@ class MainWindow(QMainWindow):
             self._settings.setValue(f"devices/{kind}", json.dumps(spec, ensure_ascii=False))
             if kind == "output":
                 self._stop_play()
+                if self._alignment_output is not None and self._alignment_output != self._measurement_setup()[0][0]:
+                    self._reset_alignment()
             else:
                 self._stop_rta()
                 if self.mic_calibration and self.mic_calibration.get("device_name") != spec["name"]:
@@ -1701,6 +1838,9 @@ class MainWindow(QMainWindow):
         if total == 2:
             channel = ("左声道", "右声道")[index]
             phase = f"当前扫频：{channel}（{index + 1}/2）。"
+            active = self._active_measurement or {}
+            if index == 0 and active.get("measure_alignment") and not active.get("extra_point"):
+                phase += "左声道扫频后会播放短时序参考音。"
         else:
             phase = "当前扫频：单路输出（1/1）。"
         self._set_measure_activity(phase)
@@ -1811,7 +1951,7 @@ class MainWindow(QMainWindow):
         self._begin_measure(params)
 
     def _begin_measure(self, params: dict):
-        params = {**params, "noise_preroll": 0.75}
+        params = {**params, "noise_preroll": 0.75, "measure_alignment": True}
         self._measure_pending = False
         check_level = not params.get("skip_level_check")
         if check_level:
@@ -2065,6 +2205,10 @@ class MainWindow(QMainWindow):
         stereo = all(data is not None and len(data) == 2 for data in channel_data)
         channels = ("L", "R") if stereo else ("all",)
         lines = []
+        before_delay = base.get("arrival_difference_ms")
+        after_delay = after.get("arrival_difference_ms")
+        if before_delay is not None and after_delay is not None:
+            lines.append(f"右减左到达时差 {before_delay:+.2f} → {after_delay:+.2f} ms。")
         if high > low:
             grid = np.geomspace(low, high, 640)
             usable = (tuning.trusted_bins(grid, base.get("snr"), base["f0"], base["f1"])
@@ -2369,6 +2513,8 @@ class MainWindow(QMainWindow):
         self._room_fit_cache = None
         self._spectral_fit_cache = None
         self._auto_source = (m, len(self.measure_points), self.mic_calibration, self._repeat_measurement)
+        if single_position and self.chk_auto_alignment.isChecked():
+            self._apply_measured_alignment(refresh=False)
         self._restore_suggestion()
         if single_position:
             message = "主听位全频方案已生成。可进入 A/B 试听。"
@@ -2761,6 +2907,7 @@ class MainWindow(QMainWindow):
         self._update_timer.stop()
         self._position_only_update = False
         self._expire_auto_plan()
+        delay_ms, trim_db, polarity = self._channel_alignment()
         single_position = bool(self._auto_plan and self._auto_plan.single_position)
         with QSignalBlocker(self.spin_maxboost):
             self.spin_maxboost.setMaximum(tuning.MAIN_SEAT_ROOM_BOOST_DB if single_position
@@ -2793,7 +2940,8 @@ class MainWindow(QMainWindow):
             self.plot_resp.set_prediction(None, None)
             low_limit = max(65.0, self.spin_low_limit.value())
             tone = self._tone_eq(f, low_limit, 20000)
-            if np.any(tone) or manual_filters or self._stereo_position_edited:
+            if (np.any(tone) or manual_filters or self._stereo_position_edited
+                    or any(delay_ms) or any(trim_db) or polarity != (1, 1)):
                 self._display_eq(f, tone, (low_limit, 20000), quality_ok=True, manual_filters=manual_filters)
                 self.lbl_eq_summary.setText("蓝线显示实际 EQ 调整量。关闭系统 EQ 后可试听 A/B。")
             else:
@@ -2827,6 +2975,8 @@ class MainWindow(QMainWindow):
             _, fit_spatial, fit_channels = self._spatial_responses(12, include_channels=True)
         if single_position:
             fit_spatial, fit_channels = fit_spatial[:1], fit_channels[:2]
+        if fit_channels and any(trim_db):
+            fit_channels = [curve + trim_db[index % 2] for index, curve in enumerate(fit_channels)]
         _, fit_supported, _ = dsp.spatial_room_response(fit_spatial)
         room_gain = self._locked_room_gain
         if room_gain is None:
@@ -2844,7 +2994,7 @@ class MainWindow(QMainWindow):
                 max_boost=max_boost, max_filters=max_filters, trusted=trusted,
             )
         else:
-            settings = (f_lo, f_hi, max_cut, max_boost, max_filters, tilt, bass, room_gain, *target_options.values())
+            settings = (f_lo, f_hi, max_cut, max_boost, max_filters, tilt, bass, room_gain, trim_db, *target_options.values())
             if self._room_fit_cache is None or self._room_fit_cache[0] != settings:
                 room_filters = tuning.fit_listening_position(
                     f, positions, target, f_lo, f_hi, max_cut, fs, calibrated, fit_channels,
@@ -2859,7 +3009,7 @@ class MainWindow(QMainWindow):
         spectral_trusted = trusted
         if self._auto_plan is not None and (single_position or len(positions) >= 3):
             # Keep the spectral bank stable when auditioning different strengths.
-            spectral_key = (f_hi, tone_hi, tilt, bass, room_gain, *target_options.values(), tuple(room_filters))
+            spectral_key = (f_hi, tone_hi, tilt, bass, room_gain, trim_db, *target_options.values(), tuple(room_filters))
             if self._spectral_fit_cache is None or self._spectral_fit_cache[0] != spectral_key:
                 spectral_trusted, _ = self._measurement_evidence(f, single_position=single_position, spectral=True)
                 spectral = tuning.fit_spectral_filters(
@@ -3176,17 +3326,20 @@ class MainWindow(QMainWindow):
         audition_filters = [*filters, *spectral_filters, *manual_filters]
         full = [*audition_filters, *elevation]
         graphic_gain = np.interp(log_f, np.log(centers), gains)
-        balance = tuning.stereo_balance_db(x)
+        delay_ms, trim_db, polarity = self._channel_alignment()
+        balance = tuple(a + b for a, b in zip(tuning.stereo_balance_db(x), trim_db, strict=True))
         channel_corr = [graphic_gain + tuning.combined_response(f, full, fs, name) + offset
                         for name, offset in zip(("L", "R"), balance, strict=True)]
         scoped = any(balance) or any(filt.channel != "all" for filt in full)
         corr = dsp.mean_power_db(channel_corr) if scoped else channel_corr[0]
         graphic = dsp.graphic_eq_text(centers, gains) if np.any(gains) or (not full and not any(balance)) else None
         lines = tuning.apo_filter_lines(full, graphic)
-        if any(balance):
+        if any(balance) or polarity != (1, 1) or any(delay_ms):
             if not lines or lines[0] != "Channel: all":
                 lines.insert(0, "Channel: all")
-            lines.insert(1, tuning.balance_apo_line(balance))
+            if any(balance) or polarity != (1, 1):
+                lines.insert(1, tuning.balance_apo_line(balance, polarity))
+            lines.extend(tuning.delay_apo_lines(delay_ms))
         text = "\n".join(lines)
         preamp = tuning.required_preamp(centers, gains, full, fs)
         self.current_eq = {
@@ -3202,6 +3355,9 @@ class MainWindow(QMainWindow):
             "corr": corr,
             "channel_corr": channel_corr,
             "balance_db": balance,
+            "delay_ms": delay_ms,
+            "trim_db": trim_db,
+            "polarity": polarity,
             "quality_ok": quality_ok,
         }
         self.plot_corr.set_data(f, corr, channels=channel_corr if scoped else ())
@@ -3447,6 +3603,7 @@ class MainWindow(QMainWindow):
             if np.any(gains):
                 graphic_key = (tuple(centers), tuple(gains))
                 fir = dsp.graphic_eq_fir(centers, gains, fs_out)
+        delay_ms, trim_db, polarity = self._channel_alignment()
         key = (
             source["id"],
             int(fs_out),
@@ -3455,6 +3612,7 @@ class MainWindow(QMainWindow):
             graphic_key,
             tuple(filters),
             tuple(room_filters),
+            delay_ms, trim_db, polarity,
         )
         cached = self._play_cache.get(key)
         fraction = self.slider_pos.value() / 1000
@@ -3477,6 +3635,7 @@ class MainWindow(QMainWindow):
         worker = PrepareWorker(
             data, source["fs"], fs_out, fir, self, filters=filters,
             perceptual=source.get("kind") == "file", room_filters=room_filters, force_stereo=stereo,
+            delay_ms=delay_ms, trim_db=trim_db, polarity=polarity,
         )
         self.prepare_worker = worker
         worker.ready.connect(lambda data: self._on_prepared(key, data, fs_out, device_idx, use_eq, token, start_frame))
@@ -3570,13 +3729,15 @@ class MainWindow(QMainWindow):
         eq = self.current_eq or {}
         filters = eq.get("filters", ())
         room = eq.get("room_filters", ())
-        stereo_only = any(p.channel != "all" for p in filters) or any(self._preview_stereo_position())
+        delay, trim, polarity = self._channel_alignment()
+        aligned = bool(any(delay) or any(trim) or polarity != (1, 1))
+        stereo_only = aligned or any(p.channel != "all" for p in filters) or any(self._preview_stereo_position())
         can_play_b = has_source and eq.get("quality_ok", True) and (
-            bool(filters or np.any(eq.get("gains", ()))) or (stereo and self.chk_spatial_experiment.isChecked())
+            bool(filters or np.any(eq.get("gains", ()))) or aligned or (stereo and self.chk_spatial_experiment.isChecked())
         )
         self.btn_play_a.setEnabled(has_source)
         self.btn_play_b.setEnabled(can_play_b and (stereo or not stereo_only))
-        self.btn_spatial_play.setEnabled(self.btn_play_b.isEnabled() and self.chk_spatial_experiment.isChecked())
+        self.btn_spatial_play.setEnabled(self.btn_play_b.isEnabled())
         self.btn_play_b.setToolTip("当前方案需要立体声输出。" if stereo_only and not stereo
                                    else "播放当前预览的完整 EQ 方案。")
         self.btn_play_room.setEnabled(has_source and eq.get("quality_ok", True)
@@ -3646,6 +3807,8 @@ class MainWindow(QMainWindow):
         eq = self._apo_state.get("eq")
         if eq and self.measurement.get("channels") != 2 and (
             any(tuning.parse_balance_db(eq["text"]))
+            or any(tuning.parse_delay_ms(eq["text"]))
+            or tuning.parse_polarity(eq["text"]) != (1, 1)
             or any(filt.channel != "all" for filt in tuning.parse_filters(eq["text"]))
         ):
             return "分声道 EQ 需要左右分别扫频的主听位基准。"
@@ -3661,6 +3824,9 @@ class MainWindow(QMainWindow):
         spec = self._sel_out_spec()
         if spec and spec.get("channels", 2) < 2 and (
             any(self._preview_stereo_position())
+            or any(self.current_eq.get("delay_ms", ()))
+            or any(self.current_eq.get("trim_db", ()))
+            or self.current_eq.get("polarity", (1, 1)) != (1, 1)
             or any(filt.channel != "all" for filt in self.current_eq.get("filters", ()))
         ):
             return "声像方向和分声道滤波需要立体声输出。"
@@ -3719,6 +3885,23 @@ class MainWindow(QMainWindow):
         self.lbl_apo.setText("\n".join(lines))
 
         available = not self._eq_busy and not self._measuring and self._restore_eq is None
+        alignment_point = self._alignment_measurement()
+        arrival = alignment_point.get("arrival_difference_ms")
+        self.alignment_panel.setEnabled(bool(spec and stereo and available))
+        self.btn_measured_alignment.setEnabled(arrival is not None)
+        self.btn_match_stereo_level.setEnabled(
+            alignment_point.get("channel_db") is not None
+            and min(2000, alignment_point.get("f1", 0)) > max(300, alignment_point.get("f0", 0))
+        )
+        if arrival is not None:
+            alignment_status = f"主听位实测右减左 {arrival:+.2f} ms。"
+        elif alignment_point:
+            alignment_status = "当前记录缺少稳定的时差读数。可重测主听位或按距离对齐。"
+        else:
+            alignment_status = "分别扫频左右声道可测时差。也可按距离对齐。"
+        if self._verification_matches_preview() and self.verify_curve.get("arrival_difference_ms") is not None:
+            alignment_status += f" 应用后右减左 {self.verify_curve['arrival_difference_ms']:+.2f} ms。"
+        self.lbl_alignment.setText(alignment_status)
         self.btn_install.setVisible(not installed)
         self.btn_selector.setVisible(installed)
         self.btn_selector.setEnabled(available)
@@ -3808,6 +3991,9 @@ class MainWindow(QMainWindow):
         self.lbl_auto_plan.setText(auto_text)
         single_plan = self._auto_plan is not None and self._auto_plan.single_position
         note = "本方案针对主听位。"
+        delay_ms = (self.current_eq or {}).get("delay_ms", (0, 0))
+        if any(delay_ms):
+            note += f" 延迟 左 {delay_ms[0]:.2f} ms · 右 {delay_ms[1]:.2f} ms。"
         if self.mic_calibration is None:
             note += " 麦克风未校准，测量会包含麦克风自身的频响。"
         self.lbl_single_fit_note.setText(note)
@@ -3878,7 +4064,8 @@ class MainWindow(QMainWindow):
         selected = self.measurement or {}
         points = len(self.measure_points)
         eq = self.current_eq or {}
-        has_adjustment = bool(eq.get("filters") or np.any(eq.get("gains", ())) or any(eq.get("balance_db", ())))
+        has_adjustment = bool(eq.get("filters") or np.any(eq.get("gains", ())) or any(eq.get("balance_db", ()))
+                              or any(eq.get("delay_ms", ())) or eq.get("polarity", (1, 1)) != (1, 1))
         stage, button = "measure", None
         if not available:
             tip = "正在检查电平或测量。" if self._measuring else "正在更新系统 EQ。"

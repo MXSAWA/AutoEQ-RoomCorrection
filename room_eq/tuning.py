@@ -97,18 +97,46 @@ def elevation_filters(position):
     return tuple(PeakFilter(fc, gain, q) for fc, db, q in profile if (gain := round(strength * db, 1)))
 
 
-def balance_apo_line(balance):
-    left, right = (10 ** (db / 20) for db in balance)
+def balance_apo_line(balance, polarity=(1, 1)):
+    left, right = (sign * 10 ** (db / 20) for db, sign in zip(balance, polarity, strict=True))
     return f"Copy: L={left:.8f}*L R={right:.8f}*R"
 
 
-def parse_balance_db(text):
-    match = re.search(r"^Copy: L=(\d+\.\d+)\*L R=(\d+\.\d+)\*R$", text, re.MULTILINE)
+def _parse_stereo_copy(text):
+    match = re.search(r"^Copy: L=(-?\d+\.\d+)\*L R=(-?\d+\.\d+)\*R$", text, re.MULTILINE)
     if match:
         gains = tuple(map(float, match.groups()))
-        if all(0 < gain <= 1 for gain in gains):
-            return tuple(round(20 * np.log10(gain), 2) for gain in gains)
-    return 0.0, 0.0
+        if all(0 < abs(gain) <= 1 for gain in gains):
+            return gains
+    return 1.0, 1.0
+
+
+def parse_balance_db(text):
+    return tuple(round(20 * np.log10(abs(gain)), 2) for gain in _parse_stereo_copy(text))
+
+
+def parse_polarity(text):
+    return tuple(-1 if gain < 0 else 1 for gain in _parse_stereo_copy(text))
+
+
+def delay_apo_lines(delay_ms):
+    lines = []
+    for channel, delay in zip(("L", "R"), delay_ms, strict=True):
+        if delay:
+            lines.extend((f"Channel: {channel}", f"Delay: {delay:.2f} ms"))
+    return [*lines, "Channel: all"] if lines else lines
+
+
+def parse_delay_ms(text):
+    delays = {"L": 0.0, "R": 0.0}
+    channel = "all"
+    for line in text.splitlines():
+        if line.startswith("Channel: "):
+            channel = line.removeprefix("Channel: ").strip()
+        match = re.fullmatch(r"Delay: (\d+(?:\.\d+)?) ms", line)
+        if match and channel in delays:
+            delays[channel] += float(match.group(1))
+    return delays["L"], delays["R"]
 
 
 def filter_audio(data, filters, fs, *, channel="all"):
@@ -132,7 +160,12 @@ def predict_impulse(impulse, eq, fs, channel):
         fir = dsp.graphic_eq_fir(eq["centers"], eq["gains"], fs)
         result = dsp.apply_aligned_fir(result, fir)
     balance = eq["balance_db"]
-    return result * 10 ** (balance[int(channel == "R")] / 20) if channel != "all" else result
+    if channel == "all":
+        return result
+    index = int(channel == "R")
+    delay = eq.get("delay_ms", (0, 0))[index]
+    sign = eq.get("polarity", (1, 1))[index]
+    return dsp.delay_audio(result, fs, delay) * sign * 10 ** (balance[index] / 20)
 
 
 def apo_filter_lines(filters, graphic=None):

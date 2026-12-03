@@ -345,7 +345,8 @@ def read_state(path: str | None = None) -> dict:
     state["applied"] = True
     filters = re.findall(r"^#?((?:GraphicEQ:|Filter:[ \t]*ON[ \t]+PK\b)[^\r\n]*"
                          r"|Channel:[ \t]*(?:all|L|R)[ \t]*"
-                         r"|Copy: L=\d+\.\d+\*L R=\d+\.\d+\*R)\r?$", block, re.MULTILINE)
+                         r"|Delay: \d+(?:\.\d+)? ms"
+                         r"|Copy: L=-?\d+\.\d+\*L R=-?\d+\.\d+\*R)\r?$", block, re.MULTILINE)
     preamp = re.search(r"^#?Preamp:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*dB", block, re.MULTILINE)
     if filters and preamp:
         state["eq"] = {"text": "\n".join(line.strip() for line in filters), "preamp": float(preamp.group(1))}
@@ -355,7 +356,7 @@ def read_state(path: str | None = None) -> dict:
         state["enabled"] = False
     else:
         state["enabled"] = any(
-            line.startswith(("GraphicEQ:", "Filter: ON PK", "Copy: L=")) for line in block.splitlines()
+            line.startswith(("GraphicEQ:", "Filter: ON PK", "Copy: L=", "Delay:")) for line in block.splitlines()
         )
     return state
 

@@ -171,7 +171,9 @@ class TimeDomainPanel(QWidget):
 
         model = self._eq
         if model and channel == "all" and (
-            any(model["balance_db"]) or any(band.channel != "all" for band in model["filters"])
+            any(model["balance_db"]) or any(model.get("delay_ms", ()))
+            or model.get("polarity", (1, 1)) != (1, 1)
+            or any(band.channel != "all" for band in model["filters"])
         ):
             model = None
         check = self._verified if point_index == 0 else None
