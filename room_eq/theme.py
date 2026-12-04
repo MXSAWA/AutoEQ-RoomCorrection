@@ -19,6 +19,8 @@ THEMES = {
         "active_text": "#173aa6", "active_border": "#dce5fd", "success": "#205b4b", "success_bg": "#e2f0e9",
         "warning": "#8f4f13", "handle": "#969ca7", "switch_knob": "#ffffff",
         "header_fill": "#faf8f6", "workflow_fill": "transparent", "primary_fill": "#214bcc",
+        "caption_buttons": {"minimize": ("#f7c549", "#ad7617"),
+                            "maximize": ("#62cf8f", "#278455"), "close": ("#ff8590", "#b64e5e")},
         "bg": "#faf8f6", "fg": "#343b46", "grid": "#d9dade", "zero": "#707783",
         "raw": "#777c89", "smooth": "#1749cc", "target": "#a0641e", "corr": "#167854",
         "rta": "#1854a7", "peak": "#65598f", "ref": "#8049a0", "verify": "#b84926",
@@ -34,6 +36,8 @@ THEMES = {
         "active_text": "#d3f6ff", "active_border": "#427fa3", "success": "#aaf3dd", "success_bg": "#17394a",
         "warning": "#ffbd82", "handle": "#516f8d", "switch_knob": "#fbffff",
         "header_fill": "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #152c48, stop:1 #0e2036)",
+        "caption_buttons": {"minimize": ("#f5c064", "#ffdc94"),
+                            "maximize": ("#6fdda9", "#a2efc8"), "close": ("#f78293", "#ffb2bf")},
         "workflow_fill": "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #11243a, stop:1 #0b1a2c)",
         "primary_fill": "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #79f4db, stop:1 #4ed5fa)",
         "bg": "#091625", "fg": "#c7d5e7", "grid": "#253950", "zero": "#58718a",
@@ -52,6 +56,7 @@ QWidget:disabled { color: $disabled; }
 QLabel { background: transparent; }
 QDialog, QFrame#settingsDock { background: $window; }
 QFrame#header { background: $header_fill; border-bottom: 1px solid $divider; }
+QFrame#headerContent, QWidget#windowControls { background: transparent; }
 QFrame#header QTabBar { background: transparent; }
 QFrame#workflowHeading { background: $workflow_fill; border-radius: 8px; }
 QFrame#settingsDock { border-top: 1px solid $divider; }

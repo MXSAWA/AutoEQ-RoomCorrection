@@ -16,6 +16,7 @@ import soundfile as sf
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, QUrl, QSettings, QSignalBlocker
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QAbstractButton,
     QApplication,
     QBoxLayout,
     QComboBox,
@@ -54,6 +55,7 @@ from .widgets import (
     ActionGrid, AuditionWaveform, CorrectionPlot, QuickAdjustButton, ResponseOverview, ResponsePlot, RtaPlot, SelectBox,
     StepSpinBox, StereoPositionPad, ToggleSwitch,
 )
+from .window_controls import WindowControls
 from .workers import (
     ApplyWorker,
     HelperSetupWorker,
@@ -207,27 +209,36 @@ class MainWindow(QMainWindow):
         self.setAttribute(Qt.WA_ContentsMarginsRespectsSafeArea, False)
         self.setWindowFlags(self.windowFlags() | Qt.ExpandedClientAreaHint
                             | Qt.NoTitleBarBackgroundHint | Qt.CustomizeWindowHint)
-        self.winId()
-        # QWidget infers WindowTitleHint from the caption buttons. Remove only
-        # the painted caption on the QWindow, keeping the actual window title.
-        self.windowHandle().setFlag(Qt.WindowTitleHint, False)
+        hwnd = wintypes.HWND(int(self.winId()))
+        handle = self.windowHandle()
+        # The QWindow flags control Qt's painted overlay. Keep Windows' system
+        # menu and minimize/maximize styles for keyboard and taskbar actions.
+        caption_hints = Qt.WindowTitleHint | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
+        handle.setFlags((handle.flags() & ~caption_hints) | Qt.WindowSystemMenuHint)
+        user32 = ctypes.windll.user32
+        style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
+        user32.SetWindowLongW(hwnd, -16, style | 0x00030000)  # WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+        user32.GetSystemMenu(hwnd, True)  # Reset the menu after Qt disabled its Close command.
         return True
 
     def _build_ui(self):
         central = QWidget()
         shell = QVBoxLayout(central)
         shell.setSpacing(5)
-        header = WorkspaceHeader()
+        header = QFrame()
         header.setObjectName("header")
         self._workspace_header = header
-        header_layout = QBoxLayout(QBoxLayout.LeftToRight, header)
+        header_row = QHBoxLayout(header)
+        header_row.setSpacing(12)
+        header_content = WorkspaceHeader()
+        header_content.setObjectName("headerContent")
+        header_layout = QBoxLayout(QBoxLayout.LeftToRight, header_content)
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_row.addWidget(header_content, 1)
+        shell.addWidget(header)
         if self._integrated_title_bar:
-            # Qt's Windows caption places three buttons next to its top safe
-            # area. Leave room for them even when the toolbar wraps.
-            caption_height = max(32, self.windowHandle().safeAreaMargins().top())
-            header_layout.setContentsMargins(26, 8, caption_height * 5, 8)
+            header_row.setContentsMargins(26, 8, 14, 8)
             shell.setContentsMargins(0, 0, 0, 0)
-            shell.addWidget(header)
             body = QVBoxLayout()
             body.setContentsMargins(18, 0, 18, 0)
             body.setSpacing(5)
@@ -235,8 +246,7 @@ class MainWindow(QMainWindow):
             shell = body
         else:
             shell.setContentsMargins(18, 0, 18, 0)
-            header_layout.setContentsMargins(8, 13, 4, 13)
-            shell.addWidget(header)
+            header_row.setContentsMargins(8, 13, 4, 13)
         header_layout.setSpacing(7)
         navigation = QHBoxLayout()
         navigation.setSpacing(7)
@@ -962,6 +972,8 @@ class MainWindow(QMainWindow):
             for index in range(tabs.count()):
                 tabs.widget(index).setProperty("workspacePage", True)
 
+        if self._integrated_title_bar:
+            header_row.addWidget(WindowControls(self), 0, Qt.AlignTop)
         self.setCentralWidget(central)
         try:
             self._sidebar_width = int(self._settings.value("ui/sidebar_width", 326))
@@ -1047,11 +1059,7 @@ class MainWindow(QMainWindow):
         self._theme = "dark" if self._theme == "light" else "light"
         apply_theme(QApplication.instance(), self._theme)
         if self.isVisible():
-            if self._integrated_title_bar:
-                # Qt redraws the expanded Windows caption during WM_PAINT.
-                ctypes.windll.user32.InvalidateRect(wintypes.HWND(int(self.winId())), None, False)
-            else:
-                apply_legacy_window_theme(self, self._theme)
+            apply_legacy_window_theme(self, self._theme)
         self._settings.setValue("ui/theme", self._theme)
         self.btn_theme.setText("浅色" if self._theme == "dark" else "深色")
         colors = current_colors()
@@ -1126,12 +1134,12 @@ class MainWindow(QMainWindow):
                 if ctypes.windll.user32.ScreenToClient(wintypes.HWND(msg.hWnd), ctypes.byref(point)):
                     scale = self.devicePixelRatioF()
                     local = header.mapFrom(self, QPoint(int(point.x / scale), int(point.y / scale)))
-                    # Exclude the resize border and the Qt caption buttons.
+                    # Leave the resize border to Qt.
                     if header.contentsRect().marginsRemoved(header.layout().contentsMargins()).contains(local):
                         child = header.childAt(local)
-                        if child is None or (isinstance(child, QLabel) and child is not self.eq_badge):
-                            return True, 2  # HTCAPTION
-                        return True, 1  # HTCLIENT
+                        if isinstance(child, (QAbstractButton, QTabBar)) or child is self.eq_badge:
+                            return True, 1  # HTCLIENT
+                        return True, 2  # HTCAPTION
         return super().nativeEvent(event_type, message)
 
     def resizeEvent(self, event):
