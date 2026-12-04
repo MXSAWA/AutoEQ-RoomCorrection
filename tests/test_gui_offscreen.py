@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest.mock import Mock, call
 
 import numpy as np
 
@@ -12,6 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox  # noqa: E402
 
@@ -65,6 +67,18 @@ class TestFrequencyPlot(unittest.TestCase):
         np.testing.assert_allclose(plot.viewRange(), original)
         plot._set_default_ranges()
         np.testing.assert_allclose(plot.viewRange(), [[np.log10(20), np.log10(20000)], [-11, 2]])
+
+
+class TestTheme(unittest.TestCase):
+    def test_app_theme_updates_the_native_window_scheme(self):
+        from room_eq.theme import apply_theme
+
+        app = Mock()
+        app.palette.return_value = QPalette()
+        apply_theme(app, "dark")
+        apply_theme(app, "light")
+        self.assertEqual(app.styleHints().setColorScheme.call_args_list,
+                         [call(Qt.ColorScheme.Dark), call(Qt.ColorScheme.Light)])
 
 
 class TestStepSpinBox(unittest.TestCase):

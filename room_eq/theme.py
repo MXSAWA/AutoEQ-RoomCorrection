@@ -1,7 +1,9 @@
 """AutoEQ's shared palettes for Qt controls and analytical charts."""
 
 from string import Template
+import sys
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
@@ -14,8 +16,9 @@ THEMES = {
         "hover": "#e9e7e4", "pressed": "#dedbd8", "border": "#d1ceca", "divider": "#d7d6d7",
         "text": "#1b2029", "muted": "#515962", "disabled": "#676d76",
         "accent": "#214bcc", "accent_hover": "#193eaf", "accent_text": "#ffffff", "active": "#dce5fd",
-        "active_text": "#173aa6", "success": "#205b4b", "success_bg": "#e2f0e9",
+        "active_text": "#173aa6", "active_border": "#dce5fd", "success": "#205b4b", "success_bg": "#e2f0e9",
         "warning": "#8f4f13", "handle": "#969ca7", "switch_knob": "#ffffff",
+        "header_fill": "#faf8f6", "workflow_fill": "transparent", "primary_fill": "#214bcc",
         "bg": "#faf8f6", "fg": "#343b46", "grid": "#d9dade", "zero": "#707783",
         "raw": "#777c89", "smooth": "#1749cc", "target": "#a0641e", "corr": "#167854",
         "rta": "#1854a7", "peak": "#65598f", "ref": "#8049a0", "verify": "#b84926",
@@ -24,18 +27,21 @@ THEMES = {
         "decay": ("#faf8f6", "#cfddfa", "#7296d2", "#275eae", "#13254c"),
     },
     "dark": {
-        "window": "#15171b", "panel": "#1a1e23", "field": "#14171b", "button": "#232930",
-        "hover": "#2b3540", "pressed": "#35424c", "border": "#3e4a54", "divider": "#333b45",
-        "text": "#edf0f2", "muted": "#b2bac5", "disabled": "#929ca8",
-        "accent": "#91f1d6", "accent_hover": "#b8fae8", "accent_text": "#102e2a", "active": "#25443f",
-        "active_text": "#bcfae9", "success": "#b2f0dd", "success_bg": "#223c34",
-        "warning": "#ffb883", "handle": "#677481", "switch_knob": "#fbffff",
-        "bg": "#15171b", "fg": "#c2c9d3", "grid": "#2e3740", "zero": "#6e7d88",
-        "raw": "#7a8493", "smooth": "#85ecd1", "target": "#edc576", "corr": "#81b1ff",
-        "rta": "#66d4f3", "peak": "#a3a4bb", "ref": "#c792ea", "verify": "#ffab66",
-        "left": "#be94f2", "right": "#f4a76b", "cursor": "#a0d6e5",
+        "window": "#0b1727", "panel": "#122339", "field": "#0e1b2d", "button": "#172c43",
+        "hover": "#213c56", "pressed": "#2a4a65", "border": "#365575", "divider": "#29425d",
+        "text": "#ecf4ff", "muted": "#aebfd3", "disabled": "#8195ac",
+        "accent": "#6ee9f3", "accent_hover": "#a1f4fa", "accent_text": "#081f34", "active": "#194768",
+        "active_text": "#d3f6ff", "active_border": "#427fa3", "success": "#aaf3dd", "success_bg": "#17394a",
+        "warning": "#ffbd82", "handle": "#516f8d", "switch_knob": "#fbffff",
+        "header_fill": "qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #152c48, stop:1 #0e2036)",
+        "workflow_fill": "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #11243a, stop:1 #0b1a2c)",
+        "primary_fill": "qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #79f4db, stop:1 #4ed5fa)",
+        "bg": "#091625", "fg": "#c7d5e7", "grid": "#253950", "zero": "#58718a",
+        "raw": "#718ba6", "smooth": "#78f1d9", "target": "#f5c673", "corr": "#87b7ff",
+        "rta": "#73d9fc", "peak": "#a3a4bb", "ref": "#c792ea", "verify": "#ffab66",
+        "left": "#be94f2", "right": "#f4a76b", "cursor": "#a4d9f4",
         "positions": ("#a5cbe6", "#6ba4b7", "#7cbf9b", "#98a5c7", "#87b3b2"),
-        "decay": ("#15171b", "#343f64", "#237f94", "#63d4a9", "#f7d284"),
+        "decay": ("#091625", "#2c4066", "#237f94", "#63d4a9", "#f7d284"),
     },
 }
 
@@ -44,8 +50,10 @@ _STYLE = Template("""
 QWidget { background: $window; color: $text; font-size: 13px; }
 QWidget:disabled { color: $disabled; }
 QLabel { background: transparent; }
-QDialog, QFrame#header, QFrame#settingsDock { background: $window; }
-QFrame#header { border-bottom: 1px solid $divider; }
+QDialog, QFrame#settingsDock { background: $window; }
+QFrame#header { background: $header_fill; border-bottom: 1px solid $divider; }
+QFrame#header QTabBar { background: transparent; }
+QFrame#workflowHeading { background: $workflow_fill; border-radius: 8px; }
 QFrame#settingsDock { border-top: 1px solid $divider; }
 QFrame#dockDivider, QFrame#sectionRule { background: $divider; }
 QFrame#dockDivider { max-width: 1px; min-width: 1px; }
@@ -84,7 +92,7 @@ QPushButton:hover { background: $hover; }
 QPushButton:pressed { background: $pressed; }
 QPushButton:checked { background: $active; border-color: $active; color: $active_text; }
 QPushButton:disabled { color: $disabled; background: $panel; border-color: $divider; }
-QPushButton#primary, QPushButton#measureAction { background: $accent; color: $accent_text; border-color: $accent; font-weight: 700; }
+QPushButton#primary, QPushButton#measureAction { background: $primary_fill; color: $accent_text; border-color: $accent; font-weight: 700; }
 QPushButton#primary:hover, QPushButton#measureAction:hover { background: $accent_hover; border-color: $accent_hover; }
 QPushButton#primary:disabled, QPushButton#measureAction:disabled { background: $panel; color: $disabled; border-color: $divider; }
 QPushButton#viewSegment, QPushButton#auditionMode, QPushButton#workflowStep, QPushButton#utilityButton {
@@ -95,7 +103,7 @@ QPushButton#viewSegment:hover, QPushButton#auditionMode:hover, QPushButton#workf
     background: $hover;
 }
 QPushButton#viewSegment:checked, QPushButton#auditionMode:checked, QPushButton#workflowStep:checked, QPushButton#utilityButton:checked {
-    background: $active; border-color: $active; color: $active_text; font-weight: 600;
+    background: $active; border-color: $active_border; color: $active_text; font-weight: 600;
 }
 QPushButton#workflowStep[recommended="true"] { color: $active_text; }
 QPushButton#auditionMode:disabled { color: $disabled; background: transparent; border-color: transparent; }
@@ -129,7 +137,7 @@ QTabWidget#analysisNavigation::tab-bar { left: 14px; }
 QTabBar::tab { background: transparent; color: $muted; border: 1px solid transparent;
     border-radius: 8px; margin: 3px 1px; padding: 6px 9px; }
 QTabBar::tab:hover { background: $hover; color: $text; }
-QTabBar::tab:selected { background: $active; color: $active_text; font-weight: 600; }
+QTabBar::tab:selected { background: $active; border-color: $active_border; color: $active_text; font-weight: 600; }
 QTabBar::tab:focus { border-color: $accent; }
 
 QSplitter#panelSplitter::handle:horizontal {
@@ -177,6 +185,9 @@ def current_colors():
 def apply_theme(app, name):
     colors = THEMES[name]
     app.setProperty("autoEqTheme", name)
+    set_scheme = getattr(app.styleHints(), "setColorScheme", None)
+    if set_scheme is not None:
+        set_scheme(Qt.ColorScheme.Dark if name == "dark" else Qt.ColorScheme.Light)
     palette = app.palette()
     roles = {
         QPalette.Window: "window", QPalette.WindowText: "text", QPalette.Base: "field",
@@ -190,3 +201,25 @@ def apply_theme(app, name):
         palette.setColor(QPalette.Disabled, role, QColor(colors["disabled"]))
     app.setPalette(palette)
     app.setStyleSheet(_STYLE.substitute(colors))
+
+
+def apply_legacy_window_theme(window, name):
+    """Set the native caption on Qt 6.6 and 6.7, which lack setColorScheme."""
+    app = QApplication.instance()
+    if (sys.platform != "win32" or app.platformName() != "windows"
+            or hasattr(app.styleHints(), "setColorScheme")):
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
+        set_attribute.restype = wintypes.LONG
+        dark = wintypes.BOOL(name == "dark")
+        hwnd = int(window.winId())
+        # Older Windows 10 builds used 19 for this attribute.
+        if set_attribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
+            set_attribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+    except (AttributeError, OSError):
+        pass
