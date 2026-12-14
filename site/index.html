@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AutoEQ · Windows 音箱与房间声学校正</title>
+<meta name="description" content="把麦克风放在听音位置，测量左右音箱，生成适合房间的 EQ。在线对比校正前后，下载 Windows 安装版或便携版。">
+<link rel="icon" href="assets/icon.png">
+<link rel="stylesheet" href="style.css">
+<script defer src="app.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+<a class="logo" href="#top"><img src="assets/icon.png" width="36" height="36" alt="">AutoEQ</a>
+<nav><a href="#listen">试听对比</a><a href="#guide">使用指南</a><a href="#faq">常见问题</a></nav>
+<a class="git" href="https://github.com/MXSAWA/AutoEQ-RoomCorrection">GitHub ↗</a>
+<a class="mini" href="#download">下载</a>
+</div></header>
+<main id="top">
+<section class="hero">
+<div class="wrap">
+<div class="over"><i></i> AutoEQ &nbsp; v1.18.0 &nbsp; / &nbsp; Windows x64</div>
+<h1>让音箱适应<br><em>你的房间。</em></h1>
+<p>从你常坐的位置出发，测量左右音箱的频响。<br>一键生成 EQ，听听低音里的细节。</p>
+<div class="actions"><a class="primary" href="#download"><svg viewBox="0 0 20 20" fill="currentColor"><path d="M1 1h8v8H1zm10 0h8v8h-8zM1 11h8v8H1zm10 0h8v8h-8z"/></svg>下载 AutoEQ</a>
+<button id="watch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="10"/><path d="M10 8l6 4-6 4z" fill="currentColor"/></svg>观看演示 <small>01:00</small></button></div>
+</div></section>
+<section id="listen" class="wrap split">
+<div><div class="over">01 &nbsp; / &nbsp; A/B LISTENING</div><h2>听听这段贝斯</h2>
+<p>在这个模拟房间里，110 Hz 附近的峰值让一些低音格外突出。戴上耳机，在同一段音乐里切换对比。</p>
+<div class="actions audio"><button data-track="original" aria-pressed="false">A　原声</button><button data-track="eq" aria-pressed="false">B　校正后</button></div>
+<small id="status" role="status">已匹配响度 · 每段 4 秒 · 再点一次停止</small></div>
+<figure><figcaption>主听位频响 <span id="readout">110 Hz</span></figcaption>
+<canvas aria-label="110 Hz 附近原声约正 12.4 分贝，校正预估约正 3.5 分贝"></canvas>
+<div class="legend"><span>原声 +12.4 dB</span><span>校正预估 +3.5 dB</span></div></figure>
+</section>
+<section id="guide" class="wrap"><div class="over">02 &nbsp; / &nbsp; WORKFLOW</div><h2>从第一次扫频到复测</h2>
+<div class="split"><div class="steps">
+<button data-img="measure" aria-pressed="true">01　测量听音位置<span>把麦克风放在耳高，先检查电平，再分别测左右音箱。只测主听位就能开始。</span></button>
+<button data-img="plan" aria-pressed="false">02　生成校正方案<span>补测左右位置后，可一键调音覆盖多个座位。对照目标曲线，按需调整频段和增益。</span></button>
+<button data-img="audition" aria-pressed="false">03　对比熟悉的音乐<span>导入常听的曲目，在原声、低频校正和完整方案间切换，听听哪个更合适。</span></button>
+<button data-img="retest" aria-pressed="false">04　应用到系统并复测<span>通过 Equalizer APO 应用校正。把麦克风放回原位，保持音量一致，再测一次。</span></button>
+</div>
+<a id="shot" href="assets/measure.png" target="_blank" rel="noopener"><img src="assets/measure.png" loading="lazy" alt="测量听音位置，打开查看大图"></a></div>
+</section>
+<section id="download"><div class="wrap"><div class="over">WINDOWS 10 / 11 &nbsp; · &nbsp; x64</div><h2>下载 AutoEQ <small>v1.18.0</small></h2>
+<div class="actions"><a class="primary" href="https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/download/v1.18.0/AutoEQ-v1.18.0-Windows-x64-Setup.exe">安装版　EXE ↓</a>
+<a class="secondary" href="https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/download/v1.18.0/AutoEQ-v1.18.0-Windows-x64-Portable.zip">便携版　ZIP ↓</a></div>
+<p>便携版请完整解压后运行 AutoEQ.exe。<br>两种版本均支持应用内更新，无需另装 Python。</p>
+<a href="https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/latest">查看最新发布与 SHA-256 校验值 ↗</a></div></section>
+<section id="faq" class="wrap split"><div><div class="over">03 &nbsp; / &nbsp; FAQ</div><h2>常见问题</h2></div><div>
+<details><summary>没有测量麦克风也能试用吗？</summary><p>可以。在测量页点击「加载演示」即可体验。测自己的房间需要麦克风，使用带校准文件的测量麦克风更便于判断高频。</p></details>
+<details><summary>需要另装 Equalizer APO 吗？</summary><p>测量和应用内试听可以独立运行。要让其他播放器使用校正，请安装 <a href="https://sourceforge.net/projects/equalizerapo/">Equalizer APO ↗</a> 并挂载实际使用的输出设备。独占模式可能绕过系统效果。</p></details>
+<details><summary>关闭 AutoEQ 后还会生效吗？</summary><p>已经应用到系统的校正会继续生效。点击「停用系统 EQ」即可关闭，之后可以选择「启用已保存 EQ」恢复。</p></details>
+<details><summary>为什么我的结果和演示不同？</summary><p>网页和视频使用模拟房间数据。音箱、房间、麦克风和座位都会改变实际结果，请以原位复测和自己的听感为准。</p></details>
+</div></section>
+</main>
+<footer class="wrap bar"><b>AutoEQ</b><a href="https://github.com/MXSAWA/AutoEQ-RoomCorrection#readme">完整说明 ↗</a><a href="https://github.com/MXSAWA/AutoEQ-RoomCorrection/issues">反馈问题 ↗</a><a href="#top">回到顶部 ↑</a></footer>
+<dialog aria-label="AutoEQ 一分钟演示"><button id="close" aria-label="关闭视频">×</button><video controls playsinline preload="none" src="assets/showcase.mp4"></video></dialog>
+</body></html>
