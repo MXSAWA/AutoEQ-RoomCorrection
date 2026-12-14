@@ -208,11 +208,10 @@ def apply_theme(app, name):
     app.setStyleSheet(_STYLE.substitute(colors))
 
 
-def apply_legacy_window_theme(window, name):
-    """Set the native caption on Qt 6.6 and 6.7, which lack setColorScheme."""
+def apply_window_theme(window, name):
+    """Match Windows frame decoration to the current application theme."""
     app = QApplication.instance()
-    if (sys.platform != "win32" or app.platformName() != "windows"
-            or hasattr(app.styleHints(), "setColorScheme")):
+    if sys.platform != "win32" or app.platformName() != "windows":
         return
     import ctypes
     from ctypes import wintypes
@@ -221,8 +220,15 @@ def apply_legacy_window_theme(window, name):
         set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
         set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
         set_attribute.restype = wintypes.LONG
-        dark = wintypes.BOOL(name == "dark")
         hwnd = int(window.winId())
+        if hasattr(Qt, "ExpandedClientAreaHint") and window.windowFlags() & Qt.ExpandedClientAreaHint:
+            # Windows 11 draws a separate one-pixel frame over the expanded
+            # client area. Suppress it in dark mode and restore it in light mode.
+            border = wintypes.DWORD(0xFFFFFFFE if name == "dark" else 0xFFFFFFFF)
+            set_attribute(hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))  # DWMWA_BORDER_COLOR
+        if hasattr(app.styleHints(), "setColorScheme"):
+            return
+        dark = wintypes.BOOL(name == "dark")
         # Older Windows 10 builds used 19 for this attribute.
         if set_attribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark)) != 0:
             set_attribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))

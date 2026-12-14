@@ -48,7 +48,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
-from .theme import DEFAULT_THEME, THEMES, apply_legacy_window_theme, apply_theme, current_colors
+from .theme import DEFAULT_THEME, THEMES, apply_theme, apply_window_theme, current_colors
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
@@ -1059,7 +1059,7 @@ class MainWindow(QMainWindow):
         self._theme = "dark" if self._theme == "light" else "light"
         apply_theme(QApplication.instance(), self._theme)
         if self.isVisible():
-            apply_legacy_window_theme(self, self._theme)
+            apply_window_theme(self, self._theme)
         self._settings.setValue("ui/theme", self._theme)
         self.btn_theme.setText("浅色" if self._theme == "dark" else "深色")
         colors = current_colors()
@@ -1120,7 +1120,7 @@ class MainWindow(QMainWindow):
         self._dock_layout.setContentsMargins(6, 14 + extra // 3, 6, 10 + 2 * extra // 3)
 
     def showEvent(self, event):
-        apply_legacy_window_theme(self, self._theme)
+        apply_window_theme(self, self._theme)
         super().showEvent(event)
 
     def nativeEvent(self, event_type, message):
