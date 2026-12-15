@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning
+from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning, review, experience
 from .theme import DEFAULT_THEME, THEMES, apply_theme, apply_window_theme, current_colors
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
@@ -689,6 +689,12 @@ class MainWindow(QMainWindow):
         self.cb_response_point.currentIndexChanged.connect(self._select_response_point)
         source_bar.addWidget(source_label)
         source_bar.addWidget(self.cb_response_point, 1)
+        self.btn_archive = QPushButton("保存快照")
+        self.btn_archive.clicked.connect(lambda: experience.save_snapshot(self))
+        source_bar.addWidget(self.btn_archive)
+        self.btn_compare = QPushButton("打开快照对比")
+        self.btn_compare.clicked.connect(lambda: experience.compare(self))
+        source_bar.addWidget(self.btn_compare)
         resp_layout.addLayout(source_bar)
         resp_bar = QHBoxLayout()
         self.btn_save_ref = QPushButton("保留实测参考")
@@ -913,6 +919,9 @@ class MainWindow(QMainWindow):
         self.lbl_audition_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         audition_status = QHBoxLayout()
         audition_status.addWidget(self.lbl_audition_hint, 1)
+        self.btn_blind = QPushButton("偏好盲听")
+        self.btn_blind.clicked.connect(lambda: experience.listen(self))
+        audition_status.addWidget(self.btn_blind)
         audition_status.addWidget(self.btn_audition_bypass_system)
         ab_layout.insertLayout(0, audition_status)
         self.btn_finish_audition = QPushButton("前往应用与复测")
@@ -1321,6 +1330,10 @@ class MainWindow(QMainWindow):
         for button in (self.btn_work_measure, self.btn_work_add, self.btn_single_tune, self.btn_repeat_main, self.btn_work_demo):
             measure_actions.addWidget(button, 1)
         measure_page.addLayout(measure_actions)
+        self.chk_guide = ToggleSwitch("智能向导 · 主听位测完自动生成预览")
+        self.chk_guide.setChecked(self._settings.value("guide", "0") == "1")
+        self.chk_guide.toggled.connect(lambda on: self._settings.setValue("guide", str(int(on))))
+        measure_page.addWidget(self.chk_guide)
 
         points = QGridLayout()
         points.setSpacing(8)
@@ -1411,6 +1424,12 @@ class MainWindow(QMainWindow):
         verify_actions.addWidget(self.btn_work_verify, 1)
         verify_actions.addWidget(self.btn_work_verify_result, 1)
         verify_box.layout().addLayout(verify_actions)
+        self.btn_refine = QPushButton("闭环优化")
+        self.btn_refine.clicked.connect(lambda: experience.refine(self))
+        self.btn_report = QPushButton("导出复测 PDF")
+        self.btn_report.clicked.connect(lambda: experience.export_pdf(self))
+        verify_actions.addWidget(self.btn_refine, 1)
+        verify_actions.addWidget(self.btn_report, 1)
         apply_page.addWidget(verify_box)
         apply_page.addStretch(1)
 
@@ -2181,7 +2200,8 @@ class MainWindow(QMainWindow):
             self._disabled_room_filters.clear()
         self._mark_latest_response(len(self.measure_points) - 1)
         should_try = len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
-        generated = should_try and self._auto_tune()
+        guided = not extra and self.chk_guide.isChecked()
+        generated = (should_try or guided) and self._auto_tune()
         if not generated:
             self._recompute()
         points = len(self.measure_points)
@@ -2190,8 +2210,11 @@ class MainWindow(QMainWindow):
         self.lbl_meas_status.setText(f"{point}完成 · 已采集 {points} 点 · {channels}。{next_step}")
         if generated:
             self._update_apo_status()
+        if guided and generated:
+            self._open_workbench_stage("plan")
+            self.lbl_meas_status.setText("主听位方案已生成。下一步试听，确认后再应用。")
         auto = (
-            generated
+            should_try and generated
             and bool(self.current_eq.get("room_filters", self.current_eq["filters"])
                      or self.current_eq.get("spectral_filters") or np.any(self.current_eq["gains"]))
             and self._apo_state.get("attached") == 1
@@ -2387,6 +2410,11 @@ class MainWindow(QMainWindow):
                              - np.interp(grid, base["f"], before[0] - before[1]))
                     lines.append(f"左减右的电平变化 · 预期 {expected:+.1f} dB · 实测 {np.median(delta):+.1f} dB")
         summary = "\n".join(lines) if lines else "有效频段不足，暂时无法验证这份 EQ。"
+        evidence = review.evaluate(self, after) if self._verification_matches_preview() else None
+        if evidence:
+            summary = review.describe(evidence) + "\n\n" + summary
+        after.update(evidence=evidence, summary=summary, target_snapshot=review.snapshot(self))
+        self._refresh_apo_ui()
         self.lbl_meas_status.setText(summary.replace("\n", " "))
         QMessageBox.information(self, "复测结果", summary)
 
@@ -2533,7 +2561,7 @@ class MainWindow(QMainWindow):
             bands = np.geomspace(max(20, low), high, 96)
             coverage = np.mean(np.interp(bands, f, trusted) > 0.999)
             report.append(f"底噪检查 · {coverage:.0%} 有效频带通过")
-        repeat = None if single_position else self._repeat_measurement
+        repeat = self._repeat_measurement
         if repeat is not None and self.measure_points:
             base = self.measurement
             base_db = np.atleast_2d(base.get("channel_db", base["raw_db"]))
@@ -3774,6 +3802,7 @@ class MainWindow(QMainWindow):
         self.btn_play_a.setEnabled(False)
         self.btn_play_room.setEnabled(False)
         self.btn_play_b.setEnabled(False)
+        self.btn_blind.setEnabled(False)
         self.btn_spatial_play.setEnabled(False)
         self.btn_spatial_stop.setEnabled(True)
         data = source["data"]
@@ -3884,6 +3913,7 @@ class MainWindow(QMainWindow):
         )
         self.btn_play_a.setEnabled(has_source)
         self.btn_play_b.setEnabled(can_play_b and (stereo or not stereo_only))
+        self.btn_blind.setEnabled(self.btn_play_b.isEnabled() and not self._apo_state.get("enabled"))
         self.btn_spatial_play.setEnabled(self.btn_play_b.isEnabled())
         self.btn_play_b.setToolTip("当前方案需要立体声输出。" if stereo_only and not stereo
                                    else "播放当前预览的完整 EQ 方案。")
@@ -4091,6 +4121,9 @@ class MainWindow(QMainWindow):
         self._enable_audition_modes()
         self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
         self.btn_check_level.setEnabled(self.btn_work_measure.isEnabled())
+        self.chk_guide.setEnabled(available)
+        self.btn_archive.setEnabled(available and bool(self.measurement))
+        self.btn_compare.setEnabled(available and bool(self.measurement))
         setup = self._measurement_setup()
         setup_matches = bool(self.measure_points and self.measurement.get("setup") == setup)
         if self._last_level_setup is not None and self._last_level_setup != setup:
@@ -4183,10 +4216,13 @@ class MainWindow(QMainWindow):
         reviewed = preview is not None and preview == self._reviewed_preview
         applied = same_as_saved and enabled and mounted
         verified = applied and verify_key == saved_key
+        evidence = verify.get("evidence") if verified else None
+        if evidence and verify.get("target_snapshot") != review.snapshot(self):
+            evidence = None
         if verified:
-            phase = "已应用并复测"
+            phase = evidence.status if evidence else "已应用并复测"
         elif applied:
-            phase = "系统 EQ 生效"
+            phase = "已启用 · 待复测"
         elif same_as_saved:
             phase = "已保存 · 待启用"
         elif self.measurement and self.measurement.get("demo"):
@@ -4201,19 +4237,28 @@ class MainWindow(QMainWindow):
                                            else "查看上次复测")
 
         if applied:
-            apply_status = "当前方案正在系统中生效。可用右上角的「停用系统 EQ」恢复原声。"
+            apply_status = "当前方案已写入并启用。可用右上角的「停用系统 EQ」恢复原声。"
         elif same_as_saved and not enabled:
             apply_status = "当前方案已保存，系统 EQ 处于停用状态。"
         else:
             apply_status = apply_issue or "已就绪。点击「应用到系统」写入当前预览。"
         self.lbl_work_apply_status.setText(apply_status)
         if verified:
-            verify_status = "已完成复测。可打开频响图对照原始、预估和复测。"
+            verify_status = evidence.label if evidence else "已完成复测，当前条件不足以判定。可查看复测对照。"
         elif self.btn_work_verify.isEnabled():
             verify_status = ("把麦克风放回主听位并保持原来的音量，然后复测。" if applied
                              else "复测会测量系统里正在生效的方案。若要验证当前预览，请先应用。")
         else:
             verify_status = verify_issue or "先启用已应用的系统 EQ，再到主听位复测。"
+        eligible = bool(available and ready and evidence and evidence.matched and not verify_issue
+                        and not self._system_spatial_timer.isActive() and not apply_issue
+                        and self._auto_plan and self._auto_plan.single_position
+                        and self._apo_state.get("attached") == 1 and not self.chk_spatial_experiment.isChecked())
+        self.btn_refine.setEnabled(eligible)
+        self.btn_refine.setToolTip("根据偏差试调一次，再扫频验证。"
+                                   if eligible else "需要单点智能方案、单一挂载输出、关闭声像实验并复测相符。")
+        self.btn_report.setEnabled(bool(available and verify and verify.get("summary")))
+        self.btn_report.setToolTip("导出最近一次复测时的结果，不包含之后的修改。")
         self.lbl_work_verify_status.setText(verify_status)
 
         selected = self.measurement or {}
@@ -4241,12 +4286,12 @@ class MainWindow(QMainWindow):
             tip = "主听位测量完成，可以生成全频方案。"
         elif verified:
             stage, button = "apply", self.btn_work_verify_result
-            tip = "当前方案已应用并复测。查看三条曲线的对照。"
+            tip = verify_status
         elif applied:
             stage = "apply"
             if self.btn_work_verify.isEnabled():
                 button = self.btn_work_verify
-                tip = "当前方案已生效。把麦克风放回主听位，复测实际变化。"
+                tip = "当前方案已启用。把麦克风放回主听位，复测实际变化。"
             else:
                 button = self.btn_work_response
                 tip = verify_issue

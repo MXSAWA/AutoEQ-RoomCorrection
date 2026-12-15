@@ -545,7 +545,7 @@ def apply_correction(graphic_line: str, preamp_db_value: float, enabled: bool = 
         if expected_eq is not None:
             state = read_state(path)
             if not state.get("enabled") or state.get("eq") != expected_eq:
-                return {"ok": False, "message": "系统 EQ 已变更，拖动圆点可按最新配置重试。"}
+                return {"ok": False, "message": "系统 EQ 已变更，请检查当前配置后重试。"}
         _write_config(target, block, "utf-8-sig")
         written, _ = _read_config(target)
         if written != block:
@@ -553,4 +553,4 @@ def apply_correction(graphic_line: str, preamp_db_value: float, enabled: bool = 
         return {"ok": True, "path": target, "enabled": enabled, "reloaded": False,
                 "message": "EQ 配置已更新，由 Equalizer APO 自动加载，无需重启音频。"}
     except OSError as exc:
-        return {"ok": False, "path": target, "message": f"配置更新失败：{exc}"}
+        return {"ok": False, "path": target, "write_attempted": True, "message": f"配置更新失败：{exc}"}
