@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QMessa
                                QComboBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QVBoxLayout)
 
-from . import apo, review, __version__
+from . import apo, review, preferences, __version__
 from .workers import MeasurementWorker
 
 
@@ -191,7 +191,10 @@ class Listening(QDialog):
     def __init__(self, w):
         super().__init__(w)
         self.w = w
-        self.controls = w.spin_tone_low, w.spin_tone_high
+        self.controls = preferences.controls(w)
+        self.profile_key = preferences.key(w)
+        self.profile = preferences.read(w)
+        self.learned = None
         self.original = tuple(c.value() for c in self.controls)
         self.start = w.slider_pos.value()
         source = w.audition_source
@@ -221,13 +224,18 @@ class Listening(QDialog):
             button.clicked.connect(lambda checked=False, n=i: self.vote(n))
             row.addWidget(button)
             self.buttons.append(button)
-        saved = w._settings.value("listening/pair")
+        if self.profile["history"]:
+            values, _ = preferences.estimate(self.profile, self.original)
+            load = QPushButton("载入当前输出的听感档案")
+            load.clicked.connect(lambda: self.finish(values))
+            box.addWidget(load)
+        saved = w._settings.value("listening/pair") if not self.profile["history"] else None
         if saved:
             try:
                 pair = tuple(float(v) for v in saved.split(","))
                 if len(pair) == 2 and -6 <= pair[0] <= 6 and -6 <= pair[1] <= 3:
                     load = QPushButton(f"载入上次偏好到预览    低频 {pair[0]:+.1f} / 高频 {pair[1]:+.1f} dB")
-                    load.clicked.connect(lambda: self.finish(pair))
+                    load.clicked.connect(lambda: self.finish((pair[0], self.original[1], pair[1])))
                     box.addWidget(load)
             except (ValueError, AttributeError):
                 pass
@@ -243,7 +251,7 @@ class Listening(QDialog):
         self.direction = secrets.choice((-1, 1))
         self.heard = set()
         self.playing = None
-        self.title.setText(f"第 {len(self.votes) + 1} / 4 轮    ·    随机顺序")
+        self.title.setText(f"第 {len(self.votes) + 1} / 6 轮    ·    随机顺序")
         for button in self.buttons:
             button.setEnabled(False)
 
@@ -257,11 +265,11 @@ class Listening(QDialog):
         if w.play_worker:
             return
         values = list(self.original)
-        values[len(self.votes) % 2] += self.direction * (1 - 2 * n) * 1.5
+        values[len(self.votes) % 3] += self.direction * (1 - 2 * n) * 1.5
         set_pair(w, self.controls, values)
         w.slider_pos.setValue(self.start)
         self.playing = n
-        self.title.setText(f"第 {len(self.votes) + 1} / 4 轮    ·    试听 {n + 1}")
+        self.title.setText(f"第 {len(self.votes) + 1} / 6 轮    ·    试听 {n + 1}")
         w._play(True)
 
     def check(self):
@@ -280,17 +288,20 @@ class Listening(QDialog):
             return
         self.w._stop_play()
         self.votes.append((1, -1, 0)[n] * self.direction)
-        if len(self.votes) < 4:
+        if len(self.votes) < 6:
             self.reset_round()
             return
-        pair = preference(self.original, self.votes)
-        if pair == self.original:
-            QMessageBox.information(self, "保留原预览", "没有一致且可调整的偏好，本次不修改音色。")
+        learned = preferences.learn(self.profile, self.original, self.votes)
+        if not learned or not self.profile_key or self.profile_key != preferences.key(self.w):
+            QMessageBox.information(self, "保留原预览", "输出已改变或没有一致偏好，本次不修改音色。")
             self.reject()
-        elif QMessageBox.question(self, "保存个人偏好",
-                f"宽带低频 {pair[0]:+.1f} dB · 高频 {pair[1]:+.1f} dB\n"
-                "仅调整两轮选择一致的频段。保存到本机并载入预览？不会写入系统 EQ。") == QMessageBox.Yes:
-            self.finish(pair)
+            return
+        values, detail = preferences.estimate(learned, self.original)
+        if QMessageBox.question(self, "保存个人偏好",
+                detail + "\n\n合并当前输出的历次偏好并载入预览？不会写入系统 EQ。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+            self.learned = learned
+            self.finish(values)
         else:
             self.reject()
 
@@ -316,8 +327,8 @@ def listen(w):
         set_pair(w, dialog.controls, dialog.result_pair or dialog.original)
         w.slider_pos.setValue(position)
         w.btn_settings.setChecked(visible)
-        if dialog.result_pair:
-            w._settings.setValue("listening/pair", ",".join(map(str, dialog.result_pair)))
+        if dialog.learned and dialog.profile_key == preferences.key(w):
+            w._settings.setValue(dialog.profile_key, json.dumps(dialog.learned))
         dialog.deleteLater()
 
 

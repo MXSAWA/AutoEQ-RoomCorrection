@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning, review, experience
+from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning, review, experience, projects, preferences
 from .theme import DEFAULT_THEME, THEMES, apply_theme, apply_window_theme, current_colors
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
@@ -566,9 +566,11 @@ class MainWindow(QMainWindow):
         self.btn_tone_options.toggled.connect(tone_box.setVisible)
         self.btn_tone_options.toggled.connect(self._update_tuning_panel)
         wg = tone_box.layout()
-        self.spin_tone_low, self.spin_tone_high, self.spin_spectral_strength = self._numeric_controls(wg, (
+        (self.spin_tone_low, self.spin_presence, self.spin_tone_high,
+         self.spin_spectral_strength) = self._numeric_controls(wg, (
             ("低频增益", -6, 6, 0, 0.1, " dB",
              "宽带低频回放增益。提升会在保护频率及实测低频截止附近逐渐退出。"),
+            ("存在感", -3, 3, 0, 0.1, " dB", "以 2.3 kHz 为中心宽带调整，人声和乐器都会受影响。"),
             ("高频增益", -6, 3, 0, 0.1, " dB", "宽带高频回放增益，主要影响约 6.5 kHz 以上。"),
             ("中高频校正比例", 0, 100, 0, 5, "%",
              "缩放全频智能调音生成的中高频滤波器。设为 0% 可单独旁路这部分。"),
@@ -577,15 +579,15 @@ class MainWindow(QMainWindow):
         self.lbl_auto_upper = QLabel()
         self.lbl_auto_upper.setObjectName("hint")
         self.lbl_auto_upper.setWordWrap(True)
-        wg.addWidget(self.lbl_auto_upper, 3, 0, 1, 2)
+        wg.addWidget(self.lbl_auto_upper, 4, 0, 1, 2)
         self.cb_points = SelectBox()
         self.cb_points.setAccessibleName("宽带 EQ 采样点数")
         for points in (31, 61, 121):
             self.cb_points.addItem(f"{points} 点", points)
         self.cb_points.setCurrentIndex(1)
         self.cb_points.currentIndexChanged.connect(self._schedule_update)
-        wg.addWidget(QLabel("曲线采样"), 4, 0)
-        wg.addWidget(self.cb_points, 4, 1)
+        wg.addWidget(QLabel("曲线采样"), 5, 0)
+        wg.addWidget(self.cb_points, 5, 1)
 
         measure_sidebar.addWidget(self.btn_sweep_options)
         measure_sidebar.addWidget(box_meas)
@@ -861,6 +863,7 @@ class MainWindow(QMainWindow):
         player_layout.addWidget(self.spin_sine, 0, Qt.AlignLeft)
 
         self.audition_waveform = AuditionWaveform()
+        self.audition_waveform.setMinimumHeight(78)
         player_layout.addWidget(self.audition_waveform, 1)
 
         row = QHBoxLayout()
@@ -1025,6 +1028,17 @@ class MainWindow(QMainWindow):
         controls.setSpacing(7)
         controls.addWidget(self.btn_dock_room)
         controls.addWidget(self.btn_dock_tone)
+        self.btn_profile = QPushButton("听感档案")
+        self.btn_profile.clicked.connect(lambda: preferences.dialog(self))
+        self.btn_profile.setObjectName("utilityButton")
+        self.lbl_smart_tone = QLabel()
+        self.lbl_smart_tone.setObjectName("hint")
+        self.lbl_smart_tone.setWordWrap(True)
+        self.lbl_smart_tone.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        controls.addWidget(self.lbl_smart_tone)
+        self.btn_smart_reset = QPushButton("恢复智能建议")
+        self.btn_smart_reset.clicked.connect(self._restore_suggestion)
+        controls.addWidget(self.btn_smart_reset)
         self.plan_dock_layout.addLayout(controls, 3)
         self.plan_dock_layout.addWidget(self._dock_divider())
         dock.addWidget(self.plan_dock, 9)
@@ -1203,6 +1217,32 @@ class MainWindow(QMainWindow):
         heading_rule.setObjectName("sectionRule")
         heading_rule.setFixedHeight(1)
         layout.addWidget(heading_rule)
+        tools = QHBoxLayout()
+        self.chk_guide = QPushButton("智能")
+        self.btn_pro = QPushButton("专业")
+        for button in (self.chk_guide, self.btn_pro):
+            button.setCheckable(True)
+            button.setObjectName("workflowStep")
+            tools.addWidget(button)
+        self.chk_guide.setToolTip("主听位测完自动生成方案，收起高级参数。")
+        self.btn_pro.setToolTip("自行选择测点、调整校正参数和查看诊断。")
+        self.btn_pro.clicked.connect(self._choose_professional)
+        self.chk_guide.setChecked(self._settings.value("guide", "0") == "1")
+        self.chk_guide.clicked.connect(lambda: self.chk_guide.setChecked(True))
+        self.lbl_mode = QLabel()
+        self.lbl_mode.setObjectName("hint")
+        self.lbl_mode.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_mode.setWordWrap(True)
+        tools.addWidget(self.lbl_mode, 1)
+        tools.addWidget(self.btn_profile)
+        self.btn_load_project = QPushButton("打开工程")
+        self.btn_save_project = QPushButton("保存工程")
+        self.btn_load_project.clicked.connect(lambda: projects.open_dialog(self))
+        self.btn_save_project.clicked.connect(lambda: projects.save_dialog(self))
+        for button in (self.btn_load_project, self.btn_save_project):
+            button.setObjectName("utilityButton")
+            tools.addWidget(button)
+        layout.addLayout(tools)
 
         next_card = QFrame()
         self.work_next_card = next_card
@@ -1330,10 +1370,8 @@ class MainWindow(QMainWindow):
         for button in (self.btn_work_measure, self.btn_work_add, self.btn_single_tune, self.btn_repeat_main, self.btn_work_demo):
             measure_actions.addWidget(button, 1)
         measure_page.addLayout(measure_actions)
-        self.chk_guide = ToggleSwitch("智能向导 · 主听位测完自动生成预览")
-        self.chk_guide.setChecked(self._settings.value("guide", "0") == "1")
+        self.chk_guide.toggled.connect(self._change_mode)
         self.chk_guide.toggled.connect(lambda on: self._settings.setValue("guide", str(int(on))))
-        measure_page.addWidget(self.chk_guide)
 
         points = QGridLayout()
         points.setSpacing(8)
@@ -1436,6 +1474,35 @@ class MainWindow(QMainWindow):
         workbench.setProperty("workspacePage", True)
         self.tabs.insertTab(0, self.workbench_scroll, "调音工作台")
         self._open_workbench_stage("measure")
+        self._change_mode(self.chk_guide.isChecked())
+
+    def _choose_professional(self):
+        self.chk_guide.setChecked(False)
+        self.btn_pro.setChecked(True)
+
+    def _change_mode(self, smart):
+        self.btn_pro.setChecked(not smart)
+        self.btn_plan_details.setVisible(not smart)
+        if smart:
+            self.btn_plan_details.setChecked(False)
+            self.btn_settings.setChecked(False)
+        self.chk_auto_apply.setVisible(not smart)
+        self.lbl_smart_tone.setVisible(smart)
+        self.btn_smart_reset.setVisible(smart)
+        self.btn_dock_room.setVisible(not smart)
+        self.btn_dock_tone.setVisible(not smart)
+        self._mode_hint()
+
+    def _mode_hint(self):
+        tips = {
+            "measure": "测完主听位自动生成方案。也可以继续测左右两点。",
+            "plan": "先看校正预估，再试听。可从听感档案载入偏好。",
+            "audition": "用熟悉的音乐试听。偏好盲听可以建立个人档案。",
+            "apply": "确认音箱后再应用，保持原位复测实际变化。",
+            "spatial": "声像实验可改变系统播放，复测前请关闭。",
+        }
+        self.lbl_mode.setText(tips[self._workbench_stage] if self.chk_guide.isChecked()
+                              else "手动选择测点与参数，可随时一键调音。")
 
     def _build_alignment_controls(self):
         self.alignment_panel = panel = self._group("左右声道校准")
@@ -1617,6 +1684,7 @@ class MainWindow(QMainWindow):
             self._stop_play()
             self._reviewed_preview = self._preview_review_key() if self._can_export() else None
         self._workbench_stage = stage
+        self._mode_hint()
         self._workbench_sidebar_section = {"measure": "measure", "apply": "system"}.get(stage, "tuning")
         self.tabs.setCurrentWidget(self.workbench_scroll)
         self._show_sidebar(self._workbench_sidebar_section)
@@ -2019,6 +2087,10 @@ class MainWindow(QMainWindow):
         if params is None:
             return
         setup = params["setup"]
+        if (self.mic_calibration and self.mic_calibration.get("device_name")
+                and self.mic_calibration["device_name"] != (self._sel_in_spec() or {}).get("name")):
+            QMessageBox.warning(self, "麦克风与校准不匹配", "请换回工程使用的麦克风，或在测量设置中清除或更换校准文件。")
+            return
         point_index = 0
         if repeat_primary and (not self.measure_points or self.measurement.get("setup") != setup):
             self.statusBar().showMessage("请先在当前设备和扫频设置下完成主听位测量。", 5000)
@@ -2199,7 +2271,8 @@ class MainWindow(QMainWindow):
             self.measure_points = [result]
             self._disabled_room_filters.clear()
         self._mark_latest_response(len(self.measure_points) - 1)
-        should_try = len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
+        should_try = (len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
+                      and not self.chk_guide.isChecked())
         guided = not extra and self.chk_guide.isChecked()
         generated = (should_try or guided) and self._auto_tune()
         if not generated:
@@ -2641,6 +2714,9 @@ class MainWindow(QMainWindow):
         if single_position and self.chk_auto_alignment.isChecked():
             self._apply_measured_alignment(refresh=False)
         self._restore_suggestion()
+        profile = preferences.read(self)
+        if profile["auto"] and profile["history"] and not m.get("demo"):
+            preferences.apply(self, profile)
         if single_position:
             message = "主听位全频方案已生成。可进入 A/B 试听。"
         elif len(self.measure_points) >= 3:
@@ -2655,7 +2731,7 @@ class MainWindow(QMainWindow):
             self.spin_tilt, self.spin_bass, self.spin_bass_fc, self.spin_treble_start,
             self.spin_low_limit, self.spin_high_limit, self.spin_maxcut, self.spin_maxboost,
             self.spin_filter_count, self.slider_strength, self.cb_smooth,
-            self.spin_tone_low, self.spin_tone_high, self.spin_spectral_strength, self.cb_points,
+            self.spin_tone_low, self.spin_presence, self.spin_tone_high, self.spin_spectral_strength, self.cb_points,
         )
 
     def _lock_target(self, enabled):
@@ -2668,7 +2744,7 @@ class MainWindow(QMainWindow):
             plan.tilt, plan.bass, plan.bass_fc, plan.treble_start_hz,
             plan.low_hz, plan.high_hz, -plan.max_cut, plan.max_boost,
             plan.max_filters, plan.room_strength, plan.smooth_fraction,
-            0, 0, 100 if self.measure_points else 0, plan.graphic_points,
+            0, 0, 0, 100 if self.measure_points else 0, plan.graphic_points,
         )
 
     def _restore_suggestion(self):
@@ -2703,6 +2779,9 @@ class MainWindow(QMainWindow):
             tone += f" · 中高频 {self.spin_spectral_strength.value():g}%"
         self.btn_tone_options.setText(tone + ("  −" if self.btn_tone_options.isChecked() else "  ＋"))
         self.btn_dock_tone.setText(tone)
+        self.lbl_smart_tone.setText("  ".join(
+            f"{name} {control.value():+g}" for name, control in
+            zip(preferences.NAMES, preferences.controls(self), strict=True)) + " dB")
         self.spin_spectral_strength.setEnabled(bool(self._spectral_filters))
         self.lbl_auto_upper.setText(self._spectral_summary())
         controls = self._tuning_controls()
@@ -2788,7 +2867,8 @@ class MainWindow(QMainWindow):
                 self.cb_bass_target.setCurrentIndex(0)
 
     def _tone_eq(self, f, low, high):
-        return dsp.tone_adjustment_db(f, self.spin_tone_low.value(), 0, self.spin_tone_high.value(), low, high)
+        return dsp.tone_adjustment_db(f, self.spin_tone_low.value(), self.spin_presence.value(),
+                                      self.spin_tone_high.value(), low, high)
 
     def _load_mic_calibration(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择匹配当前麦克风的校准文件", "", "校准文本 (*.txt *.cal *.csv);;所有文件 (*)")
@@ -2822,11 +2902,14 @@ class MainWindow(QMainWindow):
 
     def _on_stereo_position_changed(self, x, y):
         self._stereo_position_edited |= bool(x or y)
+        self._show_position_label(x, y)
+        self._update_position_effect()
+
+    def _show_position_label(self, x, y):
         horizontal = f"{'左' if x < 0 else '右'} {abs(x)}%" if x else "正前方"
         vertical = f"{'下' if y < 0 else '上'} {abs(y)}%" if y else "耳朵高度"
         self.lbl_stereo_position.setText(f"{horizontal} · {vertical}")
         self.btn_center_stereo.setEnabled(bool(x or y))
-        self._update_position_effect()
 
     def _preview_stereo_position(self):
         return self.stereo_pad.position() if self.chk_spatial_experiment.isChecked() else (0, 0)
@@ -3355,7 +3438,8 @@ class MainWindow(QMainWindow):
         if (key == 0 or compare) and self.verify_curve is not None:
             vf = self.verify_curve["f"]
             verified = self._verified_response(fraction, reference)
-            label = "复测（当前方案）" if self._verification_matches_preview() else "复测（当时方案）"
+            label = ("工程历史复测" if self.verify_curve.get("historical") else
+                     "复测（当前方案）" if self._verification_matches_preview() else "复测（当时方案）")
             self.plot_resp.set_verify(vf, verified, label)
             if compare:
                 f, snapshot = vf, verified
@@ -4122,6 +4206,10 @@ class MainWindow(QMainWindow):
         self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
         self.btn_check_level.setEnabled(self.btn_work_measure.isEnabled())
         self.chk_guide.setEnabled(available)
+        self.btn_pro.setEnabled(available)
+        self.btn_save_project.setEnabled(available and bool(self.measurement))
+        self.btn_load_project.setEnabled(available)
+        self.btn_profile.setEnabled(available)
         self.btn_archive.setEnabled(available and bool(self.measurement))
         self.btn_compare.setEnabled(available and bool(self.measurement))
         setup = self._measurement_setup()
@@ -4152,6 +4240,7 @@ class MainWindow(QMainWindow):
         self.btn_auto_tune.setToolTip(auto_issue or "根据频响生成校正设置，可试听或继续手动微调。")
         self.btn_auto_tune.setText("仅主听位调音" if 0 < completed < 3 and not demo_loaded else "一键智能调音")
         self.btn_restore_suggestion.setEnabled(available)
+        self.btn_smart_reset.setEnabled(available and self._auto_plan is not None)
         self._update_tuning_panel()
         if auto_issue:
             auto_text = auto_issue
@@ -4215,7 +4304,7 @@ class MainWindow(QMainWindow):
         verify_key = (verify.get("applied_eq_text"), verify.get("applied_preamp_db")) if verify else None
         reviewed = preview is not None and preview == self._reviewed_preview
         applied = same_as_saved and enabled and mounted
-        verified = applied and verify_key == saved_key
+        verified = applied and verify_key == saved_key and not verify.get("historical")
         evidence = verify.get("evidence") if verified else None
         if evidence and verify.get("target_snapshot") != review.snapshot(self):
             evidence = None
