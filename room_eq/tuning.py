@@ -431,6 +431,10 @@ def _fit_seats(f, positions, target, low, high, fs, channel_checks, *,
     octaves = np.log2(np.repeat(centers, len(qs)))
     basis = np.array([PeakFilter(center, 1, q).response(grid[usable], fs) for center, q in shapes])
     weights = np.where(grid[usable] >= HIGH_TREBLE_HZ, 1.6, 1.0)
+    if regional and errors.shape[1] > 1:
+        # Downweight position-sensitive peaks without dropping a seat from the fit.
+        spread = np.std(errors[..., usable], axis=1).mean(axis=0)
+        weights *= .55 + .45 / (1 + (spread / 3.) ** 2)
     norm = (basis ** 2) @ weights
     boost_limit = np.where(np.tile(qs, len(centers)) <= 3.2, max_boost, 0) if regional else max_boost
     majority = errors.shape[1] // 2 + 1

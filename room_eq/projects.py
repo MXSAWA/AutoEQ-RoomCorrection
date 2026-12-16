@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QIODevice, QSaveFile, QSignalBlocker
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QComboBox
+from PySide6.QtWidgets import QFileDialog, QMessageBox, QComboBox, QMenu
 
 from . import __version__, tuning
 
@@ -299,6 +299,45 @@ def install(w, data):
     w._recompute()
 
 
+def recent(w):
+    try:
+        items = json.loads(w._settings.value("projects/recent", "[]"))
+        return [p for p in items if isinstance(p, str) and Path(p).suffix.lower() == ".aeq"][:8] if isinstance(items, list) else []
+    except (TypeError, ValueError):
+        return []
+
+
+def remember(w, path):
+    path = str(Path(path).absolute())
+    items = [path, *(old for old in recent(w) if Path(old) != Path(path))]
+    w._settings.setValue("projects/recent", json.dumps(items[:8]))
+
+
+def choose(w):
+    paths = recent(w)
+    if not paths:
+        open_dialog(w)
+        return
+    menu = QMenu(w)
+    browse = menu.addAction("浏览工程文件…")
+    menu.addSeparator()
+    entries = {menu.addAction(f"{Path(p).stem}    ·    {Path(p).parent.name}".replace("&", "&&")): p for p in paths}
+    for action, path in entries.items():
+        action.setToolTip(path)
+    menu.setToolTipsVisible(True)
+    menu.addSeparator()
+    clear = menu.addAction("清空最近记录（保留文件）")
+    button = w.btn_load_project
+    action = menu.exec(button.mapToGlobal(button.rect().bottomLeft()))
+    if action == clear:
+        w._settings.setValue("projects/recent", "[]")
+    elif action == browse:
+        open_dialog(w)
+    elif action in entries:
+        open_dialog(w, entries[action])
+    menu.deleteLater()
+
+
 def save_dialog(w):
     path, _ = QFileDialog.getSaveFileName(w, "保存可编辑工程", "AutoEQ.aeq", "AutoEQ 工程 (*.aeq)")
     if not path:
@@ -308,12 +347,14 @@ def save_dialog(w):
     except Exception as exc:
         QMessageBox.warning(w, "工程保存失败", str(exc))
         return False
+    remember(w, path)
     w.statusBar().showMessage(f"已保存工程 · {Path(path).name}", 6000)
     return True
 
 
-def open_dialog(w):
-    path, _ = QFileDialog.getOpenFileName(w, "打开可编辑工程", "", "AutoEQ 工程 (*.aeq)")
+def open_dialog(w, path=None):
+    if not path:
+        path, _ = QFileDialog.getOpenFileName(w, "打开可编辑工程", "", "AutoEQ 工程 (*.aeq)")
     if not path:
         return
     try:
@@ -333,5 +374,6 @@ def open_dialog(w):
                                   QMessageBox.Cancel) != QMessageBox.Ok:
             return
         restore(w, data)
+        remember(w, path)
     except Exception as exc:
         QMessageBox.warning(w, "工程打开失败", str(exc))

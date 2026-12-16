@@ -461,7 +461,8 @@ def prepare_audition_pair(data, fs_in, fs_out, h=None, filters=(), *, include_ro
     else:
         b = room = a
     if h is not None:
-        b = apply_aligned_fir(b, h)
+        from .acoustics import Kernel
+        b = h.process(b) if isinstance(h, Kernel) else apply_aligned_fir(b, h)
     if aligned:
         b = np.column_stack([
             delay_audio(b[:, index], fs_out, delay_ms[index]) * polarity[index] * 10 ** (trim_db[index] / 20)

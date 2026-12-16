@@ -274,6 +274,9 @@ class Listening(QDialog):
         self.profile_key = preferences.key(w)
         self.profile = preferences.read(w)
         self.learned = None
+        self.comparing = False
+        self.rounds = 6
+        self.stride = preferences.steps(self.profile)
         self.original = tuple(c.value() for c in self.controls)
         self.start = w.slider_pos.value()
         source = w.audition_source
@@ -281,8 +284,12 @@ class Listening(QDialog):
             self.start = 0
         self.votes = []
         self.result_pair = None
-        self.setWindowTitle("AutoEQ  /  偏好盲听")
+        self.setWindowTitle("AutoEQ  /  偏好盲听 · " + preferences.scene(w))
         box = QVBoxLayout(self)
+        self.choose = QComboBox()
+        self.choose.addItems(["学习音色偏好 · 六轮", "原声与完整方案盲听 · 三轮"])
+        self.choose.currentIndexChanged.connect(self.change_test)
+        box.addWidget(self.choose)
         self.title = QLabel()
         box.addWidget(self.title)
         box.addWidget(QLabel("每轮从相同位置播放。两段都听过后，选择更喜欢的一段。"))
@@ -303,17 +310,18 @@ class Listening(QDialog):
             button.clicked.connect(lambda checked=False, n=i: self.vote(n))
             row.addWidget(button)
             self.buttons.append(button)
+        self.load_button = None
         if self.profile["history"]:
             values, _ = preferences.estimate(self.profile, self.original)
-            load = QPushButton("载入当前输出的听感档案")
+            self.load_button = load = QPushButton("载入当前输出的听感档案")
             load.clicked.connect(lambda: self.finish(values))
             box.addWidget(load)
-        saved = w._settings.value("listening/pair") if not self.profile["history"] else None
+        saved = w._settings.value("listening/pair") if not self.profile["history"] and preferences.scene(w) == "日常" else None
         if saved:
             try:
                 pair = tuple(float(v) for v in saved.split(","))
                 if len(pair) == 2 and -6 <= pair[0] <= 6 and -6 <= pair[1] <= 3:
-                    load = QPushButton(f"载入上次偏好到预览    低频 {pair[0]:+.1f} / 高频 {pair[1]:+.1f} dB")
+                    self.load_button = load = QPushButton(f"载入上次偏好到预览    低频 {pair[0]:+.1f} / 高频 {pair[1]:+.1f} dB")
                     load.clicked.connect(lambda: self.finish((pair[0], self.original[1], pair[1])))
                     box.addWidget(load)
             except (ValueError, AttributeError):
@@ -326,11 +334,22 @@ class Listening(QDialog):
         self.reset_round()
         self.timer.start(100)
 
+    def change_test(self, index):
+        self.w._stop_play()
+        set_pair(self.w, self.controls, self.original)
+        self.comparing = bool(index)
+        self.w._blind_comparison = self.comparing
+        self.rounds = 3 if self.comparing else 6
+        if self.load_button:
+            self.load_button.setVisible(not self.comparing)
+        self.votes.clear()
+        self.reset_round()
+
     def reset_round(self):
         self.direction = secrets.choice((-1, 1))
         self.heard = set()
         self.playing = None
-        self.title.setText(f"第 {len(self.votes) + 1} / 6 轮    ·    随机顺序")
+        self.title.setText(f"第 {len(self.votes) + 1} / {self.rounds} 轮    ·    随机顺序")
         for button in self.buttons:
             button.setEnabled(False)
 
@@ -343,13 +362,16 @@ class Listening(QDialog):
         w._stop_play()
         if w.play_worker:
             return
-        values = list(self.original)
-        values[len(self.votes) % 3] += self.direction * (1 - 2 * n) * 1.5
-        set_pair(w, self.controls, values)
+        direction = self.direction * (1 - 2 * n)
+        if not self.comparing:
+            values = list(self.original)
+            i = len(self.votes) % 3
+            values[i] += direction * self.stride[i] * 1.5
+            set_pair(w, self.controls, values)
         w.slider_pos.setValue(self.start)
         self.playing = n
-        self.title.setText(f"第 {len(self.votes) + 1} / 6 轮    ·    试听 {n + 1}")
-        w._play(True)
+        self.title.setText(f"第 {len(self.votes) + 1} / {self.rounds} 轮    ·    试听 {n + 1}")
+        w._play(direction > 0 if self.comparing else True)
 
     def check(self):
         player = self.w.play_worker
@@ -367,8 +389,16 @@ class Listening(QDialog):
             return
         self.w._stop_play()
         self.votes.append((1, -1, 0)[n] * self.direction)
-        if len(self.votes) < 6:
+        if len(self.votes) < self.rounds:
             self.reset_round()
+            return
+        if self.comparing:
+            result = tuple(self.votes.count(i) for i in (-1, 1, 0))
+            self.w._blind_result = (self.w._preview_review_key(), self.w._fir_mode, result)
+            QMessageBox.information(self, "三轮盲听结果",
+                f"喜欢原声 {result[0]} 次　完整方案 {result[1]} 次　无区别 {result[2]} 次\n"
+                "仅代表本段音频的偏好，未修改音色或档案。")
+            self.reject()
             return
         learned = preferences.learn(self.profile, self.original, self.votes)
         if not learned or not self.profile_key or self.profile_key != preferences.key(self.w):
@@ -402,6 +432,7 @@ def listen(w):
         dialog.exec()
     finally:
         dialog.timer.stop()
+        w._blind_comparison = False
         w._stop_play()
         set_pair(w, dialog.controls, dialog.result_pair or dialog.original)
         w.slider_pos.setValue(position)

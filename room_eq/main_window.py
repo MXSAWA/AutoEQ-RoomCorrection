@@ -49,7 +49,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning, review, experience, projects, preferences
 from .theme import DEFAULT_THEME, THEMES, apply_theme, apply_window_theme, current_colors
-from . import curve_editor
+from . import curve_editor, acoustics, lab
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
@@ -153,6 +153,9 @@ class MainWindow(QMainWindow):
         self._disabled_room_filters = set()
         self._manual_filters = []
         self._target_nodes = ()
+        self._fir_mode = "standard"
+        self._blind_comparison = False
+        self._blind_result = None
         self._disabled_manual_filters = set()
         self._locked_room_gain = None
         self._auto_plan = None
@@ -1236,10 +1239,14 @@ class MainWindow(QMainWindow):
         self.lbl_mode.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lbl_mode.setWordWrap(True)
         tools.addWidget(self.lbl_mode, 1)
+        self.btn_lab = QPushButton("声学实验室")
+        self.btn_lab.setObjectName("utilityButton")
+        self.btn_lab.clicked.connect(lambda: lab.open_lab(self))
+        tools.addWidget(self.btn_lab)
         tools.addWidget(self.btn_profile)
         self.btn_load_project = QPushButton("打开工程")
         self.btn_save_project = QPushButton("保存工程")
-        self.btn_load_project.clicked.connect(lambda: projects.open_dialog(self))
+        self.btn_load_project.clicked.connect(lambda: projects.choose(self))
         self.btn_save_project.clicked.connect(lambda: projects.save_dialog(self))
         for button in (self.btn_load_project, self.btn_save_project):
             button.setObjectName("utilityButton")
@@ -3751,6 +3758,7 @@ class MainWindow(QMainWindow):
             return
         if data.ndim > 1:
             data = data[:, :2]
+        self._blind_result = None
         self.audition_source = {
             "kind": "file",
             "id": f"file:{path}",
@@ -3782,6 +3790,7 @@ class MainWindow(QMainWindow):
         name = self.cb_signal.currentText()
         if kind == "sine":
             name = f"正弦波 {self.spin_sine.value():g} Hz"
+        self._blind_result = None
         self.audition_source = {
             "kind": "signal",
             "id": f"signal:{kind}:{self.spin_sine.value():g}:{fs_out}",
@@ -3858,6 +3867,7 @@ class MainWindow(QMainWindow):
         fs_out = self._output_samplerate()
         stereo = spec.get("channels", 2) >= 2
         fir = None
+        render_kernel = None
         filters = ()
         room_filters = ()
         graphic_key = ()
@@ -3875,9 +3885,13 @@ class MainWindow(QMainWindow):
                 if scoped_room:
                     room_filters = ()
             centers, gains = self.current_eq["centers"], self.current_eq["gains"]
-            if np.any(gains):
+            if self._fir_mode != "standard" and stereo and not self.chk_spatial_experiment.isChecked():
+                render_kernel = self._fir_mode
+                graphic_key = (self._fir_mode, tuple(filters), tuple(centers), tuple(gains))
+                filters = ()
+            elif np.any(gains):
                 graphic_key = (tuple(centers), tuple(gains))
-                fir = dsp.graphic_eq_fir(centers, gains, fs_out)
+                render_kernel = "standard"
         delay_ms, trim_db, polarity = self._channel_alignment()
         key = (
             source["id"],
@@ -3895,6 +3909,13 @@ class MainWindow(QMainWindow):
         if cached is not None:
             self._start_playback(cached[use_eq], fs_out, device_idx, use_eq=use_eq, start_frame=start_frame)
             return
+        if render_kernel:
+            try:
+                fir = (acoustics.design(self.current_eq, fs_out, self._fir_mode)
+                       if render_kernel != "standard" else dsp.graphic_eq_fir(centers, gains, fs_out))
+            except ValueError as exc:
+                QMessageBox.warning(self, "卷积试听", str(exc))
+                return
         self._stop_play_worker()
         self._prepare_token += 1
         token = self._prepare_token
@@ -3933,8 +3954,8 @@ class MainWindow(QMainWindow):
         self._start_playback(data[use_eq], fs_out, device_idx, use_eq=use_eq, start_frame=start_frame)
 
     def _start_playback(self, data, fs_out: int, device_idx, use_eq=False, start_frame=0):
-        self.btn_play_a.setChecked(use_eq is False)
-        self.btn_play_b.setChecked(use_eq is True)
+        self.btn_play_a.setChecked(use_eq is False and not self._blind_comparison)
+        self.btn_play_b.setChecked(use_eq is True and not self._blind_comparison)
         self.btn_play_room.setChecked(use_eq == "room")
         x, y = self._preview_stereo_position() if use_eq is True else (0, 0)
         balance = tuning.stereo_balance_db(x)
@@ -3944,7 +3965,7 @@ class MainWindow(QMainWindow):
             current.loop = self.chk_loop.isChecked()
             if current.switch_data(data, stereo_gains, y):
                 name = {False: "原声 A", "room": "仅低频校正", True: "完整方案 B"}[use_eq]
-                self.statusBar().showMessage(f"正在试听 · {name}")
+                self.statusBar().showMessage("盲听中" if self._blind_comparison else f"正在试听 · {name}")
                 return
         self._stop_play_worker()
         if self.play_worker is not None and self.play_worker.isRunning():
@@ -4202,6 +4223,9 @@ class MainWindow(QMainWindow):
                              else "请先完成系统接入，再旁路 AutoEQ 系统 EQ。")
         else:
             audition_hint = "三种试听可在同一播放位置切换。音乐匹配响度，测试信号匹配 RMS。"
+        if self._fir_mode != "standard":
+            mode = lab.PHASES[self._fir_mode] + " FIR" if stereo and not spatial_checked else "标准 · 当前输出或声像设置不支持 FIR"
+            audition_hint = f"B 试听 · {mode}　系统 EQ 仍用标准方案。 " + audition_hint
         self.lbl_audition_hint.setText(audition_hint)
         system_spatial = bool(spec and stereo and ready and mounted)
         self.btn_spatial_system.setVisible(system_spatial and not enabled)
@@ -4226,6 +4250,7 @@ class MainWindow(QMainWindow):
         self.btn_save_project.setEnabled(available and bool(self.measurement))
         self.btn_load_project.setEnabled(available)
         self.btn_profile.setEnabled(available)
+        self.btn_lab.setEnabled(available)
         for button in (self.btn_curve, self.btn_graph_eq, self.btn_diagnosis):
             button.setEnabled(available and bool(self.measurement))
         self.btn_curve.setText("自定义目标" if self._target_nodes else "目标曲线")
