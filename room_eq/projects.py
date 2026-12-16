@@ -48,7 +48,7 @@ def capture(w):
         return {k: p[k] for k in FIELDS if k in p} if p else None
 
     return dict(format=FORMAT, version=__version__, points=[point(p) for p in w.measure_points or [w.measurement]],
-                repeat=point(w._repeat_measurement), verify=point(w.verify_curve),
+                repeat=point(w._repeat_measurement), verify=point(w.verify_curve), target_nodes=w._target_nodes,
                 calibration=w.mic_calibration, plan=asdict(w._auto_plan) if w._auto_plan else None,
                 controls=[c.currentData() if isinstance(c, QComboBox) else c.value() for c in w._tuning_controls()],
                 manual=list(map(asdict, w._manual_filters)), muted=list(map(asdict, w._disabled_manual_filters)),
@@ -142,6 +142,14 @@ def load(path):
     require(all(isinstance(p, dict) for p in data["points"]))
     require(type(data["spatial"]) is bool and type(data["automatic"]) is bool)
     require(type(data["preset"]) is int)
+    nodes = data.get("target_nodes", [])
+    require(len(nodes) <= 32)
+    last = 0
+    for hz, gain in nodes:
+        number(hz, 20, 20000)
+        number(gain, -6, 6)
+        require(hz > last)
+        last = hz
     main = data["points"][0]
     for p in [*data["points"], data["repeat"], data["verify"]]:
         if p is not None:
@@ -243,6 +251,7 @@ def install(w, data):
     w._auto_source = (main, len(w.measure_points), w.mic_calibration, w._repeat_measurement) if plan else None
     w._room_fit_cache = w._spectral_fit_cache = w._reviewed_preview = None
     w._locked_room_gain = data["locked"]
+    w._target_nodes = tuple(tuple(node) for node in data.get("target_nodes", ()))
     w._manual_filters = filters(data["manual"], True)
     w._disabled_manual_filters = set(filters(data["muted"], True))
     w._disabled_room_filters = set(filters(data["disabled"]))

@@ -490,7 +490,65 @@ def _fit_seats(f, positions, target, low, high, fs, channel_checks, *,
         response[mask] = corrected
         blocked[mask] |= np.abs(octaves - octaves[index]) < 1 / 12
         selected.append(filt)
+    # Revisit earlier choices after the interacting filters have been added.
+    selected = polish_bank(selected, grid, fs, errors, base, response, names, usable,
+                           weights, max_cut, max_boost, regional)
     return sorted(selected, key=lambda filt: filt.frequency)
+
+
+def polish_bank(filters, grid, fs, errors, base, response, names, usable, weights,
+                max_cut, max_boost, regional):
+    """Bounded coordinate descent on actual channel responses, with per-seat guards."""
+    bank = list(filters)
+    response = response.copy()
+    baseline = errors[..., usable]
+    mask_bad = ~usable
+    # Emphasise the presence region mildly, while retaining the treble weights.
+    weight = weights * (1 + .2 * np.exp(-.5 * np.log2(grid[usable] / 2400) ** 2))
+    weight /= weight.sum()
+
+    def cost(curves):
+        err = baseline + curves[:, None, usable]
+        per_seat = np.sqrt((err ** 2) @ weight)
+        mismatch = ((err[0] - err[1]) ** 2 @ weight).mean() if len(names) == 2 else 0.
+        # Penalise extra positive headroom and excessive boost in overlapping bands.
+        boost = max(0., float(np.max(curves + base)))
+        return per_seat, np.mean(per_seat ** 2) + .08 * mismatch + .003 * boost ** 2
+
+    initial, score = cost(response)
+    raw_error = np.mean((baseline + response[:, None, usable]) ** 2)
+    limits = initial + (.05 if regional else .015)
+    for step in (.6, .2):
+        for i, filt in enumerate(bank):
+            if not filt.gain:
+                continue
+            mask = np.array([filt.channel in ("all", ch) for ch in names])
+            rest = response.copy()
+            rest[mask] -= filt.response(grid, fs)
+            # Preserve the sign and centre support established by the first pass.
+            variants = [replace(filt, gain=round(filt.gain + delta, 1)) for delta in (-step, step)]
+            variants += [replace(filt, q=round(filt.q * factor, 2)) for factor in (.88, 1.12)]
+            if abs(filt.gain) <= 1:
+                variants.append(replace(filt, gain=0))
+            for trial in variants:
+                if not -max_cut <= trial.gain <= max_boost or trial.gain * filt.gain < 0:
+                    continue
+                if not .5 <= trial.q <= (3.2 if regional and trial.gain > 0 else 8):
+                    continue
+                candidate = rest.copy()
+                candidate[mask] += trial.response(grid, fs)
+                total = candidate + base
+                if (total.max() > max(max_boost + 1, base.max()) + 1e-7
+                        or total.min() < min(-max_cut - 3, base.min()) - 1e-7
+                        or (mask_bad.any() and np.max(abs(candidate[:, mask_bad])) > 1.5)):
+                    continue
+                seats, value = cost(candidate)
+                if value < score - 1e-5 and (seats <= limits).all():
+                    raw = np.mean((baseline + candidate[:, None, usable]) ** 2)
+                    if raw <= raw_error:
+                        raw_error = raw
+                        score, response, bank[i] = value, candidate, trial
+    return [p for p in bank if p.gain]
 
 
 def fit_listening_position(f, positions, target, low, high, max_cut, fs, calibrated, channel_checks=(), *,

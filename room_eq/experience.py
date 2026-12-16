@@ -11,6 +11,8 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QMessa
                                QComboBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QVBoxLayout)
 
+from PySide6.QtWidgets import QTextBrowser
+from .theme import current_colors
 from . import apo, review, preferences, __version__
 from .workers import MeasurementWorker
 
@@ -81,11 +83,22 @@ def refine(w):
     controls = w.slider_strength, w.spin_spectral_strength
     start = tuple(int(c.value()) for c in controls)
     proposal = review.suggest(previous, (eq["room_filters"], eq["spectral_filters"]), start, w.measurement["fs"])
-    if not proposal:
-        QMessageBox.information(w, "保留当前方案", "降低校正比例预计无明显改善。没有修改系统 EQ。")
-        return
+    original_bank = list(w._manual_filters)
+    original_verify = w.verify_curve
+    additions = []
+    if proposal:
+        detail = f"低频 {start[0]}% → {proposal[0]}%　中高频 {start[1]}% → {proposal[1]}%"
+    else:
+        additions = review.residual_filters(previous, w.measurement["fs"], 12 - len(original_bank),
+                                             max_cut=-w.spin_maxcut.value(), max_boost=w.spin_maxboost.value())
+        if not additions or any(p in original_bank for p in additions):
+            QMessageBox.information(w, "保留当前方案", "暂无符合条件的试调。请检查残差和可用手动 PEQ 槽位。")
+            return
+        proposal = start
+        detail = "按复测残差追加到手动 PEQ，可能抵消个人音色偏好。\n" + "\n".join(
+            f"{p.channel}   {p.frequency:g} Hz   {p.gain:+.1f} dB   Q {p.q:g}" for p in additions)
     if QMessageBox.question(w, "试调并再次扫频",
-            f"低频 {start[0]}% → {proposal[0]}%　中高频 {start[1]}% → {proposal[1]}%\n"
+            detail + "\n"
             "请保持主听位和音量不变。确认后会临时写入系统并扫频一次。\n"
             "平均偏差至少降低 0.15 dB 且各声道退步不超过 0.05 dB 才保留，否则尝试恢复。",
             QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Ok:
@@ -97,6 +110,7 @@ def refine(w):
     message = ""
     dialog = None
     try:
+        w._manual_filters = original_bank + additions
         set_pair(w, controls, proposal)
         new = w.current_eq
         delta = (np.asarray(new["channel_corr"]) - eq["channel_corr"]) + new["preamp"] - eq["preamp"]
@@ -146,6 +160,8 @@ def refine(w):
                     message += "\n系统状态已改变，未覆盖外部设置，请检查系统 EQ。"
             except Exception as exc:
                 message += f"\n无法确认恢复结果，请检查系统 EQ。{exc}"
+            w._manual_filters = original_bank
+            w.verify_curve = original_verify
             set_pair(w, controls, start)
             w._update_apo_status()
             QMessageBox.warning(w, "未保留试调方案", message or "复测未通过。")
@@ -155,6 +171,63 @@ def refine(w):
 
 def _args(eq):
     return dict(graphic_line=eq["text"], preamp_db_value=eq["preamp"])
+
+
+def diagnosis(w):
+    w._recompute()
+    verified = w.verify_curve or {}
+    evidence = verified.get("evidence") if (w._verification_matches_preview()
+        and verified.get("target_snapshot") == review.snapshot(w)) else None
+    e = evidence or review.evaluate(w)
+    if e is None:
+        QMessageBox.information(w, "声学诊断", "有效频段不足，或分声道方案缺少左右实测。请检查校准范围、录音质量和声道设置。")
+        return
+    rows, notes = review.diagnostics(e)
+    c = current_colors()
+    box = QDialog(w)
+    box.setWindowTitle("主听位 · 声学诊断与校正成果")
+    box.resize(710, 585)
+    layout = QVBoxLayout(box)
+    title = QLabel(e.label if evidence else e.status)
+    title.setObjectName("sectionTitle")
+    layout.addWidget(title)
+    browser = QTextBrowser()
+    layout.addWidget(browser)
+    html = [f"<p>{e.frequencies[0]:.0f}–{e.frequencies[-1]:.0f} Hz　·　可信频点 {e.valid.mean():.0%}"
+            "　·　1/12 倍频程　·　单位 dB</p>",
+            '<table width="100%" cellspacing="2" cellpadding="6">']
+    for i, row in enumerate([["主听位指标", "原始", "预估", "复测"], *rows]):
+        html.append("<tr>")
+        for j, text in enumerate(row):
+            color = c[("text", "smooth", "corr", "verify")[j]]
+            bg = c["panel" if i % 2 else "field"]
+            align = "left" if not j else "right"
+            html.append(f'<td bgcolor="{bg}" align="{align}"><font color="{color}">{text}</font></td>')
+        html.append("</tr>")
+    html.append("</table><p>偏差与左右差异取均方根，低频超出量取峰值。数值越小表示偏差越小。"
+                "按可信频点计算，已扣除前级衰减。缺少复测时用横线表示。</p>")
+    if w.measurement.get("snr") is None:
+        notes.append("缺少底噪测量，频点覆盖率只反映可用范围，不能说明信噪比合格。")
+    if not w.mic_calibration:
+        notes.append("麦克风未校准，高频偏差可能含麦克风自身响应。")
+    arrival = w.measurement.get("arrival_difference_ms")
+    if arrival is not None:
+        delay = f"右减左到达时差 {arrival:+.2f} ms"
+        if evidence and verified.get("arrival_difference_ms") is not None:
+            delay += f" → {verified['arrival_difference_ms']:+.2f} ms"
+        notes.append(delay)
+    if notes:
+        html.append("<h3>检查建议与测量条件</h3>" + "".join(f"<p>• {note}</p>" for note in notes))
+    browser.setHtml("".join(html))
+    if evidence:
+        save = QPushButton("导出复测 PDF")
+        save.clicked.connect(lambda: export_pdf(w))
+        layout.addWidget(save)
+    close = QPushButton("关闭")
+    close.clicked.connect(box.accept)
+    layout.addWidget(close)
+    box.exec()
+    box.deleteLater()
 
 
 def export_pdf(w):
@@ -169,9 +242,15 @@ def export_pdf(w):
     writer = QPdfWriter(output)
     writer.setResolution(96)
     doc = QTextDocument()
+    table = ""
+    if data.get("evidence"):
+        rows, notes = review.diagnostics(data["evidence"])
+        table = "\n\n主听位 · 原始 / 预估 / 复测（dB）\n" + "\n".join(
+            row[0] + "    " + " / ".join(row[1:]) for row in rows)
+        table += "\n" + "\n".join(notes)
     doc.setPlainText(f"AutoEQ    /    主听位复测报告    v{__version__}\n"
                      f"导出于 {datetime.now():%Y-%m-%d %H:%M}    采样率 {data.get('fs')} Hz\n\n"
-                     + data["summary"] + f"\n\n前级 {data['applied_preamp_db']:+.2f} dB\n"
+                     + data["summary"] + table + f"\n\n前级 {data['applied_preamp_db']:+.2f} dB\n"
                      + data["applied_eq_text"])
     doc.print_(writer)
     del writer

@@ -49,6 +49,7 @@ from PySide6.QtWidgets import (
 
 from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning, review, experience, projects, preferences
 from .theme import DEFAULT_THEME, THEMES, apply_theme, apply_window_theme, current_colors
+from . import curve_editor
 from .time_domain import TimeDomainPanel
 from .update_panel import UpdatePanel
 from .widgets import (
@@ -151,6 +152,7 @@ class MainWindow(QMainWindow):
         self._spectral_filters = []
         self._disabled_room_filters = set()
         self._manual_filters = []
+        self._target_nodes = ()
         self._disabled_manual_filters = set()
         self._locked_room_gain = None
         self._auto_plan = None
@@ -1320,6 +1322,15 @@ class MainWindow(QMainWindow):
         self.btn_auto_tune.setObjectName("utilityButton")
         self.btn_auto_tune.clicked.connect(lambda: self._auto_tune())
         plan_header.addWidget(self.btn_auto_tune)
+        self.btn_curve = QPushButton("目标曲线")
+        self.btn_graph_eq = QPushButton("图形 PEQ")
+        self.btn_diagnosis = QPushButton("声学诊断")
+        for button in (self.btn_curve, self.btn_graph_eq, self.btn_diagnosis):
+            button.setObjectName("utilityButton")
+            plan_header.addWidget(button)
+        self.btn_curve.clicked.connect(lambda: curve_editor.open_editor(self, True))
+        self.btn_graph_eq.clicked.connect(lambda: curve_editor.open_editor(self, False))
+        self.btn_diagnosis.clicked.connect(lambda: experience.diagnosis(self))
         auto_layout.addLayout(plan_header)
         self.plan_overview = ResponseOverview(expanded=True)
         self.plan_overview.setMinimumHeight(180)
@@ -1483,6 +1494,8 @@ class MainWindow(QMainWindow):
     def _change_mode(self, smart):
         self.btn_pro.setChecked(not smart)
         self.btn_plan_details.setVisible(not smart)
+        self.btn_curve.setVisible(not smart)
+        self.btn_graph_eq.setVisible(not smart)
         if smart:
             self.btn_plan_details.setChecked(False)
             self.btn_settings.setChecked(False)
@@ -3174,7 +3187,7 @@ class MainWindow(QMainWindow):
             empty = np.array([])
             self.plot_resp.set_data(empty, empty, empty, empty)
             target = dsp.target_curve_db(f, tilt, bass, **target_options)
-            self.plot_resp.set_target(f, target)
+            self.plot_resp.set_target(f, target + curve_editor.offset(f, self._target_nodes))
             self.plot_resp.set_prediction(None, None)
             low_limit = max(65.0, self.spin_low_limit.value())
             tone = self._tone_eq(f, low_limit, 20000)
@@ -3222,6 +3235,7 @@ class MainWindow(QMainWindow):
             room_gain = dsp.estimate_room_gain(f, fit_supported, nominal, f_lo, trusted)
         target = dsp.room_target_db(f, fit_supported, tilt, bass, f_lo, room_gain=room_gain, **target_options)
         fs = m.get("fs", 48000)
+        target = target + curve_editor.offset(f, self._target_nodes)
         max_cut = -self.spin_maxcut.value()
         max_filters = int(self.spin_filter_count.value())
         calibrated = self.mic_calibration is not None
@@ -3232,7 +3246,8 @@ class MainWindow(QMainWindow):
                 max_boost=max_boost, max_filters=max_filters, trusted=trusted,
             )
         else:
-            settings = (f_lo, f_hi, max_cut, max_boost, max_filters, tilt, bass, room_gain, trim_db, *target_options.values())
+            settings = (self._target_nodes, f_lo, f_hi, max_cut, max_boost, max_filters,
+                        tilt, bass, room_gain, trim_db, *target_options.values())
             if self._room_fit_cache is None or self._room_fit_cache[0] != settings:
                 room_filters = tuning.fit_listening_position(
                     f, positions, target, f_lo, f_hi, max_cut, fs, calibrated, fit_channels,
@@ -3246,7 +3261,8 @@ class MainWindow(QMainWindow):
         spectral = ()
         if single_position or regional:
             # Keep the spectral bank stable when auditioning different strengths.
-            spectral_key = (f_hi, tone_hi, tilt, bass, room_gain, trim_db, *target_options.values(), tuple(room_filters))
+            spectral_key = (self._target_nodes, f_hi, tone_hi, tilt, bass, room_gain,
+                            trim_db, *target_options.values(), tuple(room_filters))
             if self._spectral_fit_cache is None or self._spectral_fit_cache[0] != spectral_key:
                 spectral = tuning.fit_spectral_filters(
                     f, positions, target, f_hi, tone_hi, fs, calibrated, fit_channels,
@@ -3355,7 +3371,7 @@ class MainWindow(QMainWindow):
         if plot.prediction is not None:
             legend.append(("corr", "┄", "校正预估"))
         if plot.verification is not None:
-            legend.append(("verify", "━", "应用后复测"))
+            legend.append(("verify", "━", "历史复测" if (self.verify_curve or {}).get("historical") else "应用后复测"))
         self.lbl_plan_legend.setText("　".join(
             f'<span style="color:{colors[color]}; font-weight:700">{mark}{mark}</span> '
             f'<span style="color:{colors["text"]}">{label}</span>' for color, mark, label in legend
@@ -4210,6 +4226,9 @@ class MainWindow(QMainWindow):
         self.btn_save_project.setEnabled(available and bool(self.measurement))
         self.btn_load_project.setEnabled(available)
         self.btn_profile.setEnabled(available)
+        for button in (self.btn_curve, self.btn_graph_eq, self.btn_diagnosis):
+            button.setEnabled(available and bool(self.measurement))
+        self.btn_curve.setText("自定义目标" if self._target_nodes else "目标曲线")
         self.btn_archive.setEnabled(available and bool(self.measurement))
         self.btn_compare.setEnabled(available and bool(self.measurement))
         setup = self._measurement_setup()
