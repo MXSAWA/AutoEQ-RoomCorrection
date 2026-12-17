@@ -267,6 +267,7 @@ class MainWindow(QMainWindow):
         title.setObjectName("appTitle")
         navigation.addWidget(title)
         self.workspace_nav = QTabBar()
+        self.workspace_nav.setObjectName("workspaceNav")
         self.workspace_nav.setAccessibleName("工作区导航")
         self.workspace_nav.setUsesScrollButtons(False)
         self.workspace_nav.setElideMode(Qt.ElideNone)

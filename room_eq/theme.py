@@ -143,6 +143,7 @@ QTabBar::tab { background: transparent; color: $muted; border: 1px solid transpa
     border-radius: 8px; margin: 3px 1px; padding: 6px 9px; }
 QTabBar::tab:hover { background: $hover; color: $text; }
 QTabBar::tab:selected { background: $active; border-color: $active_border; color: $active_text; font-weight: 600; }
+QTabBar#workspaceNav::tab { font-weight: 600; }
 QTabBar::tab:focus { border-color: $accent; }
 
 QSplitter#panelSplitter::handle:horizontal {

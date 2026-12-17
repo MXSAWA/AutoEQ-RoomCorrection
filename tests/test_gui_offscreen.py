@@ -12,8 +12,8 @@ import numpy as np
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import QPoint, QPointF, QSize, Qt  # noqa: E402
-from PySide6.QtGui import QPalette  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSize, Qt  # noqa: E402
+from PySide6.QtGui import QMouseEvent, QPalette  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox  # noqa: E402
 
@@ -57,17 +57,28 @@ class TestFrequencyPlot(unittest.TestCase):
         plot.set_data(np.array([0, 100, 400]), np.array([0, -4, 4]),
                       np.array([0, -4, 4]), np.array([0, 2, 2]))
         plot.set_axis_ranges(40, 1000, -15, 15)
+        if self.app.platformName() == "windows":
+            self.assertTrue(QTest.qWaitForWindowExposed(plot))
+            QTest.qWait(100)  # Let native font metrics settle before mapping the point.
         self.app.processEvents()
         view = plot.getViewBox()
         scene_point = view.mapViewToScene(QPointF(np.log10(200), -3.4))
-        QTest.mouseMove(plot.viewport(), plot.mapFromScene(scene_point))
+
+        def move_mouse(pos):
+            # Send to the viewport directly so other windows cannot intercept the move.
+            viewport = plot.viewport()
+            event = QMouseEvent(QEvent.MouseMove, QPointF(pos), QPointF(viewport.mapToGlobal(pos)),
+                                Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+            self.app.sendEvent(viewport, event)
+
+        move_mouse(plot.mapFromScene(scene_point))
         self.assertTrue(plot.cursor_x.isVisible())
         self.assertTrue(plot.cursor_y.isVisible())
         self.assertAlmostEqual(plot.cursor_x.value(), np.log10(200), delta=0.005)
         self.assertAlmostEqual(plot.cursor_y.value(), -3.4, delta=0.15)
         self.assertIn("实测  +0.", plot.cursor_readout.text().replace("-0.", "+0."))
         self.assertIn("目标  +2.0 dB", plot.cursor_readout.text())
-        QTest.mouseMove(plot.viewport(), QPoint(5, 5))
+        move_mouse(QPoint(5, 5))
         self.assertFalse(plot.cursor_readout.isVisible())
 
     def test_axis_limits_reject_invalid_ranges_and_survive_gain_updates(self):
