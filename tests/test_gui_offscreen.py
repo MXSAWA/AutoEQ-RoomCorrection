@@ -5,20 +5,43 @@ from __future__ import annotations
 import os
 import sys
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from PySide6.QtCore import QPoint, QPointF, Qt  # noqa: E402
+from PySide6.QtCore import QPoint, QPointF, QSize, Qt  # noqa: E402
 from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QStyle, QStyleOptionSpinBox  # noqa: E402
 
 from room_eq.main_window import MainWindow  # noqa: E402
 from room_eq.widgets import CorrectionPlot, ResponsePlot, StepSpinBox  # noqa: E402
+from room_eq.window_controls import resize_hit  # noqa: E402
+
+
+class TestWindowFrame(unittest.TestCase):
+    def test_resize_edges_leave_caption_buttons_clickable(self):
+        size = QSize(920, 560)
+        for row, y in enumerate((0, 25, 559)):
+            hits = [resize_hit(QPoint(x, y), size) for x in (0, 450, 919)]
+            self.assertEqual(hits, ([13, 12, 14], [10, 0, 11], [16, 15, 17])[row])
+        self.assertEqual(resize_hit(QPoint(900, 8), size), 0)
+
+    def test_custom_header_removes_native_caption_but_keeps_resize_and_system_menu(self):
+        window = Mock()
+        window.winId.return_value = 42
+        with patch("room_eq.main_window.QApplication") as app, \
+             patch("room_eq.main_window.ctypes.windll", create=True) as api:
+            app.platformName.return_value = "windows"
+            api.user32.GetWindowLongW.return_value = 0x10C00000  # visible with WS_CAPTION
+            self.assertTrue(MainWindow._extend_title_bar(window))
+            window.setWindowFlag.assert_called_once_with(Qt.FramelessWindowHint, True)
+            style = api.user32.SetWindowLongW.call_args.args[2]
+            self.assertEqual(style, 0x100F0000)
+            self.assertTrue(api.user32.SetWindowPos.call_args.args[-1] & 0x20)
 
 
 class TestFrequencyPlot(unittest.TestCase):

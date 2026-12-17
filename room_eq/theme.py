@@ -221,10 +221,9 @@ def apply_window_theme(window, name):
         set_attribute.argtypes = (wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD)
         set_attribute.restype = wintypes.LONG
         hwnd = int(window.winId())
-        if hasattr(Qt, "ExpandedClientAreaHint") and window.windowFlags() & Qt.ExpandedClientAreaHint:
-            # Windows 11 draws a separate one-pixel frame over the expanded
-            # client area. Suppress it in dark mode and restore it in light mode.
-            border = wintypes.DWORD(0xFFFFFFFE if name == "dark" else 0xFFFFFFFF)
+        if window.windowFlags() & Qt.FramelessWindowHint:
+            # Keep the native one-pixel border out of both custom themes.
+            border = wintypes.DWORD(0xFFFFFFFE)
             set_attribute(hwnd, 34, ctypes.byref(border), ctypes.sizeof(border))  # DWMWA_BORDER_COLOR
         if hasattr(app.styleHints(), "setColorScheme"):
             return

@@ -1,10 +1,44 @@
 """Theme-aware controls for the Windows workspace header."""
 
+import ctypes
+from ctypes import wintypes
+
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QWidget
 
 from .theme import current_colors
+
+
+def resize_hit(pos, size, border=6):
+    """WM_NCHITTEST edges in logical pixels (HTLEFT through HTBOTTOMRIGHT)."""
+    x, y = pos.x(), pos.y()
+    left, right = x < border, x >= size.width() - border
+    if y < border:
+        return 13 if left else 14 if right else 12
+    if y >= size.height() - border:
+        return 16 if left else 17 if right else 15
+    return 10 if left else 11 if right else 0
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT),
+                ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+
+def fit_work_area(hwnd, address):
+    """Exclude the off-screen resize frame when Windows maximizes the window."""
+    user32 = ctypes.windll.user32
+    monitor_for = user32.MonitorFromWindow
+    monitor_for.restype = wintypes.HANDLE
+    monitor = monitor_for(hwnd, 2)  # MONITOR_DEFAULTTONEAREST
+    info = _MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    if user32.GetMonitorInfoW(wintypes.HANDLE(monitor), ctypes.byref(info)):
+        # Both RECT and NCCALCSIZE_PARAMS start with the proposed client RECT.
+        rect = wintypes.RECT.from_address(address)
+        rect.left, rect.top = info.work.left, info.work.top
+        rect.right, rect.bottom = info.work.right, info.work.bottom
 
 
 class CaptionButton(QAbstractButton):

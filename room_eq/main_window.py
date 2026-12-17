@@ -56,7 +56,7 @@ from .widgets import (
     ActionGrid, AuditionWaveform, CorrectionPlot, QuickAdjustButton, ResponseOverview, ResponsePlot, RtaPlot, SelectBox,
     StepSpinBox, StereoPositionPad, ToggleSwitch,
 )
-from .window_controls import WindowControls
+from .window_controls import WindowControls, resize_hit, fit_work_area
 from .workers import (
     ApplyWorker,
     HelperSetupWorker,
@@ -209,21 +209,18 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------------- UI 构建
 
     def _extend_title_bar(self):
-        if QApplication.platformName() != "windows" or not hasattr(Qt, "ExpandedClientAreaHint"):
+        if QApplication.platformName() != "windows":
             return False
-        self.setAttribute(Qt.WA_ContentsMarginsRespectsSafeArea, False)
-        self.setWindowFlags(self.windowFlags() | Qt.ExpandedClientAreaHint
-                            | Qt.NoTitleBarBackgroundHint | Qt.CustomizeWindowHint)
+        # Give the header a single owner. ExpandedClientAreaHint can create a
+        # second Qt caption window which reappears after a native frame repaint.
+        self.setWindowFlag(Qt.FramelessWindowHint, True)
+        self._integrated_title_bar = True
         hwnd = wintypes.HWND(int(self.winId()))
-        handle = self.windowHandle()
-        # The QWindow flags control Qt's painted overlay. Keep Windows' system
-        # menu and minimize/maximize styles for keyboard and taskbar actions.
-        caption_hints = Qt.WindowTitleHint | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint
-        handle.setFlags((handle.flags() & ~caption_hints) | Qt.WindowSystemMenuHint)
         user32 = ctypes.windll.user32
-        style = user32.GetWindowLongW(hwnd, -16)  # GWL_STYLE
-        user32.SetWindowLongW(hwnd, -16, style | 0x00030000)  # WS_MINIMIZEBOX | WS_MAXIMIZEBOX
-        user32.GetSystemMenu(hwnd, True)  # Reset the menu after Qt disabled its Close command.
+        # Retain native resize, snap, system menu and min/max commands without WS_CAPTION.
+        style = user32.GetWindowLongW(hwnd, -16)
+        user32.SetWindowLongW(hwnd, -16, (style & ~0x00C00000) | 0x000F0000)
+        user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)  # FRAMECHANGED, no move/resize/activate/z-order
         return True
 
     def _build_ui(self):
@@ -1153,20 +1150,30 @@ class MainWindow(QMainWindow):
 
     def nativeEvent(self, event_type, message):
         header = getattr(self, "_workspace_header", None)
-        if (event_type == b"windows_generic_MSG" and header is not None
-                and self._integrated_title_bar and self.isVisible()):
+        if event_type == b"windows_generic_MSG" and getattr(self, "_integrated_title_bar", False):
             msg = wintypes.MSG.from_address(int(message))
-            if msg.message == 0x0084:  # WM_NCHITTEST
+            hwnd = wintypes.HWND(msg.hWnd)
+            if msg.message == 0x0083 and msg.lParam:  # WM_NCCALCSIZE
+                if ctypes.windll.user32.IsZoomed(hwnd) and not self.isFullScreen():
+                    fit_work_area(hwnd, msg.lParam)
+                return True, 0
+            if msg.message == 0x0084 and header is not None and self.isVisible():  # WM_NCHITTEST
                 point = wintypes.POINT(ctypes.c_short(msg.lParam & 0xffff).value,
                                        ctypes.c_short((msg.lParam >> 16) & 0xffff).value)
-                if ctypes.windll.user32.ScreenToClient(wintypes.HWND(msg.hWnd), ctypes.byref(point)):
+                if ctypes.windll.user32.ScreenToClient(hwnd, ctypes.byref(point)):
                     scale = self.devicePixelRatioF()
-                    local = header.mapFrom(self, QPoint(int(point.x / scale), int(point.y / scale)))
-                    # Leave the resize border to Qt.
-                    if header.contentsRect().marginsRemoved(header.layout().contentsMargins()).contains(local):
+                    pos = QPoint(int(point.x / scale), int(point.y / scale))
+                    if not self.isMaximized() and not self.isFullScreen():
+                        edge = resize_hit(pos, self.size())
+                        if edge:
+                            return True, edge
+                    local = header.mapFrom(self, pos)
+                    if header.rect().contains(local):
                         child = header.childAt(local)
-                        if isinstance(child, (QAbstractButton, QTabBar)) or child is self.eq_badge:
-                            return True, 1  # HTCLIENT
+                        while child and child is not header:
+                            if isinstance(child, (QAbstractButton, QTabBar)) or child is self.eq_badge:
+                                return True, 1  # HTCLIENT
+                            child = child.parentWidget()
                         return True, 2  # HTCAPTION
         return super().nativeEvent(event_type, message)
 
