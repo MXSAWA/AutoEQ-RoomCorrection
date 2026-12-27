@@ -8,7 +8,7 @@
 
 本包包含 The Qt Company Ltd. 及贡献者提供的 Qt 6.12.0、PySide6 Essentials 6.12.0 和 Shiboken6 6.12.0，按 GNU LGPL v3 分发。授权正文、第三方版权声明及许可证见 `licenses/`。安装程序由 Inno Setup 6.7.4 生成。
 
-还包含 CPython、libsndfile 及其内嵌的音频编解码器、PortAudio、NumPy、SciPy、pyqtgraph、CFFI 和 PyInstaller 等组件。Windows 音频包采用 PortAudio 的标准 x64 构建，支持 MME、DirectSound、WDM/KS 和 WASAPI。
+还包含 CPython、libsndfile 及其内嵌的音频编解码器、PortAudio、NumPy、SciPy、pyqtgraph、CFFI 和 PyInstaller 等组件。手机配对使用 Segno 生成二维码，使用 cryptography 创建临时 HTTPS 证书。Windows 音频包采用 PortAudio 的标准 x64 构建，支持 MME、DirectSound、WDM/KS 和 WASAPI。
 
 声像控制板的高度滤波参考 [Bill Gardner 和 Keith Martin 的 KEMAR 测量](https://sound.media.mit.edu/resources/KEMAR.html)（© 1994 MIT Media Laboratory，使用时须注明作者）。
 

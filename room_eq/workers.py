@@ -22,7 +22,7 @@ class MeasurementWorker(QThread):
     result_ready = Signal(object)
     error = Signal(str)
 
-    def __init__(self, out_idx: int, in_idx: int, params: dict, parent=None):
+    def __init__(self, out_idx: int, in_idx: int | None, params: dict, parent=None):
         super().__init__(parent)
         self.out_idx = out_idx
         self.in_idx = in_idx
@@ -156,6 +156,7 @@ class MeasurementWorker(QThread):
                     "extra_point": params.get("extra_point", False),
                     "repeat_primary": params.get("repeat_primary", False),
                     "point_index": params.get("point_index", 0),
+                    "mobile_capture": params.get("mobile") is not None,
                     "setup": params.get("setup"),
                     "demo": False,
                     "verify": bool(self.params.get("verify")),
@@ -182,7 +183,7 @@ class MeasurementWorker(QThread):
             except audio.MeasurementCancelled:
                 raise
             except Exception:
-                if attempt == 2:
+                if attempt == 2 or params.get("mobile") is not None:
                     raise
                 if self._cancel.wait(1.5):
                     raise audio.MeasurementCancelled()

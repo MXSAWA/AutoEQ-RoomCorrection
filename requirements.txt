@@ -4,3 +4,5 @@ sounddevice>=0.4.6
 soundfile>=0.12
 PySide6-Essentials>=6.6
 pyqtgraph>=0.13
+cryptography>=46
+segno>=1.6

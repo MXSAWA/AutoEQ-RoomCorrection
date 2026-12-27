@@ -253,7 +253,83 @@ def stereo_arrival_difference(recording, fs):
     return round(sum(differences) / 2, 3)
 
 
-def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_event=None):
+def _mobile_output_rate(out_idx, requested, channels):
+    rates = [requested] if requested else [device_samplerate(out_idx), 48000, 44100]
+    for rate in dict.fromkeys(rates):
+        if 44100 <= rate <= 192000:
+            try:
+                sd.check_output_settings(device=out_idx, channels=channels, dtype="float32", samplerate=rate)
+                return rate
+            except (sd.PortAudioError, ValueError):
+                continue
+    raise RuntimeError("手机测量需要支持 44.1 至 192 kHz 的音箱输出。")
+
+
+def _mobile_record(server, out_idx, params, fs, playback, progress_cb, cancel):
+    from . import mobile_sync
+
+    info = server.info
+    if not info:
+        raise RuntimeError("手机已离线，请重新扫码连接。")
+    signal = mobile_sync.wrap(playback, fs)
+    cancel = cancel if cancel is not None else threading.Event()
+
+    def play():
+        position = 0
+        dropout = False
+
+        def write(outdata, frames, timing, status):
+            nonlocal position, dropout
+            if cancel.is_set():
+                raise sd.CallbackAbort
+            if status and status.output_underflow and position:
+                dropout = True
+            count = min(frames, len(signal) - position)
+            outdata.fill(0)
+            outdata[:count] = signal[position:position + count]
+            position += count
+            if progress_cb:
+                progress_cb(position, len(signal))
+            if position == len(signal):
+                raise sd.CallbackStop
+
+        if cancel.is_set() or not server.paired:
+            raise MeasurementCancelled()
+        stream, _, _ = _open_with_retry("output", out_idx, fs, params.get("out_spec"), write,
+                                        channels=signal.shape[1])
+        try:
+            if cancel.is_set() or not server.paired:
+                raise MeasurementCancelled()
+            stream.start()
+            deadline = time.monotonic() + len(signal) / fs + 5
+            while stream.active:
+                if cancel.wait(.04) or not server.paired:
+                    stream.abort()
+                    raise MeasurementCancelled()
+                if time.monotonic() > deadline:
+                    raise RuntimeError("等待手机测量信号播放结束超时。")
+            if dropout or position != len(signal):
+                raise RuntimeError("扫频播放中断，请关闭其他音频程序后重试。")
+        finally:
+            stream.close()
+        # Leave room for wireless speaker buffering beyond the audio driver's reported delay.
+        if cancel.wait(.45):
+            raise MeasurementCancelled()
+
+    try:
+        recorded = server.capture(len(signal) / fs, play, cancel)
+    except RuntimeError:
+        if cancel.is_set():
+            raise MeasurementCancelled() from None
+        raise
+    if cancel.is_set():
+        raise MeasurementCancelled()
+    if np.max(np.abs(recorded)) > MAX_RECORDING_PEAK:
+        raise RuntimeError("手机录音出现削波，请降低音箱音量或扫频电平后重试。")
+    return mobile_sync.align(recorded, info["rate"], playback, fs)
+
+
+def measure(out_idx: int, in_idx: int | None, params: dict, progress_cb=None, cancel_event=None):
     """同步执行扫频测量（在后台线程中调用）。
 
     返回 (采样率, 录音数组, 扫频信号)。
@@ -273,14 +349,18 @@ def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_ev
         if resolved is None:
             raise RuntimeError("所选输出设备已不可用，请刷新设备列表后重新选择。")
         out_idx = resolved
-    if in_spec:
+    mobile = params.get("mobile")
+    if in_spec and mobile is None:
         resolved = resolve_device(in_spec, "input")
         if resolved is None:
             raise RuntimeError("所选输入设备已不可用，请刷新设备列表后重新选择。")
         in_idx = resolved
     output_channels = params.get("output_channels", 1)
     channel = params.get("channel", 0)
-    fs = measurement_samplerate(out_idx, in_idx, params.get("samplerate"), output_channels)
+    if mobile is not None:
+        fs = _mobile_output_rate(out_idx, params.get("samplerate"), output_channels)
+    else:
+        fs = measurement_samplerate(out_idx, in_idx, params.get("samplerate"), output_channels)
     f0 = float(params["f0"])
     f1 = min(float(params["f1"]), fs / 2 * 0.95)
     duration = float(params["duration"])
@@ -302,6 +382,11 @@ def measure(out_idx: int, in_idx: int, params: dict, progress_cb=None, cancel_ev
         total = len(pulses)
     else:
         pulses = None
+    if mobile is not None:
+        if pulses is None:
+            pulses = np.zeros((total, output_channels), dtype=np.float32)
+            pulses[:, channel] = out_buf
+        return fs, _mobile_record(mobile, out_idx, params, fs, pulses, progress_cb, cancel_event), sweep
     rec = np.zeros(total, dtype=np.float32)
     out_pos = {"pos": 0}
     in_pos = {"pos": 0}

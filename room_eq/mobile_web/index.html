@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#091625">
+  <meta name="referrer" content="no-referrer">
+  <title>AutoEQ · 无线测量</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <span class="logo" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <strong>AutoEQ</strong>
+    <span id="link" role="status">连接中</span>
+    <button id="disconnect" hidden>断开</button>
+  </header>
+  <noscript>请在浏览器中启用 JavaScript 后重新扫码。</noscript>
+  <p id="pair-check" hidden>请核对电脑上的配对码　<strong id="pair-number"></strong></p>
+  <section id="welcome">
+    <svg viewBox="0 0 194 150" width="194" height="150" aria-hidden="true" fill="none">
+      <g stroke="currentColor">
+        <circle cx="97" cy="75" r="67" opacity=".36" stroke-dasharray="1 4.26" stroke-width="7"/>
+        <circle cx="97" cy="75" r="51" opacity=".28"/>
+        <circle cx="97" cy="75" r="39" fill="currentColor" fill-opacity=".08" opacity=".75"/>
+        <path d="M5 75h46m92 0h46" stroke-dasharray="2 4"/>
+        <g stroke-width="3" stroke-linecap="round">
+          <rect x="89" y="53" width="16" height="28" rx="8"/>
+          <path d="M82 71v2a15 15 0 0 0 30 0v-2M97 88v9m-7 0h14"/>
+        </g>
+      </g>
+    </svg>
+    <h1 id="headline">连接 AutoEQ 工作台</h1>
+    <p id="intro" role="status">请保持电脑和手机在同一个局域网内。</p>
+    <div id="permission" hidden>
+      <p class="route">电脑输出 <b id="speaker"></b></p>
+      <button id="enable" class="primary">启用手机麦克风</button>
+      <p class="small">启用后，本页会持续读取麦克风并显示电平。只有测量时才会将录音传至配对电脑处理。断开连接即停止采集。手机麦克风未经单独校准，测量结果仅供参考。</p>
+    </div>
+  </section>
+
+  <p id="notice" role="alert" hidden></p>
+  <div id="console" hidden>
+    <section class="panel live">
+      <div class="line">
+        <h2>输入峰值</h2>
+        <span id="phase">监听中</span>
+      </div>
+      <div class="reading"><span id="peak">−∞</span> dBFS</div>
+      <canvas height="34" id="meter" aria-hidden="true"></canvas>
+      <details>
+        <summary id="format">麦克风信息</summary>
+        <p id="device"></p>
+        <p id="processing"></p>
+        <p>浏览器可能保留部分音频处理。手机麦克风未经单独校准，频响仅供参考。请断开蓝牙耳机，避免使用通话麦克风。</p>
+      </details>
+    </section>
+    <section class="panel">
+      <div class="line">
+        <h2>测量</h2>
+        <span class="route">输出 <b id="output"></b></span>
+      </div>
+      <div id="position"></div>
+      <p id="status" role="status"></p>
+      <p id="level" class="small" hidden></p>
+      <progress id="progress" max="100" value="0" hidden></progress>
+      <div class="grid">
+        <button data-action="main" class="primary">测主听位</button>
+        <button data-action="level">检查电平</button>
+        <button data-action="left">测左侧位置</button>
+        <button data-action="right">测右侧位置</button>
+      </div>
+      <button id="cancel" data-action="cancel" class="danger" hidden>取消测量</button>
+      <details>
+        <summary>测量时如何摆放手机？</summary>
+        <p>先将手机固定在主听位耳朵高度，麦克风无遮挡。电脑将播放测试音，请提前调至舒适音量。暂停其他播放并保持安静，测量中勿锁屏或切换应用。</p>
+        <p>左、右侧指听音位置。面向音箱，从中心向对应一侧平移约 15–20 cm，保持同一高度和朝向。复测前放回主听位。</p>
+      </details>
+    </section>
+    <section class="panel">
+      <h2>主听位频响与调音</h2>
+      <p id="empty">测完主听位后即可一键调音。</p>
+      <div id="plot" hidden>
+        <canvas id="chart" height="174" role="img" aria-label="频响曲线，横轴频率，纵轴分贝。触摸查看读数。"></canvas>
+        <div id="legend"></div>
+      </div>
+      <button data-action="tune" class="primary">一键调音</button>
+      <h3>电脑试听</h3>
+      <p class="small">请先在电脑的「试听」中选择音频文件。</p>
+      <div class="grid three">
+        <button data-action="a">A 原声</button>
+        <button data-action="b">B 校正</button>
+        <button data-action="stop">停止</button>
+      </div>
+      <h3>应用与复测</h3>
+      <div class="grid">
+        <button data-action="apply">应用到电脑</button>
+        <button data-action="verify">主听位复测</button>
+      </div>
+    </section>
+  </div>
+  <footer>AutoEQ · 无线测量</footer>
+</main>
+<dialog id="confirm" aria-labelledby="question">
+  <h2 id="question"></h2>
+  <p id="detail"></p>
+  <div class="grid">
+    <button id="back" autofocus>取消</button>
+    <button id="proceed" class="primary">开始</button>
+  </div>
+</dialog>
+</body>
+</html>

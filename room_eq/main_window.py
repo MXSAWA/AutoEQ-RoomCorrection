@@ -51,6 +51,7 @@ from . import __version__, APP_NAME, apo, audio, demo, dsp, tuning, review, expe
 from .theme import DEFAULT_THEME, THEMES, apply_theme, apply_window_theme, current_colors
 from . import curve_editor, acoustics, lab
 from .time_domain import TimeDomainPanel
+from .mobile import MobileController
 from .update_panel import UpdatePanel
 from .widgets import (
     ActionGrid, AuditionWaveform, CorrectionPlot, QuickAdjustButton, ResponseOverview, ResponsePlot, RtaPlot, SelectBox,
@@ -193,6 +194,7 @@ class MainWindow(QMainWindow):
         self.play_timer.setInterval(200)
         self.play_timer.timeout.connect(self._tick_playback)
 
+        self.mobile = MobileController(self, MEASUREMENT_POINTS)
         self._build_ui()
         self._update_help_style()
         self._refresh_devices()
@@ -1013,7 +1015,18 @@ class MainWindow(QMainWindow):
             label.setBuddy(control)
             control.setAccessibleName(name)
             devices.addWidget(label, row, 0)
-            devices.addWidget(control, row, 1)
+            if control is self.cb_out:
+                devices.addWidget(control, row, 1, 1, 2)
+            else:
+                devices.addWidget(control, row, 1)
+        self.lbl_mobile = QLabel()
+        self.lbl_mobile.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_mobile.hide()
+        devices.addWidget(self.lbl_mobile, 1, 1)
+        self.btn_mobile = QPushButton("连接手机")
+        self.btn_mobile.setToolTip("通过同一局域网使用手机麦克风测量，并控制电脑试听。")
+        self.btn_mobile.clicked.connect(self.mobile.toggle)
+        devices.addWidget(self.btn_mobile, 1, 2)
         devices.setColumnStretch(1, 1)
         dock.addLayout(devices, 4)
 
@@ -1871,9 +1884,9 @@ class MainWindow(QMainWindow):
                 combo.setToolTip(combo.currentData(Qt.ToolTipRole) or "未发现可用设备")
             self.lbl_device_count.setText(f"{len(self._out_specs)} 个输出 · {len(self._in_specs)} 个输入选项" + (" · 全部接口" if show_all else " · 精简列表"))
             self.cb_in.setToolTip((self.cb_in.currentData(Qt.ToolTipRole) or "") + "\n若 WASAPI 不可用，请选择同一麦克风的 [兼容 MME] 项。")
-            ok = self.cb_out.count() > 0 and self.cb_in.count() > 0
+            ok = self.cb_out.count() > 0 and (self.cb_in.count() > 0 or self.mobile.spec is not None)
             if not ok:
-                self.lbl_meas_status.setText("没有同时检测到可用的输出和输入设备，请检查声卡/麦克风。")
+                self.lbl_meas_status.setText("请检查音箱输出，选择本地麦克风或点底部「连接手机」。")
             self._refresh_apo_ui()
 
     def _sel_out(self):
@@ -1910,6 +1923,7 @@ class MainWindow(QMainWindow):
         self._enable_audition_modes()
         self.btn_mic_cal.setEnabled(not active)
         self.btn_clear_mic_cal.setEnabled(not active)
+        self.mobile.sync_controls()
         self._refresh_apo_ui()
         self.measure_strip.setVisible(active)
         self.btn_work_cancel.setEnabled(active)
@@ -2074,7 +2088,8 @@ class MainWindow(QMainWindow):
             return name, host, spec["index"] if duplicates > 1 else None
 
         return (
-            (device_key(self._sel_out_spec(), self._out_specs), device_key(self._sel_in_spec(), self._in_specs)),
+            (device_key(self._sel_out_spec(), self._out_specs),
+             self.mobile.spec or device_key(self._sel_in_spec(), self._in_specs)),
             self.spin_f0.value(), self.spin_f1.value(), self.spin_duration.value(),
             self.slider_level.value(), self.chk_stereo_measure.isChecked(),
         )
@@ -2086,15 +2101,20 @@ class MainWindow(QMainWindow):
         if self.measure_worker is not None and self.measure_worker.isRunning():
             return None
         out, inp = self._sel_out(), self._sel_in()
-        if out is None or inp is None:
+        mobile = self.mobile.server if self.mobile.spec else None
+        if self.mobile.spec and (not mobile or not mobile.info):
+            self.statusBar().showMessage("手机已断开，请重新扫码。", 5000)
+            return None
+        if out is None or (inp is None and not mobile):
             QMessageBox.warning(self, "提示", "请先选择输出（音箱）和输入（麦克风）设备。")
             return None
         setup = self._measurement_setup()
         return {
             "out": out,
-            "in": inp,
+            "in": None if mobile else inp,
+            "mobile": mobile,
             "out_spec": self._sel_out_spec(),
-            "in_spec": self._sel_in_spec(),
+            "in_spec": None if mobile else self._sel_in_spec(),
             "duration": self.spin_duration.value(),
             "f0": self.spin_f0.value(),
             "f1": self.spin_f1.value(),
@@ -2110,7 +2130,7 @@ class MainWindow(QMainWindow):
         if params is not None:
             self._start_capture({**params, "check_only": True, "skip_level_check": False, "point_index": None})
 
-    def _start_measure(self, extra_point=False, *, repeat_primary=False):
+    def _start_measure(self, extra_point=False, *, repeat_primary=False, remote=False):
         params = self._capture_settings()
         if params is None:
             return
@@ -2138,7 +2158,7 @@ class MainWindow(QMainWindow):
         )
         sweep_hint = ("将直接开始正式扫频。" if params["skip_level_check"]
                       else "电平检查通过后会自动开始正式扫频。")
-        if QMessageBox.question(
+        if not remote and QMessageBox.question(
             self, f"准备测量 · {label}",
             f"{placement}\n{preparation}\n{sweep_hint}请保持麦克风不动。"
             + ("\n保持首次主听位的摆位和音量。本次用于检查重复性。"
@@ -2193,7 +2213,7 @@ class MainWindow(QMainWindow):
         worker.error.connect(self._on_measure_failed)
         worker.start()
 
-    def _start_verify_measure(self):
+    def _start_verify_measure(self, *, remote=False):
         params = self._capture_settings()
         if params is None:
             return
@@ -2211,7 +2231,7 @@ class MainWindow(QMainWindow):
         preparation = "将麦克风放回第一次测量的主听位，保持原朝向、高度和音箱音量。"
         if not params["skip_level_check"]:
             preparation += "电平检查通过后自动复测。"
-        if QMessageBox.question(
+        if not remote and QMessageBox.question(
             self, "验证前复位麦克风", preparation,
             QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel,
         ) != QMessageBox.Ok:
@@ -2269,6 +2289,11 @@ class MainWindow(QMainWindow):
             self.measure_worker.cancel()
 
     def _on_measure_finished(self, result: dict):
+        if result.get("mobile_capture"):
+            server = (self._active_measurement or {}).get("mobile")
+            if not server or not server.info or not self.btn_work_cancel.isEnabled():
+                self._on_measure_failed("手机测量已取消，保留原测点。")
+                return
         self._set_measuring(False)
         if result.get("verify"):
             self._finish_verify_measure(result)
@@ -2299,7 +2324,7 @@ class MainWindow(QMainWindow):
             self.measure_points = [result]
             self._disabled_room_filters.clear()
         self._mark_latest_response(len(self.measure_points) - 1)
-        should_try = (len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
+        should_try = (not result.get("mobile_capture") and len(self.measure_points) == 3 and self.chk_auto_apply.isChecked()
                       and not self.chk_guide.isChecked())
         guided = not extra and self.chk_guide.isChecked()
         generated = (should_try or guided) and self._auto_tune()
@@ -2517,7 +2542,8 @@ class MainWindow(QMainWindow):
         after.update(evidence=evidence, summary=summary, target_snapshot=review.snapshot(self))
         self._refresh_apo_ui()
         self.lbl_meas_status.setText(summary.replace("\n", " "))
-        QMessageBox.information(self, "复测结果", summary)
+        if not self.mobile.spec:
+            QMessageBox.information(self, "复测结果", summary)
 
     def _smoothed_response(self, point, fraction, filters=(), graphic=None, channel="all", balance=(0.0, 0.0)):
         f = point["f"]
@@ -2572,7 +2598,7 @@ class MainWindow(QMainWindow):
         self.lbl_meas_status.setText(message)
         self.lbl_work_activity.setText(message)
         self.statusBar().showMessage(message)
-        if not cancelled:
+        if not cancelled and not self.mobile.spec:
             QMessageBox.warning(self, "测量未完成", message)
 
     def _invalidate_level_check(self, message):
@@ -4251,12 +4277,14 @@ class MainWindow(QMainWindow):
             spatial_hint = "在 A/B 页载入音频，播放 B 后可实时拖动。左右调整声像，上下模拟高度。"
         self.lbl_spatial_hint.setText(spatial_hint)
         self._enable_audition_modes()
-        self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and self.cb_in.count() > 0 and available)
+        self.btn_work_measure.setEnabled(self.cb_out.count() > 0 and bool(self.cb_in.count() or self.mobile.spec) and available)
+        self.btn_mobile.setEnabled(bool(self.mobile.spec) or available)
         self.btn_check_level.setEnabled(self.btn_work_measure.isEnabled())
         self.chk_guide.setEnabled(available)
         self.btn_pro.setEnabled(available)
         self.btn_save_project.setEnabled(available and bool(self.measurement))
-        self.btn_load_project.setEnabled(available)
+        self.btn_load_project.setEnabled(available and not self.mobile.spec)
+        self.btn_load_project.setToolTip("请断开手机后再载入其他工程。" if self.mobile.spec else "")
         self.btn_profile.setEnabled(available)
         self.btn_lab.setEnabled(available)
         for button in (self.btn_curve, self.btn_graph_eq, self.btn_diagnosis):
@@ -4707,6 +4735,7 @@ class MainWindow(QMainWindow):
             self.update_panel.discard()
         self.update_dialog.hide()
         self.config_dialog.hide()
+        self.mobile.disconnect()
         event.accept()
 
     def selftest(self) -> bool:

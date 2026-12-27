@@ -2,6 +2,7 @@
 from pathlib import PureWindowsPath
 
 datas = [('app.ico', '.'), ('room_eq/guide.md', 'room_eq'), ('room_eq/update_apply.ps1', 'room_eq')]
+datas.append(('room_eq/mobile_web', 'room_eq/mobile_web'))
 
 a = Analysis(
     ['app.py'],
