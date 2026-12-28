@@ -209,6 +209,13 @@ class MobileWorkflow(unittest.TestCase):
             w.mobile.dispatch(self.phone, "apply")
             apply.assert_called_once()
 
+    def test_native_pairing_qr_fits_with_certificate_and_long_address(self):
+        from room_eq.mobile import qr_pixmap
+        code = qr_pixmap("https://192.168.100.111:65535/#" + "t" * 43 + "." + "AF" * 32)
+        self.assertFalse(code.isNull())
+        self.assertLessEqual(code.width(), 244)
+        self.assertEqual(code.width(), code.height())
+
     def test_permission_hints_until_first_audio(self):
         from room_eq.mobile import PairDialog
 

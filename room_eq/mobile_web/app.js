@@ -4,7 +4,8 @@ const byId = id => document.getElementById(id);
 const buttons = document.querySelectorAll("[data-action]");
 const AudioEngine = window.AudioContext || window.webkitAudioContext;
 const requests = new Set();
-let token = location.hash.slice(1);
+// The optional suffix is a TLS certificate fingerprint for native scanners.
+let token = location.hash.slice(1).split(".", 1)[0];
 history.replaceState(null, "", location.pathname);
 let paired = false, closed = false, ready = false, pending = false;
 let mic, wakeLock, take, pollTimer, countdownTimer;

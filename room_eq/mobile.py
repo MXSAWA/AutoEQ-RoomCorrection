@@ -26,7 +26,10 @@ def qr_pixmap(url):
     import segno
 
     image = io.BytesIO()
-    segno.make_qr(url, error="m").save(image, kind="png", scale=5, border=4)
+    code = segno.make_qr(url, error="m")
+    # Use whole modules, including the quiet zone, inside the 244 px QR label.
+    size, _ = code.symbol_size(scale=1, border=4)
+    code.save(image, kind="png", scale=max(1, 244 // size), border=4)
     pixmap = QPixmap()
     if not pixmap.loadFromData(image.getvalue(), "PNG"):
         raise RuntimeError("无法生成手机配对二维码。")
@@ -152,7 +155,9 @@ class PairDialog(QDialog):
                 self.probe = {}
                 threading.Thread(target=_probe, args=(self.probe, host), daemon=True).start()
             self.address.setText(url.split("/#")[0])
-            self.code.setPixmap(qr_pixmap(url))
+            # The native scanner authenticates this exact TLS leaf before it
+            # transmits the one-time code. Neither value enters the HTTP URL.
+            self.code.setPixmap(qr_pixmap(url + "." + self.fingerprint.replace(":", "")))
             self.certificate.setText("请勿分享二维码。遇到证书提示时请核对地址和 SHA-256 指纹，无法核实请取消。\n"
                                      + self.fingerprint[:47] + "\n" + self.fingerprint[48:])
             self.network.setText(network_hint(host))

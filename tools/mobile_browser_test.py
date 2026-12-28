@@ -208,10 +208,10 @@ def exercise(page, url, server, actions, screenshot, webkit):
 
 def run(pw, name, screenshots):
     with patch.dict(os.environ, AUTOEQ_TLS_CERT="", AUTOEQ_TLS_KEY=""):
-        tls, _ = create_context("127.0.0.1")
+        tls, fingerprint = create_context("127.0.0.1")
     actions = []
     server = MobileServer("127.0.0.1", tls, actions.append)
-    url = server.start()
+    url = server.start() + "." + fingerprint.replace(":", "")
     origin = "https://" + urlsplit(url).netloc
     server.update(dict(output="桌面音箱", actions=[], approved=False, points=0))
     try:
