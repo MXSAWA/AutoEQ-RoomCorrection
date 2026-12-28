@@ -81,7 +81,7 @@ final class LocalPlayer: ObservableObject {
             if !engine.isRunning { connectGraph(format: file.processingFormat); try engine.start() }
             gen &+= 1; let id = gen
             player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                Task { @MainActor [weak self] in
+                Task { @MainActor in
                     guard let self, self.gen == id else { return }
                     self.isPlaying = false; self.message = "播放完成"
                 }
@@ -139,7 +139,7 @@ final class LocalPlayer: ObservableObject {
         tokens.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             guard let r = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: r) == .began else { return }
-            Task { @MainActor [weak self] in
+            Task { @MainActor in
                 guard let self, self.isPlaying else { return }
                 self.stopInternal(); self.message = "播放已中断"
             }
@@ -147,7 +147,7 @@ final class LocalPlayer: ObservableObject {
         tokens.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
             guard let r = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   AVAudioSession.RouteChangeReason(rawValue: r) == .oldDeviceUnavailable else { return }
-            Task { @MainActor [weak self] in
+            Task { @MainActor in
                 guard let self, self.isPlaying else { return }
                 self.stopInternal(); self.message = "音频输出已断开"
             }

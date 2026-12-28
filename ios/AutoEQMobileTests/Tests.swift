@@ -134,3 +134,29 @@ final class SpeakerProbeTests: XCTestCase {
         }
     }
 }
+
+final class ProtocolTests: XCTestCase {
+    func testPreApprovalPartialReply() throws {
+        let json = #"{"status":"请在电脑上点「允许测量与遥控」。","actions":[],"output":"桌面音箱","progress":0,"curve":null,"capture":null}"#
+        let reply = try JSONDecoder().decode(MobileStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(reply.output, "桌面音箱")
+        XCTAssertNil(reply.approved)
+        XCTAssertEqual(reply.actions, [])
+        XCTAssertNil(reply.curve)
+        XCTAssertNil(reply.capture)
+    }
+
+    func testApprovedStatusWithCaptureAndCurve() throws {
+        let json = #"{"output":"桌面音箱","status":"正在测量左声道","approved":true,"level":"电平正常","points":1,"measuring":true,"verifying":false,"progress":42,"point":"主听音位","channel":"左声道","actions":["cancel"],"capture":{"id":"ABCDEFGHIJKLMNOPQRSTUV","phase":"start","seconds":18.5},"curve":{"hz":[50,1000],"raw":[-3.2,0.4],"target":[1.0,0.0],"eq":[0.5,0.0],"verified":[]}}"#
+        let reply = try JSONDecoder().decode(MobileStatus.self, from: Data(json.utf8))
+        XCTAssertEqual(reply.approved, true)
+        XCTAssertEqual(reply.points, 1)
+        XCTAssertEqual(reply.measuring, true)
+        XCTAssertEqual(reply.progress, 42)
+        XCTAssertEqual(reply.capture?.id, "ABCDEFGHIJKLMNOPQRSTUV")
+        XCTAssertEqual(reply.capture?.phase, "start")
+        XCTAssertEqual(reply.capture?.seconds, 18.5)
+        XCTAssertEqual(reply.curve?.hz, [50, 1000])
+        XCTAssertEqual(reply.curve?.verified, [])
+    }
+}

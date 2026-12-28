@@ -41,7 +41,7 @@ struct QRScanner: UIViewControllerRepresentable {
         private var dismissed = false, delivered = false, requesting = false
         private var configured = false, active = false, finished = false
         init(onCode: @escaping (String) -> Void, onError: @escaping (String) -> Void) { self.onCode = onCode; self.onError = onError; super.init() }
-        func start() {
+        @MainActor func start() {
             guard !dismissed, !delivered else { return }
             #if targetEnvironment(simulator)
             emit(error: "模拟器不支持相机，无法扫描二维码")
@@ -50,12 +50,11 @@ struct QRScanner: UIViewControllerRepresentable {
             case .authorized: queue.async { [weak self] in self?.runSession() }
             case .notDetermined:
                 guard !requesting else { return }; requesting = true
-                AVCaptureDevice.requestAccess(for: .video) { [weak self] ok in
-                    DispatchQueue.main.async {
-                        guard let self, !self.dismissed else { return }; self.requesting = false
-                        guard ok else { self.deliver(error: "未获得相机权限，请在设置中开启"); return }
-                        if self.controller?.viewIfLoaded?.window != nil { self.queue.async { [weak self] in self?.runSession() } }
-                    }
+                Task { @MainActor [weak self] in
+                    let ok = await AVCaptureDevice.requestAccess(for: .video)
+                    guard let self, !self.dismissed else { return }; self.requesting = false
+                    guard ok else { self.deliver(error: "未获得相机权限，请在设置中开启"); return }
+                    if self.controller?.viewIfLoaded?.window != nil { self.queue.async { [weak self] in self?.runSession() } }
                 }
             case .denied: emit(error: "未获得相机权限，请在设置中开启")
             case .restricted: emit(error: "相机访问受限，无法扫描二维码")
@@ -63,7 +62,7 @@ struct QRScanner: UIViewControllerRepresentable {
             }
             #endif
         }
-        func stop(permanent: Bool) {
+        @MainActor func stop(permanent: Bool) {
             if permanent { dismissed = true }
             let s = session; queue.async { [weak self] in self?.active = false; if permanent { self?.finished = true }; if s.isRunning { s.stopRunning() } }
         }
@@ -71,7 +70,7 @@ struct QRScanner: UIViewControllerRepresentable {
             guard !finished else { return }; active = true
             if !configured { if let err = configure() { finished = true; active = false; emit(error: err); return }; configured = true }
             if !session.isRunning { session.startRunning() }
-            DispatchQueue.main.async { [weak self] in guard let self, !self.dismissed else { return }; self.controller?.lockPortrait() }
+            Task { @MainActor [weak self] in guard let self, !self.dismissed else { return }; self.controller?.lockPortrait() }
         }
         private func configure() -> String? {
             session.beginConfiguration(); defer { session.commitConfiguration() }
@@ -87,9 +86,9 @@ struct QRScanner: UIViewControllerRepresentable {
         func metadataOutput(_ o: AVCaptureMetadataOutput, didOutput objs: [AVMetadataObject], from c: AVCaptureConnection) {
             guard active, !finished, let code = objs.compactMap({ $0 as? AVMetadataMachineReadableCodeObject }).first(where: { $0.type == .qr && !($0.stringValue ?? "").isEmpty })?.stringValue else { return }
             finished = true; active = false; if session.isRunning { session.stopRunning() }
-            DispatchQueue.main.async { [weak self] in self?.deliver(code: code) }
+            Task { @MainActor [weak self] in self?.deliver(code: code) }
         }
-        private func emit(error: String) { DispatchQueue.main.async { [weak self] in self?.deliver(error: error) } }
+        private func emit(error: String) { Task { @MainActor [weak self] in self?.deliver(error: error) } }
         @MainActor private func deliver(code: String? = nil, error: String? = nil) {
             guard !dismissed, !delivered else { return }; delivered = true
             if let error { controller?.showStatus(error); onError(error) } else if let code { onCode(code) }
