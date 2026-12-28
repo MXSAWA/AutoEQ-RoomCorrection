@@ -37,13 +37,13 @@ function warning(text) {
   byId("notice").hidden = !text;
 }
 
-function disconnect(reason = "已断开连接") {
+function disconnect(reason = "已断开连接", cause = "closed") {
   if (closed) return;
   closed = true;
   ready = false;
   clearTimeout(pollTimer);
   requests.forEach(controller => controller.abort());
-  if (paired) post("/disconnect").catch(() => {});
+  if (paired) post("/disconnect", {reason: cause}).catch(() => {});
   token = "";
   take = null;
   recorder?.disconnect();
@@ -64,7 +64,7 @@ function disconnect(reason = "已断开连接") {
 byId("disconnect").onclick = () => disconnect();
 window.addEventListener("pagehide", () => disconnect());
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && stream) disconnect("页面已离开前台，采集已停止");
+  if (document.hidden && stream) disconnect("页面已离开前台，采集已停止", "background");
 });
 
 // The server can request recording only after the user has enabled the mic.
@@ -166,7 +166,9 @@ byId("enable").onclick = async () => {
       }).catch(() => {});
     }
   } catch (error) {
-    disconnect(error.name === "NotAllowedError" ? "请在浏览器中允许麦克风权限" : "无法启用麦克风，请检查设备和浏览器");
+    const denied = error.name === "NotAllowedError";
+    disconnect(denied ? "请在浏览器中允许麦克风权限" : "无法启用麦克风，请检查设备和浏览器",
+               denied ? "microphone" : "closed");
   }
 };
 

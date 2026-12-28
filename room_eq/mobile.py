@@ -4,32 +4,22 @@ from __future__ import annotations
 
 import io
 import secrets
+import sys
+import threading
+import time
 
 import numpy as np
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QVBoxLayout,
+    QPushButton, QVBoxLayout, QInputDialog, QSizePolicy,
 )
 
-from .mobile_server import MobileServer, is_local
+from .mobile_server import MobileServer
+from .mobile_firewall import TemporaryAccess
+from .mobile_network import interfaces, firewall_hint, network_hint
 from .mobile_tls import create_context
-
-
-def interfaces():
-    from PySide6.QtNetwork import QNetworkInterface
-
-    adapters = {}
-    priority = {QNetworkInterface.Wifi: 0, QNetworkInterface.Ethernet: 1}
-    for nic in sorted(QNetworkInterface.allInterfaces(), key=lambda item: priority.get(item.type(), 2)):
-        if not nic.flags() & QNetworkInterface.IsRunning or nic.flags() & QNetworkInterface.IsLoopBack:
-            continue
-        for entry in nic.addressEntries():
-            host = entry.ip().toString()
-            if entry.ip().toIPv4Address() and is_local(host) and not host.startswith("127."):
-                adapters[host] = nic.humanReadableName()
-    return adapters
 
 
 def qr_pixmap(url):
@@ -51,42 +41,69 @@ def _label(text=""):
 
 
 class PairDialog(QDialog):
-    """The PC must accept the microphone before actions or playback are allowed."""
+    """Pairing and network diagnostics. A new QR must not tear down a live listener."""
 
     def __init__(self, controller):
         super().__init__(controller.window)
         self.controller = controller
+        self.host = None
+        self.probe = {}
         self.setWindowTitle("AutoEQ · 手机麦克风")
-        self.setFixedWidth(452)
+        self.setFixedWidth(680)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 18, 22, 18)
-        layout.setSpacing(10)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(14)
         heading = _label("手机麦克风")
         heading.setStyleSheet("font-size: 22px; font-weight: 700;")
         layout.addWidget(heading)
-        layout.addWidget(_label("手机和电脑连入同一网络，扫码后用浏览器启用麦克风。"))
-        self.adapters = QComboBox()
-        for host, name in interfaces().items():
-            self.adapters.addItem(f"{host}  ·  {name}", host)
-        layout.addWidget(self.adapters)
+        layout.addWidget(_label("手机和电脑连接同一局域网。用系统相机扫码，在浏览器中启用麦克风。"))
+        columns = QHBoxLayout()
+        columns.setSpacing(20)
+        layout.addLayout(columns)
+        left, right = QVBoxLayout(), QVBoxLayout()
+        columns.addLayout(left)
+        columns.addLayout(right, 1)
         self.code = QLabel()
+        self.code.setFixedSize(244, 244)
         self.code.setAlignment(Qt.AlignCenter)
-        layout.addWidget(self.code)
+        self.code.setStyleSheet("font: bold 29px 'Consolas';")
+        self.address = _label()
+        self.address.setAlignment(Qt.AlignCenter)
+        self.address.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        left.addWidget(self.code)
+        left.addWidget(self.address)
+        left.addStretch()
+        self.adapters = QComboBox()
+        self.adapters.setAccessibleName("电脑局域网地址")
+        self.adapters.setMinimumWidth(0)
+        self.adapters.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        right.addWidget(self.adapters)
         self.status = _label()
         self.status.setObjectName("workActivity")
-        layout.addWidget(self.status)
+        right.addWidget(self.status)
+        self.hint = _label()
+        right.addWidget(self.hint)
+        self.network = _label()
+        self.network.setObjectName("hint")
+        right.addWidget(self.network)
+        self.firewall = _label()
+        self.firewall.setObjectName("hint")
+        right.addWidget(self.firewall)
+        self.access_button = QPushButton("扫码超时？临时放行手机")
+        self.access_button.clicked.connect(self.request_access)
+        right.addWidget(self.access_button)
+        right.addStretch()
         self.certificate = _label()
         self.certificate.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.certificate.setStyleSheet('font: 11px "Consolas";')
+        self.certificate.setObjectName("hint")
         layout.addWidget(self.certificate)
-        self.hint = _label()
-        self.hint.setObjectName("hint")
-        layout.addWidget(self.hint)
         buttons = QHBoxLayout()
         layout.addLayout(buttons)
         retry = QPushButton("重新配对")
+        retry.setToolTip("同一网卡下更新二维码，原二维码立即失效。")
         retry.clicked.connect(self.restart)
         buttons.addWidget(retry)
+        buttons.addStretch()
         cancel = QPushButton("取消")
         cancel.clicked.connect(self.reject)
         buttons.addWidget(cancel)
@@ -99,54 +116,156 @@ class PairDialog(QDialog):
 
     def restart(self):
         c = self.controller
-        c.close_server()
-        self.code.clear()
-        self.waiting_for_scan = True
-        self.certificate.clear()
-        self.allow.setEnabled(False)
-        self.hint.setText("二维码仅限一台手机使用，5 分钟有效。请勿分享。")
+        choices = interfaces()
+        old = self.adapters.currentData()
+        with QSignalBlocker(self.adapters):
+            self.adapters.clear()
+            for host, name in choices.items():
+                self.adapters.addItem(f"{name}  ·  {host}", host)
+            if old in choices:
+                self.adapters.setCurrentIndex(self.adapters.findData(old))
         host = self.adapters.currentData()
+        self.allow.setEnabled(False)
+        self.code.clear()
+        self.certificate.clear()
+        self.address.clear()
+        self.network.clear()
+        self.firewall.clear()
+        self.access_button.hide()
+        self.waiting_for_scan = True
+        self.started = time.monotonic()
+        self.hint.setText("请确认正在使用的 Wi-Fi 或以太网连接正常。")
         if not host:
-            self.status.setText("未找到局域网 IPv4 地址。请接入家庭 Wi-Fi 或有线网络后重新打开。")
+            c.close_server()
+            self.status.setText("未找到局域网 IPv4 地址。接入网络后点「重新配对」。")
             return
         try:
-            context, fingerprint = create_context(host)
-            server = MobileServer(host, context, lambda action: c.command.emit(server, action))
-            c.server = server
-            url = server.start()
+            if host == self.host and c.server:
+                url = c.server.renew()
+            else:
+                c.close_server()
+                self.host = host
+                context, self.fingerprint = create_context(host)
+                server = MobileServer(host, context, lambda action: c.command.emit(server, action))
+                c.server = server
+                url = server.start()
+                self.probe = {}
+                threading.Thread(target=_probe, args=(self.probe, host), daemon=True).start()
+            self.address.setText(url.split("/#")[0])
             self.code.setPixmap(qr_pixmap(url))
-            self.certificate.setText("SHA-256\n" + fingerprint[:47] + "\n" + fingerprint[48:])
-            self.status.setText(url.split("/#")[0] + "  ·  5 分钟内扫码")
-            self.hint.setText("仅在可信网络使用。默认使用临时证书，如遇浏览器警告，请先逐项核对地址和证书指纹。无法核实请取消。")
+            self.certificate.setText("请勿分享二维码。遇到证书提示时请核对地址和 SHA-256 指纹，无法核实请取消。\n"
+                                     + self.fingerprint[:47] + "\n" + self.fingerprint[48:])
+            self.network.setText(network_hint(host))
             self.update_state()
         except (ImportError, RuntimeError, ValueError, OSError) as exc:
             c.close_server()
-            self.status.setText(f"连接服务未启动。请检查网络和运行依赖。\n{exc}")
+            self.status.setText(f"服务未启动。请核对网卡和运行依赖。\n{exc}")
+
+    def request_access(self):
+        c = self.controller
+        server = c.server
+        if not server or server.expired or server.paired:
+            return
+        if c.access and c.access.state in ("active", "pending", "closing"):
+            c.access.revoke()
+            return
+        value, ok = QInputDialog.getText(
+            self, "仅放行这台手机", "请输入手机 Wi-Fi 详情中的 IPv4 地址。\n"
+            + network_hint(self.host) + "\n仅在可信网络使用。取消配对或断开后移除，最长 30 分钟。")
+        if not ok or c.server is not server or server.expired or server.paired:
+            return
+        try:
+            access = TemporaryAccess(self.host, value, server.port)
+        except ValueError as exc:
+            QMessageBox.warning(self, "请检查手机地址", str(exc))
+            return
+        reply = QMessageBox.question(
+            self, "允许本次连接？",
+            f"仅允许 {access.phone} 连接此程序的 {self.host} TCP {server.port} 端口。\n"
+            "Windows 将请求管理员权限。断开或取消时自动清理，最长 30 分钟，不会关闭防火墙。",
+            QMessageBox.Ok | QMessageBox.Cancel, QMessageBox.Cancel)
+        if reply == QMessageBox.Ok and c.server is server and not server.expired and not server.paired:
+            c.access = access
+            access.start()
+            self.update_state()
 
     def update_state(self):
         c = self.controller
         server = c.server
         if not server:
             return
-        if server.expired:
-            c.close_server()
+        if server.expired or time.monotonic() - self.started >= 300:
+            self.status.setText(server.reason or "配对已过期或手机已断开，请点「重新配对」。")
             self.allow.setEnabled(False)
             self.code.clear()
-            self.status.setText("二维码已过期或手机已断开，请重新配对。")
+            self.address.clear()
+            self.certificate.clear()
+            self.access_button.hide()
+            self.firewall.clear()
+            self.hint.setText("本次连接已结束。请在新二维码出现后再扫码。")
+            c.close_server()
             return
         info = server.info
-        if server.paired and self.waiting_for_scan:
+        if not server.paired:
+            stage = server.stage
+            remaining = server.remaining
+            self.status.setText(f"{_STAGES.get(stage, '等待扫码')}    {remaining // 60}:{remaining % 60:02d}")
+            tip = _TIPS.get(stage, "请用系统相机扫码。")
+            if stage == "waiting" and time.monotonic() - self.started > 8:
+                tip = "尚未收到连接。若手机一直加载，请检查网卡、访客隔离和防火墙。"
+            self.hint.setText(tip)
+            self._update_firewall()
+        elif self.waiting_for_scan:
             self.waiting_for_scan = False
-            self.code.clear()
+            self.code.setText(server.pair_number)
+            self.address.setText("核对两端的六位配对码")
             self.certificate.clear()
-            self.status.setText(f"配对码  {server.pair_number}  ·  等待手机启用麦克风…")
-            self.hint.setText("请核对手机显示的六位配对码，保持手机页面在前台。")
+            self.firewall.clear()
+            self.network.clear()
+            self.access_button.hide()
+            self.status.setText("扫码成功，等待手机启用麦克风…")
+            self.hint.setText("请保持手机页面在前台。")
         if info and not self.allow.isEnabled():
             self.status.setText(f"配对码  {server.pair_number}  ·  {info['rate']} Hz\n{info['device']}\n{info['processing']}")
-            self.hint.setText("请核对手机上的六位配对码。允许后手机可控制电脑播放测试音和试听音频。修改系统 EQ 仍需电脑确认。请先降低音量。")
+            self.hint.setText("配对码一致后再允许。手机可控制电脑播放测试音和试听音频，请先降低音量。修改系统 EQ 仍需电脑确认。")
             self.allow.setEnabled(True)
         server.update({"status": "请在电脑上点「允许测量与遥控」。", "actions": [],
                        "output": c.output(), "progress": 0, "curve": None})
+
+    def _update_firewall(self):
+        access = self.controller.access
+        state = access.state if access else None
+        message = self.probe.get("hint", "正在读取网络和防火墙状态…")
+        button = "扫码超时？临时放行手机"
+        if state == "pending":
+            message, button = "请确认 Windows 管理员提示。", "取消放行"
+        elif state == "active":
+            message, button = f"已临时放行 {access.phone}，请重扫当前码。", "撤销临时放行"
+        elif state == "closing":
+            message = "正在移除临时规则…"
+        elif state == "closed":
+            message = "本次临时放行已结束。"
+        elif state == "denied":
+            message = "未获得管理员权限，未放行。"
+        elif state in ("error", "unknown"):
+            message = "无法确认放行状态。请在高级防火墙中检查 AutoEQ Mobile 规则。"
+        self.firewall.setText(message)
+        self.access_button.setText(button)
+        self.access_button.setEnabled(state not in ("closing", "unknown"))
+        self.access_button.setVisible(sys.platform == "win32")
+
+
+_STAGES = {"waiting": "等待扫码", "tcp": "收到连接 · 等待 HTTPS", "tls": "HTTPS 已连接", "page": "已请求配对页"}
+_TIPS = {
+    "waiting": "扫码后，请用系统浏览器打开链接。",
+    "tcp": "若浏览器提示证书问题，请先核对下方指纹。无法验证时停止连接。",
+    "tls": "等待浏览器请求配对页。请检查系统浏览器是否拦截加载。",
+    "page": "等待配对请求。请用系统浏览器扫描最新的完整二维码，勿手动输入下方地址。",
+}
+
+
+def _probe(result, host):
+    result["hint"] = firewall_hint(host)
 
 
 class MobileController(QObject):
@@ -156,6 +275,7 @@ class MobileController(QObject):
         super().__init__(window)
         self.window = window
         self.points = points
+        self.access = None
         self.server = None
         self.spec = None
         self.dialog = None
@@ -196,6 +316,8 @@ class MobileController(QObject):
             self.disconnect()
             return
         w._stop_rta()
+        if self.access and self.access.state in ("closed", "closing", "denied", "error"):
+            self.access = None
         # Non-secret per-capture-session id. Never persist a token, address or device label.
         self.spec = (f"手机麦克风 · {info['rate']} Hz", "AutoEQ Mobile", secrets.randbits(48))
         w.lbl_mobile.setText(f"手机 · {info['rate'] / 1000:g} kHz")
@@ -221,9 +343,22 @@ class MobileController(QObject):
                                    "第三个有效测点完成后生成智能方案。所选输出是唯一已挂载设备且可写入时自动应用。")
 
     def close_server(self):
+        if self.access:
+            self.access.revoke()
+            self.watch_cleanup(self.access)
+            self.access = None
         if self.server:
             self.server.close()
             self.server = None
+
+    def watch_cleanup(self, access, attempts=25):
+        if access.state in ("closed", "denied"):
+            return
+        if attempts and access.state not in ("unknown", "error"):
+            QTimer.singleShot(500, self, lambda: self.watch_cleanup(access, attempts - 1))
+            return
+        self.window.statusBar().showMessage(
+            "无法确认临时放行已撤销，请在 Windows 高级防火墙中核对 AutoEQ Mobile 规则。", 15000)
 
     def disconnect(self):
         self.clock.stop()
@@ -279,9 +414,17 @@ class MobileController(QObject):
             self.dialog.update_state()
             return
         if not self.server or self.server.expired:
+            reason = getattr(self.server, "reason", "")
             self.disconnect()
+            if reason:
+                self.window.lbl_meas_status.setText(reason)
+                self.window.statusBar().showMessage(reason, 7500)
             return
         w = self.window
+        if self.access and self.access.state in ("closed", "unknown"):
+            self.disconnect()
+            w.statusBar().showMessage("临时放行已到期或无法确认，已断开，请重新配对。", 8000)
+            return
         active = w._active_measurement or {}
         index = active.get("point_index")
         status = w.lbl_meas_status.text()

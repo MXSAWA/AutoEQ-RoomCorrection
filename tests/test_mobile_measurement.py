@@ -193,3 +193,38 @@ class MobileWorkflow(unittest.TestCase):
             apply.assert_not_called()
             w.mobile.dispatch(self.phone, "apply")
             apply.assert_called_once()
+
+    def test_renew_same_adapter_and_cleanup_on_switch_or_cancel(self):
+        from room_eq.mobile import PairDialog
+
+        c = self.w.mobile
+        c.server = None
+        first = Mock(paired=False, info=None, expired=False, stage="waiting", remaining=299)
+        first.start.return_value = "https://192.168.3.5:50001/#one"
+        first.renew.return_value = "https://192.168.3.5:50001/#two"
+        second = Mock(paired=False, info=None, expired=False, stage="tcp", remaining=299)
+        second.start.return_value = "https://192.168.4.5:50002/#three"
+        with (patch("room_eq.mobile.interfaces", return_value={"192.168.3.5":"WLAN", "192.168.4.5":"LAN"}),
+              patch("room_eq.mobile._probe"),
+              patch("room_eq.mobile.MobileServer", side_effect=[first, second]),
+              patch("room_eq.mobile.create_context", return_value=(None, "00" * 32))):
+            dialog = PairDialog(c)
+            self.addCleanup(dialog.close)
+            lease = c.access = Mock(state="active")
+            dialog.restart()
+            first.renew.assert_called_once()
+            lease.revoke.assert_not_called()
+            self.assertNotIn("#", dialog.address.text())
+            self.assertIn("4:59", dialog.status.text())
+            dialog.adapters.setCurrentIndex(1)
+            first.close.assert_called_once()
+            lease.revoke.assert_called_once()
+            lease.state = "closed"
+            self.assertIsNone(c.access)
+            self.assertIn("HTTPS", dialog.status.text())
+            second.expired = True
+            second.reason = "手机未授权麦克风"
+            dialog.update_state()
+            second.close.assert_called_once()
+            self.assertIn("未授权", dialog.status.text())
+            self.assertFalse(dialog.allow.isEnabled())

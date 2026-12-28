@@ -66,6 +66,41 @@ class PhoneTransport(unittest.TestCase):
             time.sleep(.01)
         self.fail(f"Missing phase {phase}")
 
+    def test_rotate_invitation_keeps_listener_and_rejects_old_tokens(self):
+        port = self.server.port
+        self.assertGreater(port, 0)
+        self.assertGreater(self.server.remaining, 295)
+        self.conn.request("GET", "/")
+        self.conn.getresponse().read()
+        self.assertEqual(self.server.stage, "page")
+        old = self.token
+        new = urlsplit(self.server.renew())
+        self.assertEqual(new.port, port)
+        self.assertNotEqual(new.fragment, old)
+        self.post("/pair", expected=401)
+        self.token = new.fragment
+        self.ready()
+        self.assertEqual(self.server.stage, "ready")
+        other = urlsplit(self.server.renew())
+        self.assertEqual(other.port, port)
+        self.post("/poll", expected=401)
+        self.assertIsNone(self.server.info)
+        self.token = other.fragment
+        self.ready()
+        self.server.update({"approved": True})
+        with self.assertRaises(RuntimeError):
+            self.server.renew()
+
+    def test_permission_failure_is_distinct_from_timeout(self):
+        self.token = self.post("/pair")["token"]
+        self.assertEqual(self.server.stage, "paired")
+        self.post("/disconnect", {"reason": "microphone"})
+        self.assertIn("麦克风", self.server.reason)
+        self.assertEqual(self.server.stage, "expired")
+        self.server.renew()
+        self.assertEqual(self.server.reason, "")
+        self.assertEqual(self.server.stage, "waiting")
+
     def test_pairing_origin_replay_and_revocation(self):
         self.assertFalse(self.server.paired)
         self.assertIsNone(self.server.info)

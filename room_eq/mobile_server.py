@@ -58,6 +58,48 @@ class MobileServer:
         self._pcm = None
         self._next_action = 0.0
         self._next_stop = 0.0
+        self._progress = 0
+        self._approved = False
+        self.reason = ""
+
+    @property
+    def port(self):
+        with self._cv:
+            return self._http.server_port if self._http else 0
+
+    @property
+    def remaining(self):
+        with self._cv:
+            if not self._http or self._session:
+                return 0
+            return max(0, math.ceil(self._deadline - time.monotonic()))
+
+    @property
+    def stage(self):
+        with self._cv:
+            if self.expired:
+                return "expired"
+            if self._session:
+                return "ready" if self._info else "paired"
+            return ("waiting", "tcp", "tls", "page")[self._progress]
+
+    def _advance(self, step):
+        with self._cv:
+            self._progress = max(step, self._progress)
+
+    def renew(self):
+        """Rotate the invitation only. The TLS identity and listener stay in place."""
+        with self._cv:
+            if not self._http or self._job or self._approved:
+                raise RuntimeError("当前连接不能重新配对，请先断开手机。")
+            self._expire()
+            self._snapshot = {}
+            self._progress = 0
+            self.reason = ""
+            self._code = secrets.token_urlsafe(32)
+            self.pair_number = f"{secrets.randbelow(1000000):06d}"
+            self._deadline = time.monotonic() + 300
+            return f"https://{self._http.authority}/#{self._code}"
 
     def start(self) -> str:
         with self._cv:
@@ -101,6 +143,8 @@ class MobileServer:
 
     def update(self, snapshot: dict):
         with self._cv:
+            if snapshot.get("approved"):
+                self._approved = True
             self._snapshot = dict(snapshot)
 
     def _wait(self, done, cancel, timeout):
@@ -226,6 +270,10 @@ class MobileServer:
                 self._deadline = now + _HEARTBEAT
                 self._cv.notify_all()
             elif path == "/disconnect":
+                if data.get("reason") == "microphone":
+                    self.reason = "手机未授权麦克风。请在系统浏览器的站点权限中允许录音，再重新扫码。"
+                elif data.get("reason") == "background":
+                    self.reason = "手机页面离开前台。请保持亮屏，重新扫码。"
                 self._expire()
             else:
                 raise _Rejected(404, "未知操作")
@@ -243,6 +291,7 @@ class _Service(ThreadingHTTPServer):
         self.mobile = mobile
         self.slots = threading.BoundedSemaphore(10)
         super().__init__((mobile._host, 0), _Handler)
+        self.server_port = self.server_address[1]
         self.authority = "%s:%d" % self.server_address
 
     def stop(self):
@@ -254,8 +303,10 @@ class _Service(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            self.mobile._advance(1)
             request.settimeout(5)
             with self.mobile._context.wrap_socket(request, server_side=True) as tls:
+                self.mobile._advance(2)
                 self.finish_request(tls, client_address)
         except OSError:
             pass  # Connections are routinely closed by the phone or at shutdown.
@@ -299,7 +350,10 @@ class _Handler(BaseHTTPRequestHandler):
             filename = "index.html" if self.path == "/" else self.path[1:]
             if filename not in _STATIC or self.headers.get("Content-Length", "0") != "0":
                 raise _Rejected(404, "页面不存在")
-            self._send(200, (_WEB / filename).read_bytes(), _STATIC[filename])
+            body = (_WEB / filename).read_bytes()
+            if filename == "index.html":
+                self.server.mobile._advance(3)
+            self._send(200, body, _STATIC[filename])
         except _Rejected as exc:
             self._send(exc.status, json.dumps({"error": str(exc)}).encode())
 
