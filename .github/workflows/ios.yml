@@ -24,7 +24,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Show Xcode version
-        run: xcodebuild -version
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes
       - name: Build and run iPhone simulator tests
         run: bash ios/test-simulator.sh
       - name: Compile iPhone device code without signing
