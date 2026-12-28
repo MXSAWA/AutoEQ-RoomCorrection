@@ -21,7 +21,8 @@ _NETWORKS = tuple(map(ipaddress.ip_network, ("127.0.0.0/8", "10.0.0.0/8", "172.1
 _ACTIONS = {"level", "main", "left", "right", "cancel", "tune", "a", "b", "stop", "apply", "verify"}
 _WEB = Path(__file__).with_name("mobile_web")
 _STATIC = {"index.html": "text/html", "style.css": "text/css",
-           "app.js": "text/javascript", "recorder.js": "text/javascript"}
+           "app.js": "text/javascript", "microphone.js": "text/javascript", "recorder.js": "text/javascript"}
+_PERMISSION_STATES = ("denied", "starting", "noaudio", "unavailable")
 _HEARTBEAT = 8.0
 _UPLOAD = 25.0
 
@@ -60,6 +61,7 @@ class MobileServer:
         self._next_stop = 0.0
         self._progress = 0
         self._approved = False
+        self.permission = ""
         self.reason = ""
 
     @property
@@ -70,7 +72,7 @@ class MobileServer:
     @property
     def remaining(self):
         with self._cv:
-            if not self._http or self._session:
+            if not self._http or self._info:
                 return 0
             return max(0, math.ceil(self._deadline - time.monotonic()))
 
@@ -122,6 +124,7 @@ class MobileServer:
     def _expire(self):
         self._deadline = 0
         self._code = self._session = self._info = self._job = self._pcm = None
+        self.permission = ""
         self._cv.notify_all()
 
     @property
@@ -225,16 +228,24 @@ class MobileServer:
             if path == "/pair":
                 self._code = None
                 self._session = secrets.token_urlsafe(32)
-                self._deadline = now + _HEARTBEAT
+                # A system microphone prompt can suspend browser timers. Keep
+                # the original invitation deadline until live samples arrive.
                 return {"token": self._session, "number": self.pair_number}
             if path == "/poll":
-                if not self._job or not self._job.get("uploading"):
+                if self._info and (not self._job or not self._job.get("uploading")):
                     self._deadline = now + _HEARTBEAT
                 capture = None
                 if self._job:
                     capture = {key: self._job[key] for key in ("id", "seconds", "phase")}
                 return {**self._snapshot, "capture": capture}
-            if path == "/ready":
+            if path == "/permission":
+                if self._info:
+                    raise _Rejected(409, "麦克风已启用。")
+                state = data.get("state")
+                if state not in _PERMISSION_STATES:
+                    raise _Rejected()
+                self.permission = state
+            elif path == "/ready":
                 info = {k: data.get(k) for k in ("rate", "device", "processing")}
                 if info["rate"] not in (44100, 48000):
                     raise _Rejected(400, "手机录音只支持 44.1 或 48 kHz。")
@@ -245,7 +256,10 @@ class MobileServer:
                         raise _Rejected()
                 if self._info and info != self._info:
                     raise _Rejected(409, "录音设置已变化，请重新扫码。")
-                self._info = info
+                if not self._info:
+                    self._info = info
+                    self.permission = ""
+                    self._deadline = now + _HEARTBEAT
             elif path == "/action":
                 action = data.get("action")
                 if (not isinstance(action, str) or action not in _ACTIONS
@@ -274,6 +288,10 @@ class MobileServer:
                     self.reason = "手机未授权麦克风。请在系统浏览器的站点权限中允许录音，再重新扫码。"
                 elif data.get("reason") == "background":
                     self.reason = "手机页面离开前台。请保持亮屏，重新扫码。"
+                elif data.get("reason") == "input":
+                    self.reason = "手机录音输入已变化。请检查麦克风和蓝牙连接，重新配对并测量主听位。"
+                elif data.get("reason") == "interrupted":
+                    self.reason = "手机录音中断。请结束通话或其他录音，重新配对并测量主听位。"
                 self._expire()
             else:
                 raise _Rejected(404, "未知操作")
@@ -363,12 +381,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._origin()
             auth = self.headers.get("Authorization", "")
             mobile = self.server.mobile
-            with mobile._cv:
-                mobile._authorize(self.path, auth)
             size = self.headers.get("Content-Length", "0")
             if not size.isascii() or not size.isdigit() or len(size) > 9:
                 raise _Rejected()
             unread = length = int(size)
+            # On expired invitations the error path must still drain small
+            # permission payloads, or Windows may reset TLS before the 401.
+            with mobile._cv:
+                mobile._authorize(self.path, auth)
             if self.path.startswith("/pcm/"):
                 if self.headers.get_content_type() != "application/octet-stream":
                     raise _Rejected(415, "请使用原始 PCM 录音。")

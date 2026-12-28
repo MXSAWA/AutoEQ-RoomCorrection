@@ -101,6 +101,60 @@ class PhoneTransport(unittest.TestCase):
         self.assertEqual(self.server.reason, "")
         self.assertEqual(self.server.stage, "waiting")
 
+    def test_permission_retry_uses_original_invitation_then_live_heartbeat(self):
+        deadline = self.server._deadline
+        self.post("/permission", {"state": "starting"}, 401)
+        self.token = self.post("/pair")["token"]
+        self.assertEqual(self.server._deadline, deadline)
+        self.assertGreater(self.server.remaining, 295)
+        for state in ("starting", "denied", "unavailable", "noaudio", "starting"):
+            self.post("/permission", {"state": state})
+            self.assertEqual(self.server.permission, state)
+            self.assertIsNone(self.server.info)
+            self.assertIsNone(self.post("/poll")["capture"])
+            self.assertEqual(self.server._deadline, deadline)
+        for invalid in ("ready", [], None):
+            self.post("/permission", {"state": invalid}, 400)
+        self.post("/action", {"action": "level"}, 409)
+        self.assertEqual(self.actions, [])
+        # Even a first sample near the QR deadline starts a full heartbeat.
+        before = time.monotonic()
+        self.server._deadline = before + 2
+        self.post("/ready", {"rate": 44100, "device": "iPhone", "processing": "未知"})
+        self.assertGreaterEqual(self.server._deadline, before + 8)
+        self.assertLessEqual(self.server._deadline, time.monotonic() + 8)
+        self.assertEqual(self.server.permission, "")
+        self.post("/permission", {"state": "denied"}, 409)
+        self.assertEqual(self.server.stage, "ready")
+        self.server._deadline = time.monotonic() + 2
+        self.post("/poll")
+        self.assertGreater(self.server._deadline, time.monotonic() + 6)
+
+    def test_permission_cannot_extend_expired_invitation(self):
+        self.token = self.post("/pair")["token"]
+        self.post("/permission", {"state": "denied"})
+        self.server._deadline = time.monotonic() - 1
+        self.post("/permission", {"state": "starting"}, 401)
+        self.post("/ready", {"rate": 44100, "device": "iPhone", "processing": "未知"}, 401)
+        self.assertEqual(self.server.stage, "expired")
+        self.assertEqual(self.server.permission, "")
+        self.assertIsNone(self.server.info)
+
+    def test_lost_input_and_interruption_abort_before_playback(self):
+        for reason, expected in (("input", "输入已变化"), ("interrupted", "录音中断")):
+            with self.subTest(reason=reason), ThreadPoolExecutor(1) as pool:
+                self.token = urlsplit(self.server.renew()).fragment
+                self.ready()
+                played = threading.Event()
+                result = pool.submit(self.server.capture, .1, played.set, threading.Event())
+                self.wait_for("start")
+                self.post("/disconnect", {"reason": reason})
+                with self.assertRaisesRegex(RuntimeError, "断开"):
+                    result.result(timeout=2)
+                self.assertFalse(played.is_set())
+                self.assertIn(expected, self.server.reason)
+                self.assertIsNone(self.server.info)
+
     def test_pairing_origin_replay_and_revocation(self):
         self.assertFalse(self.server.paired)
         self.assertIsNone(self.server.info)
@@ -109,6 +163,11 @@ class PhoneTransport(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
         self.assertNotIn(self.token.encode(), response.read())
+        self.conn.request("GET", "/microphone.js")
+        response = self.conn.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get_content_type(), "text/javascript")
+        self.assertTrue(response.read())
         self.conn.request("GET", "/../mobile_server.py")
         response = self.conn.getresponse()
         self.assertEqual(response.status, 404)

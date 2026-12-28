@@ -56,7 +56,7 @@ class PairDialog(QDialog):
         heading = _label("手机麦克风")
         heading.setStyleSheet("font-size: 22px; font-weight: 700;")
         layout.addWidget(heading)
-        layout.addWidget(_label("手机和电脑连接同一局域网。用系统相机扫码，在浏览器中启用麦克风。"))
+        layout.addWidget(_label("手机和电脑连接同一局域网。iPhone 请用系统相机扫码，在 Safari 中打开。"))
         columns = QHBoxLayout()
         columns.setSpacing(20)
         layout.addLayout(columns)
@@ -215,16 +215,20 @@ class PairDialog(QDialog):
                 tip = "尚未收到连接。若手机一直加载，请检查网卡、访客隔离和防火墙。"
             self.hint.setText(tip)
             self._update_firewall()
-        elif self.waiting_for_scan:
-            self.waiting_for_scan = False
-            self.code.setText(server.pair_number)
-            self.address.setText("核对两端的六位配对码")
-            self.certificate.clear()
-            self.firewall.clear()
-            self.network.clear()
-            self.access_button.hide()
-            self.status.setText("扫码成功，等待手机启用麦克风…")
-            self.hint.setText("请保持手机页面在前台。")
+        else:
+            if self.waiting_for_scan:
+                self.waiting_for_scan = False
+                self.code.setText(server.pair_number)
+                self.address.setText("核对两端的六位配对码")
+                self.certificate.clear()
+                self.firewall.clear()
+                self.network.clear()
+                self.access_button.hide()
+            if not info:
+                remaining = server.remaining
+                status, hint = _PERMISSION_TIPS.get(server.permission, _PERMISSION_TIPS[""])
+                self.status.setText(f"{status}    {remaining // 60}:{remaining % 60:02d}")
+                self.hint.setText(hint)
         if info and not self.allow.isEnabled():
             self.status.setText(f"配对码  {server.pair_number}  ·  {info['rate']} Hz\n{info['device']}\n{info['processing']}")
             self.hint.setText("配对码一致后再允许。手机可控制电脑播放测试音和试听音频，请先降低音量。修改系统 EQ 仍需电脑确认。")
@@ -256,6 +260,13 @@ class PairDialog(QDialog):
 
 
 _STAGES = {"waiting": "等待扫码", "tcp": "收到连接 · 等待 HTTPS", "tls": "HTTPS 已连接", "page": "已请求配对页"}
+_PERMISSION_TIPS = {
+    "": ("等待启用麦克风", "请在手机页面启用麦克风，保持页面在前台。"),
+    "starting": ("正在启用麦克风", "请允许浏览器使用麦克风，等待手机收到音频。"),
+    "denied": ("手机未授权麦克风", "请在浏览器的网站设置中允许麦克风，回到手机页面重试。"),
+    "noaudio": ("未收到麦克风采样", "请断开蓝牙耳机，结束通话或其他录音，再在手机页面重试。"),
+    "unavailable": ("麦克风不可用", "请检查录音设备和浏览器。iPhone 请使用 Safari，若已离开页面可重新配对。"),
+}
 _TIPS = {
     "waiting": "扫码后，请用系统浏览器打开链接。",
     "tcp": "若浏览器提示证书问题，请先核对下方指纹。无法验证时停止连接。",
@@ -376,6 +387,12 @@ class MobileController(QObject):
             w.lbl_meas_status.setText("手机已断开。下次连接请重新测量主听位。")
             w.statusBar().showMessage("手机已断开，已恢复电脑麦克风选择。", 6000)
 
+    def point_count(self):
+        w = self.window
+        if not self.spec or not w.measure_points or w.measurement.get("setup") != w._measurement_setup():
+            return 0
+        return min(3, len(w.measure_points))
+
     def actions(self):
         w = self.window
         if not self.spec or not self.server or not self.server.info:
@@ -386,9 +403,10 @@ class MobileController(QObject):
             return []
         choices = {"level": w.btn_check_level, "main": w.btn_work_measure, "verify": w.btn_work_verify,
                    "a": w.btn_play_a, "b": w.btn_play_b, "stop": w.btn_stop}
-        if w.measure_points and w.measurement.get("setup") == w._measurement_setup():
-            if len(w.measure_points) in (1, 2):
-                choices["left" if len(w.measure_points) == 1 else "right"] = w.btn_work_add
+        completed = self.point_count()
+        if completed:
+            if completed < 3:
+                choices["left" if completed == 1 else "right"] = w.btn_work_add
             choices.update(tune=w.btn_auto_tune, apply=w.btn_apply)
         else:
             choices.pop("b")
@@ -397,8 +415,7 @@ class MobileController(QObject):
     def curve(self):
         w = self.window
         p = w.plan_overview
-        if (p.response is None or not w.measure_points
-                or w.measurement.get("setup") != w._measurement_setup()):
+        if p.response is None or not self.point_count():
             return None
 
         bins = np.linspace(0, len(p.frequencies) - 1, 200, dtype=int)
@@ -439,6 +456,8 @@ class MobileController(QObject):
         self.server.update({
             "output": self.output(), "status": status, "approved": True,
             "level": w.lbl_level_check_status.text(),
+            "points": self.point_count(), "measuring": w._measuring,
+            "verifying": bool(w._measuring and (active.get("verify") or active.get("repeat_primary"))),
             "progress": w.work_progress.value() if w._measuring else 0,
             "point": self.points[index][0] if index is not None else "",
             "channel": next((s for s in ("左声道", "右声道", "单路输出") if s in status), ""),

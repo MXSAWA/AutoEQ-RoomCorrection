@@ -87,6 +87,9 @@ class MobileWorkflow(unittest.TestCase):
         self.assertTrue(w.btn_work_measure.isEnabled())
         self.assertFalse(w.btn_rta.isEnabled())
         self.assertIn("main", self.phone.snapshot["actions"])
+        self.assertEqual(self.phone.snapshot["points"], 0)
+        self.assertIs(self.phone.snapshot["measuring"], False)
+        self.assertIs(self.phone.snapshot["verifying"], False)
         with patch.object(w, "_begin_measure") as begin, patch.object(QMessageBox, "question") as ask:
             w.mobile.dispatch(self.phone, "main")
             ask.assert_not_called()
@@ -115,9 +118,15 @@ class MobileWorkflow(unittest.TestCase):
         w._on_measure_finished(results[0])
         w.mobile.tick()
         self.assertIn("left", self.phone.snapshot["actions"])
+        self.assertEqual(self.phone.snapshot["points"], 1)
         self.assertNotIn("right", w.mobile.actions())
         self.assertTrue(w._capture_settings()["skip_level_check"])
         self.assertEqual(len(self.phone.snapshot["curve"]["raw"]), 200)
+        with patch.object(w, "measure_points", w.measure_points * 5):
+            w.mobile.tick()
+            self.assertEqual(self.phone.snapshot["points"], 3)
+            self.assertNotIn("left", self.phone.snapshot["actions"])
+            self.assertNotIn("right", self.phone.snapshot["actions"])
         w.mobile.disconnect()
         self.assertFalse(w._level_check_passed)
         self.assertFalse(w.btn_work_measure.isEnabled())
@@ -125,6 +134,7 @@ class MobileWorkflow(unittest.TestCase):
         w.mobile.server = SimulatedPhone()
         w.mobile.activate()
         self.assertNotIn("left", w.mobile.actions())
+        self.assertEqual(w.mobile.server.snapshot["points"], 0)
         self.assertIsNone(w.mobile.curve())
         self.assertFalse(w._capture_settings()["skip_level_check"])
 
@@ -143,6 +153,11 @@ class MobileWorkflow(unittest.TestCase):
         w.mobile.tick()
         self.assertEqual(self.phone.snapshot["actions"], ["cancel"])
         self.assertEqual(self.phone.snapshot["channel"], "右声道")
+        self.assertIs(self.phone.snapshot["measuring"], True)
+        self.assertIs(self.phone.snapshot["verifying"], False)
+        w._active_measurement["verify"] = True
+        w.mobile.tick()
+        self.assertIs(self.phone.snapshot["verifying"], True)
         self.phone.close()
         with patch.object(w, "_cancel_measure") as cancel:
             w.mobile.tick()
@@ -193,6 +208,34 @@ class MobileWorkflow(unittest.TestCase):
             apply.assert_not_called()
             w.mobile.dispatch(self.phone, "apply")
             apply.assert_called_once()
+
+    def test_permission_hints_until_first_audio(self):
+        from room_eq.mobile import PairDialog
+
+        c = self.w.mobile
+        c.server = None
+        phone = Mock(paired=True, info=None, expired=False, pair_number="026349", permission="", remaining=143)
+        phone.start.return_value = "https://127.0.0.1:50001/#test"
+        with (patch("room_eq.mobile.interfaces", return_value={"127.0.0.1": "测试网络"}),
+              patch("room_eq.mobile._probe"),
+              patch("room_eq.mobile.MobileServer", return_value=phone),
+              patch("room_eq.mobile.create_context", return_value=(None, "00" * 32))):
+            dialog = PairDialog(c)
+            self.addCleanup(dialog.close)
+            for state, text in (("", "等待启用"), ("starting", "正在启用"), ("denied", "未授权"),
+                                ("noaudio", "未收到"), ("unavailable", "不可用")):
+                phone.permission = state
+                dialog.update_state()
+                self.assertIn(text, dialog.status.text())
+                self.assertIn("2:23", dialog.status.text())
+                self.assertEqual(dialog.code.text(), "026349")
+                self.assertFalse(dialog.allow.isEnabled())
+                self.assertEqual(phone.update.call_args.args[0]["actions"], [])
+            self.assertIn("Safari", dialog.hint.text())
+            phone.info = SimulatedPhone.info
+            dialog.update_state()
+            self.assertTrue(dialog.allow.isEnabled())
+            self.assertIn("48000", dialog.status.text())
 
     def test_renew_same_adapter_and_cleanup_on_switch_or_cancel(self):
         from room_eq.mobile import PairDialog

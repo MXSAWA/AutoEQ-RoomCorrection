@@ -7,6 +7,7 @@
   <meta name="referrer" content="no-referrer">
   <title>AutoEQ · 无线测量</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/microphone.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -18,31 +19,45 @@
     <button id="disconnect" hidden>断开</button>
   </header>
   <noscript>请在浏览器中启用 JavaScript 后重新扫码。</noscript>
-  <p id="pair-check" hidden>请核对电脑上的配对码　<strong id="pair-number"></strong></p>
+
   <section id="welcome">
-    <svg viewBox="0 0 194 150" width="194" height="150" aria-hidden="true" fill="none">
-      <g stroke="currentColor">
-        <circle cx="97" cy="75" r="67" opacity=".36" stroke-dasharray="1 4.26" stroke-width="7"/>
-        <circle cx="97" cy="75" r="51" opacity=".28"/>
-        <circle cx="97" cy="75" r="39" fill="currentColor" fill-opacity=".08" opacity=".75"/>
-        <path d="M5 75h46m92 0h46" stroke-dasharray="2 4"/>
-        <g stroke-width="3" stroke-linecap="round">
-          <rect x="89" y="53" width="16" height="28" rx="8"/>
-          <path d="M82 71v2a15 15 0 0 0 30 0v-2M97 88v9m-7 0h14"/>
+    <div class="orb" aria-hidden="true">
+      <svg viewBox="0 0 300 144" width="300" height="144" fill="none">
+        <g stroke="currentColor">
+          <circle cx="150" cy="72" r="65" opacity=".5" stroke-dasharray=".9 4.205" stroke-width="6"/>
+          <circle cx="150" cy="72" r="54" opacity=".28"/>
+          <circle cx="150" cy="72" r="43" fill="currentColor" fill-opacity=".08" stroke-opacity=".45"/>
+          <path d="M15 72h64m142 0h64" stroke-dasharray="2 4" opacity=".5"/>
+          <g stroke-width="3" stroke-linecap="round">
+            <path d="M25 70v4m8-9v14m8-23v32m8-27v22m8-33v44m8-30v16m8-12v8M227 68v8m8-12v16m8-30v44m8-33v22m8-27v32m8-23v14m8-9v4" opacity=".75"/>
+            <rect x="141" y="48" width="18" height="31" rx="9"/>
+            <path d="M133 68v2a17 17 0 0 0 34 0v-2M150 87v10m-8 0h16"/>
+          </g>
         </g>
-      </g>
-    </svg>
+      </svg>
+    </div>
     <h1 id="headline">连接 AutoEQ 工作台</h1>
     <p id="intro" role="status">请保持电脑和手机在同一个局域网内。</p>
-    <div id="permission" hidden>
-      <p class="route">电脑输出 <b id="speaker"></b></p>
-      <button id="enable" class="primary">启用手机麦克风</button>
-      <p class="small">启用后，本页会持续读取麦克风并显示电平。只有测量时才会将录音传至配对电脑处理。断开连接即停止采集。手机麦克风未经单独校准，测量结果仅供参考。</p>
-    </div>
   </section>
-
+  <section id="pair-check" class="panel" hidden>
+    <div class="line">
+      <span>电脑配对码</span>
+      <strong id="pair-number"></strong>
+    </div>
+    <div class="line route"><span>电脑输出</span><b id="speaker"></b></div>
+    <p id="approve" role="status" hidden>核对两端配对码，在电脑上点「允许测量与遥控」。</p>
+  </section>
+  <section id="permission" hidden>
+    <p id="permission-error" role="alert" hidden></p>
+    <button id="enable" class="primary">启用手机麦克风</button>
+    <p class="small">配对码一致后再启用。手机持续显示电平，仅在测量时把录音发给这台电脑。断开后停止采集。</p>
+  </section>
   <p id="notice" role="alert" hidden></p>
   <div id="console" hidden>
+    <nav aria-label="手机工作台" hidden>
+      <button id="tab-measure" aria-pressed="true" aria-controls="measure">测量</button>
+      <button id="tab-results" aria-pressed="false" aria-controls="results">调音与复测</button>
+    </nav>
     <section class="panel live">
       <div class="line">
         <h2>输入峰值</h2>
@@ -54,57 +69,90 @@
         <summary id="format">麦克风信息</summary>
         <p id="device"></p>
         <p id="processing"></p>
-        <p>浏览器可能保留部分音频处理。手机麦克风未经单独校准，频响仅供参考。请断开蓝牙耳机，避免使用通话麦克风。</p>
+        <p id="awake">请保持页面在前台，勿锁屏。</p>
+        <p>浏览器可能保留录音处理。手机麦克风未经单独校准，频响仅供参考。若输入设备有误，请断开后重新配对。</p>
       </details>
+      <p id="route-warning" class="caution" hidden></p>
     </section>
-    <section class="panel">
-      <div class="line">
-        <h2>测量</h2>
-        <span class="route">输出 <b id="output"></b></span>
-      </div>
-      <div id="position"></div>
+    <div id="authorized" hidden>
+      <section id="measure" class="panel">
+        <div class="line"><h2 id="position">主听位</h2><span id="count"></span></div>
+        <div id="room" aria-hidden="true">
+          <svg viewBox="0 0 300 106" fill="none">
+            <path d="M52 16 150 83 248 16" stroke="#416988" stroke-dasharray="3 4"/>
+            <path d="M94 14H206" stroke="#325777"/>
+            <g id="speaker-l" transform="translate(52 16)">
+              <rect x="-10" y="-14" width="20" height="28" rx="5"/>
+              <circle cy="4" r="5"/><circle cy="-7" r="1.5"/>
+              <path d="M16 1q4 6 -1 11m7 -15q8 10 -1 20"/>
+            </g>
+            <g id="speaker-r" transform="translate(248 16) scale(-1 1)">
+              <rect x="-10" y="-14" width="20" height="28" rx="5"/>
+              <circle cy="4" r="5"/><circle cy="-7" r="1.5"/>
+              <path d="M16 1q4 6 -1 11m7 -15q8 10 -1 20"/>
+            </g>
+            <path d="M54 80H246" stroke="#547590" stroke-dasharray="2 4"/>
+            <g class="spots">
+              <circle id="spot-main" cx="150" cy="80" r="7"/>
+              <circle id="spot-left" cx="54" cy="80" r="7"/>
+              <circle id="spot-right" cx="246" cy="80" r="7"/>
+            </g>
+            <g id="phone" transform="translate(150 80)">
+              <circle r="23" fill="#102c41" stroke="#48adbe"/>
+              <rect x="-8" y="-14" width="16" height="28" rx="4" stroke="#78f1d9" stroke-width="2"/>
+              <path d="M-2 -10h4M-3 10h6" stroke="#78f1d9" stroke-linecap="round"/>
+            </g>
+          </svg>
+          <div class="labels"><span>左侧</span><span>主听位</span><span>右侧</span></div>
+        </div>
+        <p id="placement"></p>
+        <div class="measurement-actions">
+          <button data-action="main" class="primary">测主听位</button>
+          <button data-action="left" class="primary" hidden>补测左侧</button>
+          <button data-action="right" class="primary" hidden>补测右侧</button>
+          <button id="to-results" hidden>查看频响并调音</button>
+        </div>
+        <div class="line tools">
+          <button data-action="level">检查电平</button>
+          <button id="remeasure" hidden>重测主听位</button>
+        </div>
+        <p id="level" class="small" hidden></p>
+      </section>
+      <section id="activity" class="panel" hidden>
+        <h2 id="current-step"></h2>
+        <progress id="progress" max="100" value="0"></progress>
+        <button id="cancel" data-action="cancel" class="danger" hidden>取消测量</button>
+      </section>
       <p id="status" role="status"></p>
-      <p id="level" class="small" hidden></p>
-      <progress id="progress" max="100" value="0" hidden></progress>
-      <div class="grid">
-        <button data-action="main" class="primary">测主听位</button>
-        <button data-action="level">检查电平</button>
-        <button data-action="left">测左侧位置</button>
-        <button data-action="right">测右侧位置</button>
-      </div>
-      <button id="cancel" data-action="cancel" class="danger" hidden>取消测量</button>
-      <details>
-        <summary>测量时如何摆放手机？</summary>
-        <p>先将手机固定在主听位耳朵高度，麦克风无遮挡。电脑将播放测试音，请提前调至舒适音量。暂停其他播放并保持安静，测量中勿锁屏或切换应用。</p>
-        <p>左、右侧指听音位置。面向音箱，从中心向对应一侧平移约 15–20 cm，保持同一高度和朝向。复测前放回主听位。</p>
-      </details>
-    </section>
-    <section class="panel">
-      <h2>主听位频响与调音</h2>
-      <p id="empty">测完主听位后即可一键调音。</p>
-      <div id="plot" hidden>
-        <canvas id="chart" height="174" role="img" aria-label="频响曲线，横轴频率，纵轴分贝。触摸查看读数。"></canvas>
-        <div id="legend"></div>
-      </div>
-      <button data-action="tune" class="primary">一键调音</button>
-      <h3>电脑试听</h3>
-      <p class="small">请先在电脑的「试听」中选择音频文件。</p>
-      <div class="grid three">
-        <button data-action="a">A 原声</button>
-        <button data-action="b">B 校正</button>
-        <button data-action="stop">停止</button>
-      </div>
-      <h3>应用与复测</h3>
-      <div class="grid">
-        <button data-action="apply">应用到电脑</button>
-        <button data-action="verify">主听位复测</button>
-      </div>
-    </section>
+      <section id="results" class="panel" hidden>
+        <h2>主听位频响</h2>
+        <p id="empty">测完主听位后即可一键调音。</p>
+        <div id="plot" hidden>
+          <canvas id="chart" height="174" role="img" aria-label="频响曲线，横轴频率，纵轴分贝。触摸查看读数。"></canvas>
+          <div id="legend"></div>
+        </div>
+        <button data-action="tune" class="primary">一键调音</button>
+        <h3>电脑试听</h3>
+        <p class="small">请先在电脑的「试听」中选择音频文件。</p>
+        <div class="grid three">
+          <button data-action="a">A 原声</button>
+          <button data-action="b">B 校正</button>
+          <button data-action="stop">停止</button>
+        </div>
+        <h3>应用与复测</h3>
+        <div class="grid">
+          <button data-action="apply">应用到电脑</button>
+          <button data-action="verify">主听位复测</button>
+        </div>
+      </section>
+      <p class="route">电脑输出　<b id="output"></b></p>
+    </div>
   </div>
   <footer>AutoEQ · 无线测量</footer>
 </main>
 <dialog id="confirm" aria-labelledby="question">
   <h2 id="question"></h2>
+  <div id="countdown" hidden aria-live="polite"></div>
   <p id="detail"></p>
   <div class="grid">
     <button id="back" autofocus>取消</button>

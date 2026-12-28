@@ -30,8 +30,15 @@ header strong { letter-spacing: -.5px; font-size: 21px; }
 #link { margin-left: auto; gap: 6px; font-size: 13px; color: var(--muted); }
 #link::before { content: ""; border-radius: 100%; width: 7px; height: 7px; background: currentColor; }
 #link.online { color: var(--mint); }
-#pair-check { text-align: center; padding: 10px; border-radius: 12px; background: #12354a; }
-#pair-number { color: var(--cyan); font: bold 19px monospace; letter-spacing: 2px; }
+#pair-check { background: #112a40; padding: 13px 17px; }
+#pair-check .line:first-child { font-size: 14px; font-weight: 550; }
+#pair-check .route { margin-top: 9px; border-top: 1px solid #294057; padding-top: 10px; }
+#pair-check .route span { flex: none; }
+#pair-number { color: var(--mint); font: 600 25px ui-monospace, monospace; letter-spacing: 3px; }
+#approve { color: var(--cyan); margin-top: 9px; }
+#permission .small { text-align: center; padding: 8px 10px; }
+#permission-error, .caution { margin: 10px 0; color: #ffd399; }
+#enable { min-height: 54px; font-size: 17px; }
 #disconnect { color: var(--muted); background: transparent; border: none; width: auto; padding: 0 6px; font-size: 14px; }
 h1 { font-size: 25px; letter-spacing: -.4px; }
 h2 { font-size: 17px; flex-shrink: 0; }
@@ -62,12 +69,17 @@ button.danger { color: #ffb4a9; border-color: #8e4952; background: #452d3a; marg
 button:disabled { background: #152b41; color: #8095ad; border: 1px solid #233b53; cursor: default; }
 button:enabled:active { filter: brightness(.8); }
 button:focus-visible, summary:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
-#welcome { text-align: center; max-width: 410px; margin: 7vh auto 40px; padding: 0 8px; }
-#welcome svg { color: var(--cyan); margin-bottom: 14px; }
+#welcome { text-align: center; max-width: 410px; margin: clamp(12px, 4vh, 48px) auto 22px; padding: 0 8px; }
+.orb { margin: 0 auto 13px; background: radial-gradient(closest-side, #33f0ee22, transparent); }
+#welcome svg { color: var(--cyan); max-width: 100%; }
+#welcome svg circle:first-child { transform-origin: 150px 72px; animation: spin 30s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #welcome svg circle:first-child { animation: none; } }
+#intro { max-width: 315px; margin-inline: auto; }
 #welcome p { margin: 12px 0 20px; line-height: 1.7; }
 .route { text-align: right; overflow-wrap: anywhere; color: var(--muted); font-size: 13px; }
 .route b { color: #ebf4ff; font-weight: 500; }
-#welcome .route { text-align: center; }
+
 #notice {
   background: #412e26; color: #ffce96; padding: 12px 16px; border-radius: 12px;
   position: sticky; top: env(safe-area-inset-top); z-index: 1; margin: 0 0 12px;
@@ -81,10 +93,10 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--cyan); ou
 }
 .live { background: linear-gradient(130deg, #103843, #102b44 66%); border-color: #29516a; }
 .line { justify-content: space-between; gap: 14px; }
-#phase, #position { color: var(--mint); font-size: 14px; overflow-wrap: anywhere; }
-#position:not(:empty) { margin-top: 10px; }
+#phase, #count { color: var(--mint); font-size: 14px; overflow-wrap: anywhere; }
+
 .reading { color: var(--muted); font-size: 15px; }
-#peak { color: var(--cyan); font: 500 45px/1.45 ui-monospace, monospace; letter-spacing: -2px; }
+#peak { color: var(--cyan); font: 500 38px/1.33 ui-monospace, monospace; letter-spacing: -2px; }
 canvas { display: block; width: 100%; }
 #meter { height: 34px; }
 #status, #empty { margin: 9px 0 14px; }
@@ -101,9 +113,54 @@ dialog p { font-size: 16px; margin: 14px 0 22px; }
 .eq { color: #87b7ff; }
 .verified { color: #ffab66; }
 footer { color: #849bb4; text-align: center; font-size: 12px; letter-spacing: .8px; margin: 24px 0; }
-@media (max-width: 355px), (max-height: 610px) {
+nav {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 4px;
+  background: #081828; border-radius: 16px; margin: 0 0 12px;
+}
+nav button { min-height: 44px; border: none; background: transparent; color: var(--muted); }
+nav [aria-pressed="true"] {
+  color: #edfbff; background: #254460; box-shadow: inset 0 1px 0 #ffffff18, 0 2px 6px #0002;
+}
+.live { position: relative; }
+.live h2, #phase { font-weight: 500; font-size: 14px; }
+.live summary { padding: 11px 0; }
+.live #route-warning { margin: 14px 0 0; }
+#status:empty { display: none; }
+#room { margin: 12px auto; width: min(100%, 305px); }
+#room svg { display: block; width: 100%; }
+#speaker-l, #speaker-r { stroke: #a1bbd5; stroke-width: 1.4; }
+#speaker-l path, #speaker-r path { opacity: .28; }
+#room .playing { stroke: var(--mint); }
+#room .playing path { opacity: 1; }
+.spots circle { fill: #1a3652; stroke: #63819e; stroke-width: 1.5; }
+.spots .done { fill: var(--mint); stroke: #b6fff2; }
+.labels { display: grid; grid-template-columns: repeat(3, 1fr); color: var(--muted); font-size: 12px; text-align: center; }
+#placement { min-height: 40px; line-height: 1.45; }
+.measurement-actions button { margin-top: 10px; }
+.tools { margin: 5px 0 -9px; }
+.tools button { background: transparent; border: 0; color: var(--cyan); font-size: 14px; font-weight: 500; }
+.tools button:disabled { color: var(--muted); }
+#level { padding-top: 11px; margin-bottom: 1px; border-top: 1px solid #294057; }
+#activity { margin-bottom: 10px; }
+#current-step { color: var(--mint); margin-bottom: 12px; }
+#confirm { overflow: auto; max-height: 90vh; }
+#confirm .grid:has(#proceed[hidden]) { grid-template-columns: 1fr; }
+#countdown { font-size: 68px; font-variant-numeric: tabular-nums; line-height: 1.2; text-align: center; color: var(--mint); }
+#status { padding-inline: 3px; }
+#legend { min-height: 22px; }
+#console .route { text-align: center; }
+@media (min-height: 670px) and (min-width: 360px) {
+  #welcome { margin-top: 4vh; }
+}
+@media (max-width: 355px), (max-height: 670px) {
   .panel { padding: 13px; }
   #welcome { margin-top: 16px; }
-  #welcome svg { height: 95px; }
+  #welcome svg { height: 90px; }
+  #room { max-width: 228px; margin: 6px auto; }
+  header { height: 46px; margin-bottom: 6px; }
+  #welcome p { margin: 6px 0; }
+  #peak { font-size: 30px; }
+  #pair-number { font-size: 22px; }
+  .orb { margin-bottom: 2px; }
   h1 { font-size: 21px; }
 }
