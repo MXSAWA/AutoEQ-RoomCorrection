@@ -1,0 +1,388 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		CB725E2C996A7FDAADB21B00 /* AutoEQMobileApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F00 /* AutoEQMobileApp.swift */; };
+		CB725E2C996A7FDAADB21B01 /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F01 /* Session.swift */; };
+		CB725E2C996A7FDAADB21B02 /* Connection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F02 /* Connection.swift */; };
+		CB725E2C996A7FDAADB21B03 /* Invitation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F03 /* Invitation.swift */; };
+		CB725E2C996A7FDAADB21B04 /* QRScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F04 /* QRScanner.swift */; };
+		CB725E2C996A7FDAADB21B05 /* MeasurementMic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F05 /* MeasurementMic.swift */; };
+		CB725E2C996A7FDAADB21B06 /* CaptureBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F06 /* CaptureBuffer.swift */; };
+		CB725E2C996A7FDAADB21B07 /* PositionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F07 /* PositionView.swift */; };
+		CB725E2C996A7FDAADB21B08 /* FrequencyChart.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F08 /* FrequencyChart.swift */; };
+		CB725E2C996A7FDAADB21B09 /* PlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F09 /* PlayerView.swift */; };
+		CB725E2C996A7FDAADB21B10 /* LocalPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F10 /* LocalPlayer.swift */; };
+		CB725E2C996A7FDAADB21B13 /* SpeakerCalibration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F13 /* SpeakerCalibration.swift */; };
+		CB725E2C996A7FDAADB21B14 /* SpeakerProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */; };
+		CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F11 /* Assets.xcassets */; };
+		CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F12 /* Tests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		71A3057BA6A96783E0F55547 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = BC31D139F431085D5A81C428 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 3E7B1EDDD5C9A4942D3303B9;
+			remoteInfo = AutoEQMobile;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		4C100F073EDD8CBD69104F00 /* AutoEQMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AutoEQMobileApp.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F01 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F02 /* Connection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Connection.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F03 /* Invitation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Invitation.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F04 /* QRScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRScanner.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F05 /* MeasurementMic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementMic.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F06 /* CaptureBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureBuffer.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F07 /* PositionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PositionView.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F08 /* FrequencyChart.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrequencyChart.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F09 /* PlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F10 /* LocalPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPlayer.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F13 /* SpeakerCalibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerCalibration.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerProbe.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F11 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F12 /* Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests.swift; sourceTree = "<group>"; };
+		F45A34AB6B8B4E854C7E203D /* AutoEQMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AutoEQMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F61D3C256D5ED4144DC5C883 /* AutoEQMobileTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AutoEQMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		67CB1ACCD2B9EEFB7E1A834A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F3684631B52523F108A241BA /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		7A45B46E2DE19ABD724C4279 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		3F1BAE7ABEE4381977470781 = {
+			isa = PBXGroup;
+			children = (
+				C08152171FFC5FC3344D1630 /* AutoEQMobile */,
+				07A9B8F74FDFE85063B08FC4 /* AutoEQMobileTests */,
+				67CB1ACCD2B9EEFB7E1A834A /* Info.plist */,
+				7A63D9AF68BB05F290FC47A4 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		C08152171FFC5FC3344D1630 /* AutoEQMobile */ = {
+			isa = PBXGroup;
+			children = (
+				4C100F073EDD8CBD69104F00 /* AutoEQMobileApp.swift */,
+				4C100F073EDD8CBD69104F01 /* Session.swift */,
+				4C100F073EDD8CBD69104F02 /* Connection.swift */,
+				4C100F073EDD8CBD69104F03 /* Invitation.swift */,
+				4C100F073EDD8CBD69104F04 /* QRScanner.swift */,
+				4C100F073EDD8CBD69104F05 /* MeasurementMic.swift */,
+				4C100F073EDD8CBD69104F06 /* CaptureBuffer.swift */,
+				4C100F073EDD8CBD69104F07 /* PositionView.swift */,
+				4C100F073EDD8CBD69104F08 /* FrequencyChart.swift */,
+				4C100F073EDD8CBD69104F09 /* PlayerView.swift */,
+				4C100F073EDD8CBD69104F10 /* LocalPlayer.swift */,
+				4C100F073EDD8CBD69104F13 /* SpeakerCalibration.swift */,
+				4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */,
+				4C100F073EDD8CBD69104F11 /* Assets.xcassets */,
+			);
+			path = AutoEQMobile;
+			sourceTree = "<group>";
+		};
+		07A9B8F74FDFE85063B08FC4 /* AutoEQMobileTests */ = {
+			isa = PBXGroup;
+			children = (
+				4C100F073EDD8CBD69104F12 /* Tests.swift */,
+			);
+			path = AutoEQMobileTests;
+			sourceTree = "<group>";
+		};
+		7A63D9AF68BB05F290FC47A4 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F45A34AB6B8B4E854C7E203D /* AutoEQMobile.app */,
+				F61D3C256D5ED4144DC5C883 /* AutoEQMobileTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		3E7B1EDDD5C9A4942D3303B9 /* AutoEQMobile */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4FF3EA346B90A0D986EE073E /* Build configuration list for PBXNativeTarget "AutoEQMobile" */;
+			buildPhases = (
+				AE1E40B1380970D4116755A2 /* Sources */,
+				F3684631B52523F108A241BA /* Frameworks */,
+				56A55239B7752C06F166878F /* Resources */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = AutoEQMobile;
+			productName = AutoEQMobile;
+			productReference = F45A34AB6B8B4E854C7E203D /* AutoEQMobile.app */;
+			productType = "com.apple.product-type.application";
+		};
+		93749A6FA57302C34B25ABAD /* AutoEQMobileTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 81BCFD1A44381590760549F8 /* Build configuration list for PBXNativeTarget "AutoEQMobileTests" */;
+			buildPhases = (
+				8B487353790B7D30DC30E75A /* Sources */,
+				7A45B46E2DE19ABD724C4279 /* Frameworks */,
+				35BEBDDF7372444223CA269B /* Resources */,
+			);
+			buildRules = ();
+			dependencies = (
+				B7000DB85947916A921249BD /* PBXTargetDependency */,
+			);
+			name = AutoEQMobileTests;
+			productName = AutoEQMobileTests;
+			productReference = F61D3C256D5ED4144DC5C883 /* AutoEQMobileTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		BC31D139F431085D5A81C428 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					3E7B1EDDD5C9A4942D3303B9 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					93749A6FA57302C34B25ABAD = {
+						CreatedOnToolsVersion = 16.0;
+						TestTargetID = 3E7B1EDDD5C9A4942D3303B9;
+					};
+				};
+			};
+			buildConfigurationList = 6A21C0E8D26CCC1F489382AB /* Build configuration list for PBXProject "AutoEQMobile" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				"zh-Hans",
+				Base,
+			);
+			mainGroup = 3F1BAE7ABEE4381977470781;
+			productRefGroup = 7A63D9AF68BB05F290FC47A4 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				3E7B1EDDD5C9A4942D3303B9 /* AutoEQMobile */,
+				93749A6FA57302C34B25ABAD /* AutoEQMobileTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		56A55239B7752C06F166878F /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		35BEBDDF7372444223CA269B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		AE1E40B1380970D4116755A2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CB725E2C996A7FDAADB21B00 /* AutoEQMobileApp.swift in Sources */,
+				CB725E2C996A7FDAADB21B01 /* Session.swift in Sources */,
+				CB725E2C996A7FDAADB21B02 /* Connection.swift in Sources */,
+				CB725E2C996A7FDAADB21B03 /* Invitation.swift in Sources */,
+				CB725E2C996A7FDAADB21B04 /* QRScanner.swift in Sources */,
+				CB725E2C996A7FDAADB21B05 /* MeasurementMic.swift in Sources */,
+				CB725E2C996A7FDAADB21B06 /* CaptureBuffer.swift in Sources */,
+				CB725E2C996A7FDAADB21B07 /* PositionView.swift in Sources */,
+				CB725E2C996A7FDAADB21B08 /* FrequencyChart.swift in Sources */,
+				CB725E2C996A7FDAADB21B09 /* PlayerView.swift in Sources */,
+				CB725E2C996A7FDAADB21B10 /* LocalPlayer.swift in Sources */,
+				CB725E2C996A7FDAADB21B13 /* SpeakerCalibration.swift in Sources */,
+				CB725E2C996A7FDAADB21B14 /* SpeakerProbe.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8B487353790B7D30DC30E75A /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		B7000DB85947916A921249BD /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 3E7B1EDDD5C9A4942D3303B9 /* AutoEQMobile */;
+			targetProxy = 71A3057BA6A96783E0F55547 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		C81BEE51190D5E819D95F100 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		C81BEE51190D5E819D95F101 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		C81BEE51190D5E819D95F102 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobile;
+				PRODUCT_MODULE_NAME = AutoEQMobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		C81BEE51190D5E819D95F103 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobile;
+				PRODUCT_MODULE_NAME = AutoEQMobile;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		C81BEE51190D5E819D95F104 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobileTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AutoEQMobile.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/AutoEQMobile";
+			};
+			name = Debug;
+		};
+		C81BEE51190D5E819D95F105 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobileTests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AutoEQMobile.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/AutoEQMobile";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		6A21C0E8D26CCC1F489382AB /* Build configuration list for PBXProject "AutoEQMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C81BEE51190D5E819D95F100 /* Debug */,
+				C81BEE51190D5E819D95F101 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		4FF3EA346B90A0D986EE073E /* Build configuration list for PBXNativeTarget "AutoEQMobile" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C81BEE51190D5E819D95F102 /* Debug */,
+				C81BEE51190D5E819D95F103 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		81BCFD1A44381590760549F8 /* Build configuration list for PBXNativeTarget "AutoEQMobileTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C81BEE51190D5E819D95F104 /* Debug */,
+				C81BEE51190D5E819D95F105 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = BC31D139F431085D5A81C428 /* Project object */;
+}

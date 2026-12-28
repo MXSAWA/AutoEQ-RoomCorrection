@@ -1,0 +1,163 @@
+import Foundation
+
+/// SpeakerProbe：iPhone 单机测量蓝牙音箱房间响应，离线分析得到 10 段参量 EQ 增益（dB）。
+/// 使用流程：先开始录音，至少 0.6 秒后再播放 `stimulus(rate:)`；播放结束后继续录音至少 0.8 秒。
+/// 然后在后台调用 `analyzeInBackground`，或在非主线程直接调用 `analyze`。
+/// 时序假设：播放开头有 0.3 秒静音，随后是 4 秒稳态多音信号，播放延迟未知（0–0.8 秒）。
+enum SpeakerProbe {
+    static let bands: [Double] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    static let leadSilence = 0.3, toneDuration = 4.0, ramp = 0.02, peakCap: Float = 0.1
+    /// 每个频段 3 个音，频率比都不是整数，因此音与音之间不构成谐波关系。
+    private static let ratios: [Double] = [0.88, 1.0, 1.14]
+
+    enum ProbeError: LocalizedError {
+        case unsupportedRate, insufficientData, clipping, silence, lowSNR, unstable, mainThread
+        var errorDescription: String? {
+            switch self {
+            case .unsupportedRate: return "不支持的采样率，仅支持 44100 Hz 或 48000 Hz。"
+            case .insufficientData: return "录音数据不足：请在播放前至少 0.6 秒开始录音，并在播放结束后继续录音至少 0.8 秒。"
+            case .clipping: return "录音出现削波或无效采样，请降低音箱音量后重试。"
+            case .silence: return "未检测到测试音，请检查麦克风权限和蓝牙音箱连接。"
+            case .lowSNR: return "信噪比过低，请在安静环境中适当调高音箱音量后重试。"
+            case .unstable: return "测量结果不稳定，请保持手机和音箱静止，并避免环境噪声。"
+            case .mainThread: return "分析不能在主线程运行，请在后台执行。"
+            }
+        }
+    }
+
+    /// 第 i 个频段的探测频率。相邻频段错开约 4.5%，避免低阶谐波落到相邻频段的探测频点上。
+    static func toneFrequencies(band i: Int) -> [Double] {
+        let stagger = i % 2 == 0 ? 1.0 : 1.045
+        return ratios.map { bands[i] * $0 * stagger }
+    }
+
+    /// 测试信号：0.3 秒静音，加 4 秒稳态多音（共 30 个正弦）。每个音幅度相同，所以每个频段输入功率相等。
+    /// 相位用固定种子的伪随机数生成，使各音互不相关。首尾加 20 ms 升余弦渐变，峰值不超过 0.1 FS。
+    /// 采样率不受支持时返回空数组。
+    static func stimulus(rate: Int) -> [Float] {
+        guard rate == 44100 || rate == 48000 else { return [] }
+        let fs = Double(rate), lead = Int(leadSilence * fs), n = Int(toneDuration * fs), r = Int(ramp * fs)
+        var tone = [Double](repeating: 0, count: n)
+        var seed: UInt64 = 0x5EED_1234_ABCD
+        for i in bands.indices {
+            for f in toneFrequencies(band: i) {
+                seed = seed &* 6364136223846793005 &+ 1442695040888963407   // LCG
+                let phase = Double(seed >> 11) / 9007199254740992 * 2 * .pi
+                let w = 2 * .pi * f / fs
+                for k in 0..<n { tone[k] += sin(w * Double(k) + phase) }
+            }
+        }
+        let peak = tone.reduce(0) { max($0, abs($1)) }
+        let gain = Double(peakCap) * 0.99 / max(peak, 1e-9)                  // 峰值上限 0.1 FS
+        var out = [Float](repeating: 0, count: lead + n)
+        for k in 0..<n {
+            let e = min(k, n - 1 - k)
+            let env = e < r ? 0.5 - 0.5 * cos(.pi * Double(e) / Double(r)) : 1.0
+            out[lead + k] = Float(tone[k] * gain * env)
+        }
+        return out
+    }
+
+    /// 便捷方法：在后台分离任务中运行 `analyze`，保证不在主线程。
+    static func analyzeInBackground(_ samples: [Float], rate: Int) async throws -> [Float] {
+        try await Task.detached(priority: .userInitiated) { try analyze(samples, rate: rate) }.value
+    }
+
+    /// 分析单声道录音，返回 10 个增益（dB），顺序为 31 Hz 到 16 kHz。不能在主线程调用。
+    static func analyze(_ samples: [Float], rate: Int) throws -> [Float] {
+        guard !Thread.isMainThread else { throw ProbeError.mainThread }
+        guard rate == 44100 || rate == 48000 else { throw ProbeError.unsupportedRate }
+        let fs = Double(rate)
+        // 最短录音长度：0.6 秒预录 + 0.3 秒前导静音 + 4 秒测试音 + 0.8 秒尾部。
+        guard Double(samples.count) >= 5.7 * fs else { throw ProbeError.insufficientData }
+        guard samples.allSatisfy({ $0.isFinite && abs($0) < 0.98 }) else { throw ProbeError.clipping }
+
+        // 10 ms 帧的 RMS 包络。0.9 秒之前一定是静音（预录 ≥0.6 秒 + 前导静音 0.3 秒，延迟 ≥0），
+        // 所以取 0.1–0.85 秒作为基线（噪声底）。
+        let frame = rate / 100
+        let rms = stride(from: 0, through: samples.count - frame, by: frame).map { sqrt(power(samples, $0, frame)) }
+        guard let loudest = rms.max(), loudest > 1e-4 else { throw ProbeError.silence }
+        let noise = rms[10..<85].sorted()[37]
+        let thr = max(noise * 4, 1e-4)                                        // 比噪声底高 12 dB
+        // 起始点：基线之后第一个连续 200 ms 高于阈值的位置（自动吸收未知延迟）。
+        guard let on = (85..<(rms.count - 20)).first(where: { j in rms[j..<j + 20].allSatisfy { $0 > thr } })
+        else { throw ProbeError.lowSNR }
+        let start = Double(on) * 0.01
+        guard (start + toneDuration) * fs <= Double(samples.count) else { throw ProbeError.insufficientData }
+
+        // 只分析平台区内部：起始后 0.5–3.5 秒，五个 1 秒窗，步长 0.5 秒。
+        let n = rate, b0 = Int(0.1 * fs)
+        let starts = (0..<5).map { Int((start + 0.5 + 0.5 * Double($0)) * fs) }
+        let levels = starts.map { 10 * log10(power(samples, $0, n) + 1e-20) }
+        guard levels.max()! - levels.min()! < 3 else { throw ProbeError.unstable }
+
+        /// 频段电平（dB）：该频段各探测音 Goertzel 功率的平均值。
+        func bandDB(_ i: Int, _ s: Int, _ length: Int, _ window: [Double]) -> Double {
+            let freqs = toneFrequencies(band: i)
+            let blocks = length / window.count
+            var sum = 0.0
+            for block in 0..<blocks {
+                for f in freqs {
+                    let a = amplitude(samples, s + block * window.count, window, f, fs)
+                    sum += a * a
+                }
+            }
+            return 10 * log10(sum / Double(blocks * freqs.count) + 1e-20)
+        }
+        var measured = [Double](), lowSNR = [Bool](), shaky = [Bool]()
+        for i in bands.indices {
+            // 手机与蓝牙音箱时钟独立。高频用约 200 个周期的短窗平均功率，
+            // 避免小幅频偏在长窗中相消，误把较强的高频判断为凹谷。
+            let size = min(n, Int(200 * fs / bands[i]))
+            let hw = hann(size)
+            let baseline = Int(0.75 * fs)
+            let bw = size <= baseline ? hw : hann(baseline)
+            let w = starts.map { bandDB(i, $0, n, hw) }
+            let mean = w.reduce(0, +) / Double(w.count)
+            lowSNR.append(mean - bandDB(i, b0, baseline, bw) < 15)
+            shaky.append(w.max()! - w.min()! > 3)
+            measured.append(mean)
+        }
+        let mids = [4, 5, 6]                                                  // 500 Hz、1 kHz、2 kHz 作为锚点
+        if mids.contains(where: { lowSNR[$0] }) { throw ProbeError.lowSNR }
+        if mids.contains(where: { shaky[$0] }) { throw ProbeError.unstable }
+        let poor = bands.indices.map { lowSNR[$0] || shaky[$0] }
+        if poor.filter({ $0 }).count > 4 {
+            throw lowSNR.filter({ $0 }).count >= shaky.filter({ $0 }).count ? ProbeError.lowSNR : ProbeError.unstable
+        }
+
+        // 平缓下降的房间目标曲线：以 1 kHz 为中心，每倍频程 0.8 dB，限制在 ±3 dB。
+        let target = bands.map { min(3, max(-3, -0.8 * log2($0 / 1000))) }
+        let dev = bands.indices.map { measured[$0] - target[$0] }
+        let anchor = mids.map { dev[$0] }.reduce(0, +) / Double(mids.count)  // 相对响应，以中频为基准
+        return bands.indices.map { i in
+            var g = min(3, max(-5, 0.7 * (anchor - dev[i])))                  // 只校正 70%，增益限制在 [-5, +3]
+            if poor[i] || bands[i] < 60 || bands[i] > 12000 { g = min(g, 0) }  // 这些频段不提升
+            if poor[i] { g *= 0.5 }                                           // 不可靠频段的衰减也减半
+            return Float((g * 10).rounded() / 10)
+        }
+    }
+
+    /// 均方值，范围为 x[s..<s+n]。
+    private static func power(_ x: [Float], _ s: Int, _ n: Int) -> Double {
+        var acc = 0.0
+        for k in s..<(s + n) { acc += Double(x[k]) * Double(x[k]) }
+        return acc / Double(n)
+    }
+
+    /// 周期型 Hann 窗。
+    private static func hann(_ n: Int) -> [Double] {
+        (0..<n).map { 0.5 - 0.5 * cos(2 * .pi * Double($0) / Double(n)) }
+    }
+
+    /// 加 Hann 窗的 Goertzel：估计频率 f 处正弦的峰值幅度（窗的相干增益为 0.5）。
+    private static func amplitude(_ x: [Float], _ s: Int, _ w: [Double], _ f: Double, _ fs: Double) -> Double {
+        let c = 2 * cos(2 * .pi * f / fs)
+        var s1 = 0.0, s2 = 0.0
+        for k in 0..<w.count {
+            let s0 = Double(x[s + k]) * w[k] + c * s1 - s2
+            s2 = s1; s1 = s0
+        }
+        return sqrt(max(s1 * s1 + s2 * s2 - c * s1 * s2, 0)) * 4 / Double(w.count)
+    }
+}

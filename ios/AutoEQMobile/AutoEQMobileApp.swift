@@ -1,0 +1,195 @@
+import SwiftUI
+
+@main
+struct AutoEQMobileApp: App {
+    var body: some Scene {
+        WindowGroup {
+            NavigationStack { Studio() }
+                .preferredColorScheme(.dark)
+                .tint(.mint)
+        }
+    }
+}
+
+private struct Studio: View {
+    @StateObject private var session = Session()
+    @Environment(\.scenePhase) private var phase
+    @State private var scanning = false
+    @State private var showResults = false
+    @State private var confirmation: String?
+    private let sweeps = ["main", "level", "left", "right", "verify"]
+    private let labels = ["main": "测主听位", "level": "检查电平", "left": "补测左侧", "right": "补测右侧",
+                          "cancel": "取消测量", "tune": "一键调音", "a": "A 原声", "b": "B 校正",
+                          "stop": "停止", "apply": "申请应用到电脑", "verify": "主听位复测"]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.08, green: 0.19, blue: 0.30),
+                                    Color(red: 0.02, green: 0.05, blue: 0.10)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if !session.message.isEmpty {
+                        Text(session.message).font(.callout).foregroundStyle(.orange)
+                    }
+                    switch session.phase {
+                    case .idle: home
+                    case .pairing: ProgressView("正在核对电脑证书…")
+                    case .paired, .starting, .listening:
+                        if !session.approved { pairing }
+                        if session.phase == .listening { meter }
+                        if session.approved { workspace }
+                    }
+                }.padding().frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .navigationTitle("AutoEQ")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if session.phase != .idle {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("断开") { session.disconnect(); showResults = false }
+                }
+            }
+        }
+        .sheet(isPresented: $scanning) {
+            ZStack(alignment: .bottom) {
+                QRScanner { code in
+                    scanning = false
+                    showResults = false
+                    session.pair(code)
+                } onError: { error in
+                    scanning = false
+                    session.message = error
+                }
+                Button("取消扫码") { scanning = false }.buttonStyle(.borderedProminent).padding()
+            }
+        }
+        .alert(confirmation == "apply" ? "申请应用到电脑？" : "准备播放测试音？",
+               isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
+               presenting: confirmation) { action in
+            Button(action == "apply" ? "申请应用" : "3 秒后开始") { session.perform(action) }
+            Button("取消", role: .cancel) {}
+        } message: { action in
+            Text(action == "apply" ? "请在配对电脑上确认。断开手机不会关闭已应用的系统 EQ。" :
+                    (action == "main" && session.points > 0 ? "重测成功会替换已有测点。" : "") +
+                    (action == "verify" ? "请将 iPhone 放回主听位。" : "") +
+                    "电脑将外放测试音，请先降低音量，保持手机静止。")
+        }
+        .onChange(of: phase) { _, value in
+            if value == .background {
+                scanning = false
+                confirmation = nil
+                if session.phase != .idle { session.disconnect("已停止录音，请重新配对。", cause: "background") }
+            }
+        }
+    }
+
+    @ViewBuilder private var home: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Image(systemName: "waveform.circle.fill").font(.system(size: 60)).foregroundStyle(.mint)
+            Text("测量电脑音箱").font(.title.bold())
+            Text("电脑与 iPhone 接入同一可信局域网。在 Windows 版 AutoEQ 1.20 或更高版本中点「连接手机」。")
+            Button { scanning = true } label: {
+                Label("扫描电脑二维码", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
+            }.buttonStyle(.borderedProminent).controlSize(.large)
+        }.card()
+        VStack(alignment: .leading, spacing: 12) {
+            Label("蓝牙音箱", systemImage: "hifispeaker.2.fill").font(.title2.bold())
+            Text("不连接电脑，使用 iPhone 麦克风测量蓝牙音箱，对本机导入的音乐应用十段 EQ。")
+            NavigationLink("测量与本地播放") { PlayerView() }
+                .buttonStyle(.bordered).controlSize(.large)
+        }.card()
+        Text("手机麦克风未单独标定，频响用于相对比较。").font(.footnote).foregroundStyle(.secondary)
+    }
+
+    private var pairing: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(session.status?.output ?? "核对两端配对码").font(.headline)
+            Text(session.number).font(.largeTitle.monospacedDigit().bold()).tracking(5).foregroundStyle(.mint)
+            if session.phase == .paired {
+                Text("仅在配对码一致时启用。测量时，单声道录音会传至这台电脑。")
+                Button("启用 iPhone 麦克风") { session.enable() }.buttonStyle(.borderedProminent)
+            } else if session.phase == .starting {
+                ProgressView("正在检查输入…")
+            } else {
+                Text("在电脑上点「允许测量与遥控」。")
+            }
+        }.card()
+    }
+
+    private var meter: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("内置麦克风")
+                Spacer()
+                Text(String(format: "%.1f kHz", Double(session.rate) / 1000))
+            }.font(.caption).foregroundStyle(.secondary)
+            Text(String(format: "%.1f dBFS", session.peak)).font(.title.monospacedDigit().bold())
+            ProgressView(value: max(0, min(60, session.peak + 60)), total: 60)
+                .tint(session.peak > -3 ? .orange : .mint)
+        }.card()
+    }
+
+    @ViewBuilder private var workspace: some View {
+        let live = session.status
+        if session.countdown > 0 {
+            Text("请放稳手机　\(session.countdown)").font(.title.bold())
+            Button("取消倒计时") { session.cancelCountdown() }.buttonStyle(.bordered)
+        } else if live?.measuring == true {
+            Text([live?.point, live?.channel].compactMap { $0 }.joined(separator: " · ")).font(.headline)
+            diagram
+            ProgressView(value: Double(live?.progress ?? 0), total: 100)
+            command("cancel")
+        } else {
+            Picker("工作台", selection: $showResults) {
+                Text("测量").tag(false)
+                Text("调音与复测").tag(true)
+            }.pickerStyle(.segmented)
+            if showResults {
+                if let curve = live?.curve { FrequencyChart(curve: curve) }
+                else { Text("完成主听位测量后可查看频响。") }
+                command("tune")
+                HStack { command("a"); command("b"); command("stop") }
+                command("apply")
+                command("verify")
+            } else {
+                diagram
+                if session.points == 0 {
+                    Text("将 iPhone 固定在耳朵高度，保持麦克风无遮挡。首次扫频自动检查电平。")
+                } else {
+                    Button("查看频响并调音") { showResults = true }.buttonStyle(.borderedProminent)
+                    if session.points < 3 {
+                        Text(session.points == 1 ? "可选补测。面向音箱向左平移 15–20 cm。" : "从左侧回到中心，再向右平移 15–20 cm。")
+                        command(session.points == 1 ? "left" : "right")
+                    }
+                }
+                HStack { command("main"); command("level") }
+                Text(live?.level ?? "").font(.caption)
+            }
+        }
+        Text(live?.status ?? "").font(.callout).foregroundStyle(.secondary)
+        Text(live?.output ?? "").font(.caption).foregroundStyle(.secondary)
+    }
+
+    private var diagram: some View {
+        PositionView(point: session.position, channel: session.status?.channel ?? "", completed: session.points)
+    }
+
+    private func command(_ key: String) -> some View {
+        Button {
+            if sweeps.contains(key) || key == "apply" { confirmation = key }
+            else { session.perform(key) }
+        } label: {
+            Text(key == "main" && session.points > 0 ? "重测主听位" : labels[key] ?? key)
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }.buttonStyle(.bordered).disabled(!session.available(key))
+    }
+}
+
+private extension View {
+    func card() -> some View {
+        padding().frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+    }
+}
