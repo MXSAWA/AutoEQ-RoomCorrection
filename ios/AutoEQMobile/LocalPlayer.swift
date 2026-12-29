@@ -15,6 +15,12 @@ final class LocalPlayer: ObservableObject {
         case verify
     }
 
+    enum AutoTuneOutcome: Equatable, Sendable {
+        case noMeasurement
+        case unchanged
+        case updated
+    }
+
     let frequencies = EQPlan.centers
     @Published private(set) var source: Source = .builtin(.bass)
     @Published private(set) var isPlaying: Bool = false
@@ -42,6 +48,14 @@ final class LocalPlayer: ObservableObject {
     var measurement: SpeakerTake? { takes.first }
     var report: SpeakerProbe.Report? { spatial?.report ?? takes.first?.report }
     var activePlan: EQPlan { EQPlan(gains: gains, sampleRate: activeSampleRate) }
+    var hasMeasuredAutoTuneData: Bool { !takes.isEmpty }
+    var willAutoTuneReplaceManualEdits: Bool {
+        guard let baseline = spatial?.report.gains ?? takes.first?.report.gains else { return false }
+        return gains != baseline
+    }
+    var canStartVerification: Bool {
+        output?.isBluetooth == true && measurement != nil && auditionMode == .full && !isBlindSessionActive
+    }
 
     var predictedRelativeDB: [Double]? {
         guard let report else { return nil }
@@ -96,8 +110,10 @@ final class LocalPlayer: ObservableObject {
         return Output(id: port.uid, name: port.portName, isBluetooth: port.portType == .bluetoothA2DP)
     }
 
+    private let outputProvider: () -> Output?
+
     func refreshOutput() {
-        let next = Self.currentOutput()
+        let next = outputProvider()
         if (isPlaying || isPaused), let playingOutput, next?.id != playingOutput {
             cancelAllBlindSessions(silent: true)
             stop()
@@ -236,6 +252,33 @@ final class LocalPlayer: ObservableObject {
         message = "已恢复当前目标曲线下的测量建议。"
     }
 
+    /// 显式基于现有有效测点与目标方案重新拟合十段建议并同步至完整模式。
+    /// 若拟合结果与当前状态完全一致，则保留有效复测与盲听记录并返回 `.unchanged`。
+    @discardableResult
+    func recomputeMeasuredPlan() -> AutoTuneOutcome {
+        guard !isBlindSessionActive else { return .unchanged }
+        guard !takes.isEmpty,
+              let combined = SpeakerProbe.combine(takes: takes, profile: targetProfile) else {
+            message = "尚未获取有效主听位测量，请先完成测量后再使用一键调音。"
+            return .noMeasurement
+        }
+        let changed = spatial != combined || gains != combined.report.gains || auditionMode != .full
+        guard changed else {
+            message = "当前参数已是最新测量方案（\(targetProfile.summaryLabel)），已保留现有复测与盲听记录。"
+            return .unchanged
+        }
+        cancelAllBlindSessions(silent: true)
+        spatial = combined
+        gains = combined.report.gains
+        auditionMode = .full
+        verification = nil
+        lastBlindResult = nil
+        lastToneResult = nil
+        applyEQ()
+        message = "已按当前测点与目标方案重新拟合十段建议（\(targetProfile.summaryLabel)），并同步至「B 完整」试听。"
+        return .updated
+    }
+
     private let player = AVAudioPlayerNode()
     private let eq = AVAudioUnitEQ(numberOfBands: 10)
     private var audioFile: AVAudioFile?
@@ -244,7 +287,8 @@ final class LocalPlayer: ObservableObject {
     nonisolated(unsafe) private var hasScope = false
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
 
-    init() {
+    init(outputProvider: (() -> Output?)? = nil) {
+        self.outputProvider = outputProvider ?? Self.currentOutput
         engine.attach(player)
         engine.attach(eq)
         observeSession()

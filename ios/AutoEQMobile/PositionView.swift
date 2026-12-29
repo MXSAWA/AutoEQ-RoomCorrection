@@ -1,90 +1,162 @@
 import SwiftUI
 
 struct PositionView: View {
+    enum Mode: Equatable {
+        /// 蓝牙音箱单输出：一只居中音箱 + 主听位及左右移动手机测点（各 15–20 cm，可选）
+        case singleSpeaker
+        /// 电脑联测分声道：左/右声道音箱 + 三个听音测点
+        case stereoChannels
+    }
+
     let point: Int
     let channel: String
     let completed: Int
+    var mode: Mode = .stereoChannels
+    var speakerLabel: String = "蓝牙音箱"
+    var speakerActive: Bool = false
 
-    private let mint = StudioTheme.accent
-    private let navy = Color(red: 0.025, green: 0.055, blue: 0.115)
-    private let card = Color(red: 0.055, green: 0.105, blue: 0.205)
+    private let accent = StudioTheme.accent
+    private let well = StudioTheme.plotWell
 
     var body: some View {
-        GeometryReader { geo in
-            let w = geo.size.width
-            let lx = w * 0.20, mx = w * 0.5, rx = w * 0.80
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(LinearGradient(colors: [card, navy], startPoint: .top, endPoint: .bottom))
-                    .overlay {
-                        RadialGradient(colors: [mint.opacity(0.11), .clear],
-                                       center: UnitPoint(x: 0.5, y: 0.72),
-                                       startRadius: 4, endRadius: 120)
-                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geo in
+                let w = geo.size.width
+                let lx = w * 0.18
+                let mx = w * 0.50
+                let rx = w * 0.82
+                let speakerY: CGFloat = 24
+                let spotY: CGFloat = 104
+
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(well)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(StudioTheme.divider, lineWidth: 1)
+                        }
+
+                    // 测点横向参考线（左右测点与主听位对齐）
+                    guide(CGPoint(x: lx, y: spotY - 8), CGPoint(x: rx, y: spotY - 8), active: false)
+
+                    if mode == .singleSpeaker {
+                        // 单输出居中音箱到主听位及左右可选测点
+                        guide(CGPoint(x: mx, y: speakerY + 14), CGPoint(x: mx, y: spotY - 24), active: speakerActive || point == 0)
+                        guide(CGPoint(x: mx, y: speakerY + 14), CGPoint(x: lx, y: spotY - 24), active: point == 1)
+                        guide(CGPoint(x: mx, y: speakerY + 14), CGPoint(x: rx, y: spotY - 24), active: point == 2)
+
+                        speaker(speakerLabel, active: speakerActive)
+                            .position(x: mx, y: speakerY)
+
+                        distanceTag("15–20 cm")
+                            .position(x: (lx + mx) * 0.5, y: spotY - 22)
+                        distanceTag("15–20 cm")
+                            .position(x: (mx + rx) * 0.5, y: spotY - 22)
+
+                        spot(1, "左侧测点", subtitle: "移手机·可选").position(x: lx, y: spotY + 4)
+                        spot(0, "主听位", subtitle: "可单点").position(x: mx, y: spotY + 4)
+                        spot(2, "右侧测点", subtitle: "移手机·可选").position(x: rx, y: spotY + 4)
+                    } else {
+                        // 电脑联测：左右分声道音箱
+                        guide(CGPoint(x: lx, y: speakerY + 14), CGPoint(x: mx, y: spotY - 20), active: channel == "左声道")
+                        guide(CGPoint(x: rx, y: speakerY + 14), CGPoint(x: mx, y: spotY - 20), active: channel == "右声道")
+
+                        speaker("左声道", active: channel == "左声道").position(x: lx, y: speakerY)
+                        speaker("右声道", active: channel == "右声道").position(x: rx, y: speakerY)
+
+                        spot(1, "左侧位", subtitle: nil).position(x: lx, y: spotY)
+                        spot(0, "主听位", subtitle: nil).position(x: mx, y: spotY)
+                        spot(2, "右侧位", subtitle: nil).position(x: rx, y: spotY)
                     }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(
-                                LinearGradient(colors: [mint.opacity(0.32), .white.opacity(0.08)],
-                                               startPoint: .topLeading, endPoint: .bottomTrailing),
-                                lineWidth: 0.9
-                            )
-                    }
-                guide(CGPoint(x: lx, y: 98), CGPoint(x: rx, y: 98), active: false)
-                guide(CGPoint(x: lx, y: 40), CGPoint(x: mx, y: 98), active: channel == "左声道")
-                guide(CGPoint(x: rx, y: 40), CGPoint(x: mx, y: 98), active: channel == "右声道")
-                speaker("左声道", active: channel == "左声道").position(x: lx, y: 24)
-                speaker("右声道", active: channel == "右声道").position(x: rx, y: 24)
-                spot(1, "左侧位").position(x: lx, y: 108)
-                spot(0, "主听音位").position(x: mx, y: 108)
-                spot(2, "右侧位").position(x: rx, y: 108)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: mode == .singleSpeaker ? 156 : 146)
+
+            if mode == .singleSpeaker {
+                Text("主听位可单点完成；左/右测点为面向音箱将手机左/右各移动 15–20 cm（可选）。")
+                    .font(.caption2)
+                    .foregroundStyle(StudioTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .frame(maxWidth: .infinity).frame(height: 152)
     }
 
     private func guide(_ a: CGPoint, _ b: CGPoint, active: Bool) -> some View {
         Path { p in p.move(to: a); p.addLine(to: b) }
-            .stroke(active ? mint.opacity(0.85) : Color.white.opacity(0.18),
-                    style: StrokeStyle(lineWidth: active ? 1.6 : 1.0, lineCap: .round, dash: [4, 4]))
+            .stroke(
+                active ? accent.opacity(0.85) : StudioTheme.border.opacity(0.65),
+                style: StrokeStyle(lineWidth: active ? 1.5 : 1.0, lineCap: .round, dash: [4, 4])
+            )
+    }
+
+    private func distanceTag(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .foregroundStyle(StudioTheme.muted)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(well.opacity(0.92), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 
     private func speaker(_ title: String, active: Bool) -> some View {
         HStack(spacing: 4) {
-            Image(systemName: "hifispeaker.fill").font(.system(size: 12, weight: .semibold))
-            Text(title).font(.system(size: 11, weight: active ? .semibold : .medium))
+            Image(systemName: "hifispeaker.fill")
+                .font(.system(size: 11, weight: .semibold))
+            Text(title)
+                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                .lineLimit(1)
         }
-        .foregroundStyle(active ? mint : Color.white.opacity(0.60))
-        .padding(.horizontal, 9).padding(.vertical, 4)
-        .background(active ? mint.opacity(0.18) : Color.white.opacity(0.06), in: Capsule())
-        .overlay { Capsule().stroke(active ? mint.opacity(0.8) : Color.white.opacity(0.14), lineWidth: 0.8) }
-        .shadow(color: active ? mint.opacity(0.35) : .clear, radius: 6)
+        .foregroundStyle(active ? accent : StudioTheme.muted)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(active ? StudioTheme.activeFill : StudioTheme.button, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(active ? accent.opacity(0.8) : StudioTheme.border, lineWidth: 1)
+        }
     }
 
-    private func spot(_ id: Int, _ title: String) -> some View {
-        let active = point == id, done = id < completed
-        return VStack(spacing: 5) {
+    private func spot(_ id: Int, _ title: String, subtitle: String?) -> some View {
+        let active = point == id
+        let done = id < completed
+        return VStack(spacing: 3) {
             ZStack(alignment: .topTrailing) {
-                Circle().fill(navy).frame(width: 36, height: 36)
-                    .overlay { Circle().fill(active ? mint.opacity(0.22) : (done ? mint.opacity(0.12) : Color.white.opacity(0.05))) }
-                    .overlay { Circle().stroke(active ? mint : (done ? mint.opacity(0.6) : Color.white.opacity(0.22)), lineWidth: active ? 1.6 : 0.9) }
+                Circle()
+                    .fill(well)
+                    .frame(width: 34, height: 34)
+                    .overlay {
+                        Circle().fill(active ? StudioTheme.activeFill : (done ? accent.opacity(0.14) : StudioTheme.field))
+                    }
+                    .overlay {
+                        Circle().stroke(
+                            active ? accent : (done ? accent.opacity(0.65) : StudioTheme.border),
+                            lineWidth: active ? 1.6 : 1.0
+                        )
+                    }
                     .overlay {
                         Image(systemName: active ? "iphone" : (done ? "checkmark.circle.fill" : "circle.fill"))
-                            .font(.system(size: active || done ? 16 : 6, weight: .semibold))
-                            .foregroundStyle(active || done ? mint : Color.white.opacity(0.35))
+                            .font(.system(size: active || done ? 15 : 5, weight: .semibold))
+                            .foregroundStyle(active || done ? accent : StudioTheme.muted.opacity(0.6))
                     }
-                    .shadow(color: active ? mint.opacity(0.45) : .clear, radius: 8)
                 if active && done {
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(mint)
-                        .background(navy, in: Circle())
+                        .font(.system(size: 11))
+                        .foregroundStyle(accent)
+                        .background(well, in: Circle())
                         .offset(x: 3, y: -3)
                 }
             }
             Text(title)
-                .font(.system(size: 11, weight: active ? .semibold : .regular))
-                .foregroundStyle(active ? mint : (done ? Color.white.opacity(0.88) : Color.white.opacity(0.50)))
+                .font(.system(size: 11, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? accent : (done ? Color.white.opacity(0.90) : StudioTheme.muted))
+                .lineLimit(1)
+            if let subtitle {
+                Text(subtitle)
+                    .font(.system(size: 9.5, weight: .regular))
+                    .foregroundStyle(StudioTheme.muted.opacity(0.85))
+                    .lineLimit(1)
+            }
         }
     }
 }

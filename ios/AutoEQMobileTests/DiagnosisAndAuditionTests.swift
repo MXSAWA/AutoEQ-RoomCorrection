@@ -731,3 +731,103 @@ final class ParametricEQExportTests: XCTestCase {
         XCTAssertTrue(reportText.contains("Living Room BT"))
     }
 }
+
+final class AutoTuneRecomputeAndRetestStateTests: XCTestCase {
+    private let allTrusted = [Bool](repeating: false, count: 10)
+
+    private func makeTake(offsets: [Double], volume: Float = 0.35, rate: Int = 48_000) -> SpeakerTake {
+        let baseTarget = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        let measured = SpeakerProbe.bands.indices.map { baseTarget[$0] + offsets[$0] - 30.0 }
+        let report = SpeakerProbe.makeReport(measured: measured, poor: allTrusted, sampleRate: Double(rate))
+        return SpeakerTake(report: report, systemVolume: volume, rate: rate)
+    }
+
+    @MainActor
+    func testRecomputeMeasuredPlanWithoutMeasurementPreservesManualGainsAndRefusesFakeAutoTune() {
+        let speaker = LocalPlayer.Output(id: "speaker", name: "Speaker", isBluetooth: false)
+        let player = LocalPlayer(outputProvider: { speaker })
+
+        XCTAssertFalse(player.hasMeasuredAutoTuneData)
+        XCTAssertFalse(player.willAutoTuneReplaceManualEdits)
+        XCTAssertFalse(player.canStartVerification)
+
+        player.setBand(2, -2.5)
+        let outcome = player.recomputeMeasuredPlan()
+        XCTAssertEqual(outcome, .noMeasurement)
+        XCTAssertEqual(player.gains[2], -2.5, accuracy: 0.01)
+        XCTAssertNil(player.report)
+        XCTAssertNil(player.spatial)
+        XCTAssertTrue(player.message.contains("主听位测量"))
+    }
+
+    @MainActor
+    func testRecomputeMeasuredPlanUnchangedPreservesVerificationAndChangesRefitAndSyncFullMode() throws {
+        let bt = LocalPlayer.Output(id: "bt-1", name: "Reference BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        let main = makeTake(offsets: [0, 0, 5.5, -1.5, 0, 0, 0, -2.5, 0, 0])
+        let left = makeTake(offsets: [0, 0, 5.0, -1.0, 0, 0, 0, -2.0, 0, 0])
+        let verified = makeTake(offsets: [0, 0, 1.2, -0.5, 0, 0, 0, -0.6, 0, 0])
+
+        player.apply(main, outputID: bt.id, role: .main)
+        player.apply(left, outputID: bt.id, role: .extraPoint)
+        player.apply(verified, outputID: bt.id, role: .verify)
+
+        let expectedCombined = try XCTUnwrap(SpeakerProbe.combine(takes: player.takes, profile: player.targetProfile))
+        XCTAssertTrue(player.hasMeasuredAutoTuneData)
+        XCTAssertFalse(player.willAutoTuneReplaceManualEdits)
+        XCTAssertNotNil(player.verification)
+        XCTAssertEqual(player.spatial, expectedCombined)
+        XCTAssertEqual(player.gains, expectedCombined.report.gains)
+
+        // 结果完全一致时返回 .unchanged，且保留有效复测记录
+        let unchangedOutcome = player.recomputeMeasuredPlan()
+        XCTAssertEqual(unchangedOutcome, .unchanged)
+        XCTAssertNotNil(player.verification, "方案未变化时必须保留有效复测记录")
+        XCTAssertEqual(player.gains, expectedCombined.report.gains)
+        XCTAssertEqual(player.auditionMode, .full)
+        XCTAssertTrue(player.message.contains("已是最新测量方案"))
+
+        // 切至仅低频模式后：enabled 仍为 true，但复测资格必须为 false；重算应同步回 .full 并清除失效复测
+        player.setAuditionMode(.bassOnly)
+        XCTAssertTrue(player.enabled)
+        XCTAssertFalse(player.canStartVerification, "仅低频模式不可执行完整带 EQ 复测")
+        XCTAssertFalse(player.willAutoTuneReplaceManualEdits)
+        XCTAssertFalse(player.isPlaying)
+
+        let modeSyncOutcome = player.recomputeMeasuredPlan()
+        XCTAssertEqual(modeSyncOutcome, .updated)
+        XCTAssertEqual(player.auditionMode, .full)
+        XCTAssertEqual(player.spatial, expectedCombined)
+        XCTAssertEqual(player.gains, expectedCombined.report.gains)
+        XCTAssertNil(player.verification, "有实质变化时应清除已失效的复测结论")
+        XCTAssertTrue(player.canStartVerification)
+
+        // 手动改动增益后触发 willAutoTuneReplaceManualEdits，重算后恢复拟合方案并清空失效复测
+        player.apply(verified, outputID: bt.id, role: .verify)
+        XCTAssertNotNil(player.verification)
+        player.setBand(2, 3.0)
+        XCTAssertTrue(player.willAutoTuneReplaceManualEdits)
+        XCTAssertNil(player.verification)
+
+        let refitOutcome = player.recomputeMeasuredPlan()
+        XCTAssertEqual(refitOutcome, .updated)
+        XCTAssertEqual(player.gains, expectedCombined.report.gains)
+        XCTAssertEqual(player.auditionMode, .full)
+        XCTAssertFalse(player.willAutoTuneReplaceManualEdits)
+
+        // 盲听会话期间锁定复测资格；退出后恢复且保持 .restoreSuggestion() 行为不变
+        player.startBlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertFalse(player.canStartVerification)
+        player.cancelBlindTest()
+        XCTAssertTrue(player.canStartVerification)
+
+        player.setBand(3, -3.5)
+        player.setAuditionMode(.original)
+        XCTAssertFalse(player.canStartVerification)
+        player.restoreSuggestion()
+        XCTAssertEqual(player.gains, expectedCombined.report.gains)
+        XCTAssertEqual(player.auditionMode, .full)
+        XCTAssertTrue(player.canStartVerification)
+    }
+}

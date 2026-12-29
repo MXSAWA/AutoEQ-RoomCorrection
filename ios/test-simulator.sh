@@ -103,6 +103,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
                 Player) others="Home" ;;
                 Report) others="Player Home" ;;
                 LargeText) others="Player Report" ;;
+                Apply) others="Home Player Report LargeText" ;;
                 *) others="" ;;
             esac
             for other in $others; do
@@ -133,7 +134,8 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     capture_page Player --preview-player
     capture_page Report --preview-report
     capture_page LargeText --preview-large
-    for shot in Home Player Report LargeText; do
+    capture_page Apply --preview-apply
+    for shot in Home Player Report LargeText Apply; do
         [[ -s "$shots/$shot.png" ]] || { echo "ERROR: missing screenshot $shot.png" >&2; exit 1; }
     done
 fi

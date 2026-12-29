@@ -13,6 +13,8 @@ struct AutoEQMobileApp: App {
                     NavigationStack { PreviewReportView() }
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-large") {
                     BluetoothStudioRoot(initialTab: .tune).environment(\.dynamicTypeSize, .accessibility1)
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-apply") {
+                    BluetoothStudioRoot(initialTab: .report)
                 } else {
                     BluetoothStudioRoot(initialTab: .measure)
                 }
@@ -107,7 +109,7 @@ private struct DesktopCompanionSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .navigationTitle("连接电脑伴侣")
+        .navigationTitle("连接电脑测量")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
@@ -244,7 +246,7 @@ private struct DesktopCompanionSheet: View {
             } else {
                 Picker("工作台", selection: $showResults) {
                     Text("测量").tag(false)
-                    Text("调音与复测").tag(true)
+                    Text("方案与复测").tag(true)
                 }
                 .pickerStyle(.segmented)
 
@@ -289,7 +291,10 @@ private struct DesktopCompanionSheet: View {
     }
 
     private var diagram: some View {
-        PositionView(point: session.position, channel: session.status?.channel ?? "", completed: session.points)
+        PositionView(point: session.position,
+                     channel: session.status?.channel ?? "",
+                     completed: session.points,
+                     mode: .stereoChannels)
     }
 
     private func command(_ key: String) -> some View {
@@ -309,29 +314,31 @@ struct PrimaryActionButtonStyle: ButtonStyle {
     var fullWidth = true
 
     func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         configuration.label
             .font(.subheadline.weight(.semibold))
             .multilineTextAlignment(.center)
-            .foregroundStyle(isEnabled ? StudioTheme.inkOnAccent : Color.secondary)
-            .padding(.vertical, 12)
-            .padding(.horizontal, 18)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 46)
+            .fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(isEnabled ? StudioTheme.inkOnAccent : StudioTheme.muted.opacity(0.55))
+            .padding(.vertical, 10)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 44)
             .background(
                 LinearGradient(
                     colors: isEnabled
-                        ? [StudioTheme.accent, Color(red: 0.16, green: 0.78, blue: 0.70)]
-                        : [Color.white.opacity(0.10), Color.white.opacity(0.08)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
+                        ? [StudioTheme.primaryStart, StudioTheme.primaryEnd]
+                        : [StudioTheme.panel, StudioTheme.panel],
+                    startPoint: .leading,
+                    endPoint: .trailing
                 ),
-                in: Capsule()
+                in: shape
             )
             .overlay(
-                Capsule()
-                    .strokeBorder(.white.opacity(isEnabled ? 0.38 : 0.08), lineWidth: 0.8)
+                shape
+                    .strokeBorder(isEnabled ? StudioTheme.accent : StudioTheme.divider, lineWidth: 1)
                     .allowsHitTesting(false)
             )
-            .contentShape(Capsule())
+            .contentShape(shape)
             .opacity(configuration.isPressed ? 0.78 : 1)
     }
 }
