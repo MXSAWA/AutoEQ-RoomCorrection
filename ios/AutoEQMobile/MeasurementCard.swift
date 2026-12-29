@@ -16,6 +16,10 @@ struct MeasurementCard: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var copied = false
+    @State private var showMeasured = true
+    @State private var showTarget = true
+    @State private var showPredicted = true
+    @State private var showVerified = true
 
     private var bands: [Double] { SpeakerProbe.bands }
     private var count: Int {
@@ -42,6 +46,15 @@ struct MeasurementCard: View {
                                    spatial: spatial,
                                    profile: profile)
     }
+    private var snapshotJSON: String? {
+        AcousticSummary.exportSnapshotJSON(report: report,
+                                           gains: effectiveGains,
+                                           preampDB: effectivePreamp,
+                                           profile: profile,
+                                           pointCount: spatial?.pointCount ?? 1,
+                                           predictedDB: effectivePredicted,
+                                           verification: verification)
+    }
 
     private func hzText(_ hz: Double) -> String {
         hz >= 1000 ? "\(Int(hz / 1000)) kHz" : "\(Int(hz)) Hz"
@@ -60,62 +73,36 @@ struct MeasurementCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .firstTextBaseline) {
-                        Label("声学测量结果", systemImage: "chart.xyaxis.line").font(.headline)
-                        Spacer()
-                        metaBadge
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("声学测量结果", systemImage: "chart.xyaxis.line").font(.headline)
-                        metaBadge
-                    }
-                }
-                Text("22 Hz–20 kHz 对数正弦扫频分析，以 500 Hz–2 kHz 均值作 0 dB 相对基准。")
-                    .font(.caption).foregroundStyle(.secondary)
+        let pts = spatial?.pointCount ?? 1
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 5) {
+                StudioCardHeader(
+                    title: "声学频响分析",
+                    systemImage: "chart.xyaxis.line",
+                    telemetry: "\(pts) 点 · \(profile.slope.shortLabel)"
+                )
+                Text("22 Hz–20 kHz 对数正弦扫频分析 · 500 Hz–2 kHz 均值作 0 dB 基准")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             chart
-                .frame(height: 174)
+                .frame(height: 186)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 12)
+                .background(StudioTheme.plotWell, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.white.opacity(0.10), lineWidth: 0.8)
+                )
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("频响图")
+                .accessibilityLabel("频响分析图")
                 .accessibilityValue(accessibilitySummary)
 
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 14) {
-                    legendItems
-                    Spacer()
-                    Text("dB").foregroundStyle(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 14) { legendItems }
-                    Text("dB").foregroundStyle(.secondary)
-                }
-            }.font(.caption)
+            layerToggleBar
 
             if let verification {
-                VStack(alignment: .leading, spacing: 4) {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .firstTextBaseline, spacing: 10) {
-                            Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
-                                .font(.title3.bold().monospacedDigit())
-                            Text(String(format: "RMS %.2f → %.2f dB", verification.beforeRMS, verification.afterRMS))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.cyan)
-                        }
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
-                                .font(.title3.bold().monospacedDigit())
-                            Text(String(format: "RMS %.2f → %.2f dB", verification.beforeRMS, verification.afterRMS))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.cyan)
-                        }
-                    }
-                    Text("初测 → 带 EQ 复测。仅统计两次共同稳定的 \(verification.included.count) 段相对目标误差，数值越小越接近目标。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
+                verificationBanner(verification)
             }
 
             bandMetricsGrid
@@ -124,29 +111,100 @@ struct MeasurementCard: View {
             if !skipped.isEmpty {
                 Label("信号不足或不稳定，以下频段保持 0 dB：\(skipped.map { hzText(bands[$0]) }.joined(separator: "、"))",
                       systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption).foregroundStyle(.orange)
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.amber)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(StudioTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
-            DisclosureGroup("查看十段明细") { grid.padding(.top, 6) }
-                .font(.subheadline)
+
+            DisclosureGroup("查看十段频响与增益明细") {
+                grid.padding(.top, 8)
+            }
+            .font(.subheadline.weight(.medium))
+            .tint(StudioTheme.accent)
         }
         .padding(16)
-        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(.white.opacity(0.08), lineWidth: 1)
-        )
+        .studioGlassCard()
         .accessibilityElement(children: .contain)
     }
 
-    private var metaBadge: some View {
-        let pts = spatial?.pointCount ?? 1
-        return Text("\(pts) 点 · \(profile.slope.shortLabel)")
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(.white.opacity(0.06), in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+    private var layerToggleBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                layerChip(title: "实测", color: StudioTheme.accent, active: $showMeasured)
+                layerChip(title: "目标", color: StudioTheme.amber, active: $showTarget)
+                layerChip(title: "预估", color: .white.opacity(0.85), active: $showPredicted)
+                if verification != nil {
+                    layerChip(title: "复测", color: StudioTheme.sky, active: $showVerified)
+                }
+            }
+        }
+    }
+
+    private func layerChip(title: String, color: Color, active: Binding<Bool>) -> some View {
+        Button {
+            active.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(active.wrappedValue ? color : Color.white.opacity(0.22))
+                    .frame(width: 7, height: 7)
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(active.wrappedValue ? Color.primary : Color.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(active.wrappedValue ? color.opacity(0.14) : Color.white.opacity(0.05), in: Capsule())
+            .overlay(
+                Capsule().strokeBorder(active.wrappedValue ? color.opacity(0.45) : .white.opacity(0.10), lineWidth: 0.7)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(active.wrappedValue ? .isSelected : [])
+    }
+
+    private func verificationBanner(_ verification: Verification) -> some View {
+        let delta = verification.beforeDB - verification.afterDB
+        let pct = verification.beforeDB > 0.1 ? Int(((delta / verification.beforeDB) * 100).rounded()) : 0
+        return VStack(alignment: .leading, spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 10) {
+                    Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
+                        .font(.title3.bold().monospacedDigit())
+                    Text(String(format: "RMS %.2f → %.2f dB", verification.beforeRMS, verification.afterRMS))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(StudioTheme.sky)
+                    Spacer()
+                    if delta >= 0.3 {
+                        Text("改善 \(max(pct, 1))%")
+                            .font(.caption2.bold().monospacedDigit())
+                            .foregroundStyle(StudioTheme.inkOnAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(StudioTheme.accent, in: Capsule())
+                    }
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
+                        .font(.title3.bold().monospacedDigit())
+                    Text(String(format: "RMS %.2f → %.2f dB", verification.beforeRMS, verification.afterRMS))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(StudioTheme.sky)
+                }
+            }
+            Text("初测 → 带 EQ 复测 · 共同稳定 \(verification.included.count) 段相对目标误差")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(StudioTheme.sky.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(StudioTheme.sky.opacity(0.28), lineWidth: 0.8)
+        )
     }
 
     private var bandMetricsGrid: some View {
@@ -157,16 +215,16 @@ struct MeasurementCard: View {
             ForEach(diagnosis.bandMetrics) { m in
                 VStack(alignment: .leading, spacing: 3) {
                     Text(m.title).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                    Text(m.range).font(.caption2.monospacedDigit()).foregroundStyle(.secondary.opacity(0.75))
+                    Text(m.range).font(.caption2.monospacedDigit()).foregroundStyle(.secondary.opacity(0.72))
                     if let orig = m.originalRMS {
                         if let ver = m.verifiedRMS {
                             Text(String(format: "%.1f→%.1f", orig, ver))
                                 .font(.caption.bold().monospacedDigit())
-                                .foregroundStyle(.cyan)
+                                .foregroundStyle(StudioTheme.sky)
                         } else if let pred = m.predictedRMS {
                             Text(String(format: "%.1f→%.1f", orig, pred))
                                 .font(.caption.bold().monospacedDigit())
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(StudioTheme.accent)
                         } else {
                             Text(String(format: "%.1f dB", orig))
                                 .font(.caption.bold().monospacedDigit())
@@ -175,16 +233,20 @@ struct MeasurementCard: View {
                         Text("—").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     }
                 }
-                .padding(8)
+                .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
+                )
                 .accessibilityElement(children: .combine)
             }
         }
     }
 
     private var diagnosisBox: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     ratingBadge
@@ -195,34 +257,38 @@ struct MeasurementCard: View {
                     Text(diagnosis.headline).font(.subheadline.weight(.medium))
                 }
             }
-            ForEach(diagnosis.tips, id: \.self) { tip in
-                Text("· \(tip)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(diagnosis.tips, id: \.self) { tip in
+                    Text("· \(tip)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             if let proposal = residualProposal, let onApplyRefinement {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     let changes = proposal.changedBands.prefix(4).map {
                         String(format: "%@ %+.1f dB", hzText($0.hz), $0.deltaDB)
                     }.joined(separator: " · ")
-                    Text(String(format: "复测残差试调建议（预估 RMS %.2f → %.2f dB）：%@",
+                    Text(String(format: "复测残差微调建议（预估 RMS %.2f → %.2f dB）：%@",
                                 proposal.currentRMS, proposal.predictedRMS, changes))
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.mint)
+                        .foregroundStyle(StudioTheme.accent)
                     Button {
                         onApplyRefinement()
                     } label: {
                         Label("应用复测残差微调", systemImage: "wand.and.stars")
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(StudioPrimaryButtonStyle())
                 }
-                .padding(10)
+                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(.mint.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .background(StudioTheme.accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(StudioTheme.accent.opacity(0.28), lineWidth: 0.8)
+                )
             }
-            AdaptiveActionRow {
+            AdaptiveActionRow(spacing: 8) {
                 Button {
                     UIPasteboard.general.string = exportString
                     copied = true
@@ -231,85 +297,166 @@ struct MeasurementCard: View {
                         copied = false
                     }
                 } label: {
-                    Label(copied ? "已复制参数" : "复制 EQ 参数",
+                    Label(copied ? "已复制参数" : "复制 EQ",
                           systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
+                .buttonStyle(StudioGlassButtonStyle(active: copied))
+
                 ShareLink(item: exportString) {
-                    Label("分享测量报告", systemImage: "square.and.arrow.up")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
+                    Label("分享报告", systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(StudioGlassButtonStyle())
+
+                if let snapshotJSON {
+                    ShareLink(item: snapshotJSON) {
+                        Label("快照 JSON", systemImage: "curlybraces")
+                    }
+                    .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.sky))
                 }
             }
-            .buttonStyle(.bordered)
             .padding(.top, 2)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
+        )
     }
 
     private var ratingBadge: some View {
         Text(diagnosis.ratingLabel)
             .font(.caption.bold())
-            .foregroundStyle(.mint)
-            .padding(.horizontal, 8)
+            .foregroundStyle(StudioTheme.accent)
+            .padding(.horizontal, 9)
             .padding(.vertical, 3)
-            .background(.mint.opacity(0.16), in: Capsule())
+            .background(StudioTheme.accent.opacity(0.16), in: Capsule())
+            .overlay(Capsule().strokeBorder(StudioTheme.accent.opacity(0.35), lineWidth: 0.7))
             .fixedSize(horizontal: true, vertical: false)
     }
 
     private var chart: some View {
         let trustedIndices = (0..<count).filter { report.trusted[$0] }
+        let verifiedIndices = (0..<count).filter { verification?.included.contains($0) == true }
         return Chart {
-            ForEach(trustedIndices, id: \.self) { i in
-                if effectivePredicted.indices.contains(i) {
+            RuleMark(y: .value("基准", 0))
+                .foregroundStyle(.white.opacity(0.22))
+                .lineStyle(StrokeStyle(lineWidth: 0.9, dash: [4, 4]))
+
+            if showMeasured {
+                ForEach(trustedIndices, id: \.self) { i in
+                    AreaMark(
+                        x: .value("频率", log2(bands[i])),
+                        yStart: .value("基准", 0.0),
+                        yEnd: .value("实测", report.relativeDB[i]),
+                        series: .value("系列", "实测面")
+                    )
+                    .interpolationMethod(.catmullRom)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [StudioTheme.accent.opacity(0.24), StudioTheme.accent.opacity(0.03)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                ForEach(trustedIndices, id: \.self) { i in
                     LineMark(
                         x: .value("频率", log2(bands[i])),
-                        y: .value("预估", effectivePredicted[i]),
-                        series: .value("系列", "预估")
+                        y: .value("实测", report.relativeDB[i]),
+                        series: .value("系列", "实测线")
                     )
-                    .foregroundStyle(.white.opacity(0.5))
-                    .lineStyle(StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
+                    .interpolationMethod(.catmullRom)
+                    .foregroundStyle(StudioTheme.accent)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
                 }
             }
-            ForEach(0..<count, id: \.self) { i in
-                let x = log2(bands[i])
-                PointMark(x: .value("频率", x), y: .value("目标", report.targetDB[i]))
-                    .foregroundStyle(.orange).symbol(.diamond).symbolSize(28)
-                if report.trusted[i] {
-                    PointMark(x: .value("频率", x), y: .value("实测", report.relativeDB[i]))
-                        .foregroundStyle(Color.mint).symbolSize(55)
-                }
-                if let verification, verification.included.contains(i) {
-                    PointMark(x: .value("频率", x), y: .value("复测", verification.measured.report.relativeDB[i]))
-                        .foregroundStyle(.cyan).symbol(.square).symbolSize(22)
+
+            if showTarget {
+                ForEach(0..<count, id: \.self) { i in
+                    LineMark(
+                        x: .value("频率", log2(bands[i])),
+                        y: .value("目标", report.targetDB[i]),
+                        series: .value("系列", "目标线")
+                    )
+                    .foregroundStyle(StudioTheme.amber.opacity(0.85))
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [5, 3]))
                 }
             }
-            RuleMark(y: .value("基准", 0)).foregroundStyle(.secondary.opacity(0.4))
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
-        }
-        .chartXScale(domain: log2(31.0) - 0.3 ... log2(16000.0) + 0.3)
-        .chartXAxis {
-            AxisMarks(values: [31.0, 125, 500, 2000, 8000, 16000].map { log2($0) }) { v in
-                AxisGridLine()
-                AxisValueLabel {
-                    if let x = v.as(Double.self) {
-                        let hz = Int(pow(2.0, x).rounded())
-                        Text(hz >= 1000 ? "\(hz / 1000)k" : "\(hz)").font(.caption2)
+
+            if showPredicted {
+                ForEach(trustedIndices, id: \.self) { i in
+                    if effectivePredicted.indices.contains(i) {
+                        LineMark(
+                            x: .value("频率", log2(bands[i])),
+                            y: .value("预估", effectivePredicted[i]),
+                            series: .value("系列", "预估线")
+                        )
+                        .interpolationMethod(.catmullRom)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
                     }
                 }
             }
-        }
-    }
 
-    @ViewBuilder private var legendItems: some View {
-        Label("实测", systemImage: "circle.fill").foregroundStyle(.mint)
-        Label("目标", systemImage: "diamond.fill").foregroundStyle(.orange)
-        Label("预估", systemImage: "line.diagonal").foregroundStyle(.white.opacity(0.65))
-        if verification != nil {
-            Label("复测", systemImage: "square.fill").foregroundStyle(.cyan)
+            if showVerified, let verification {
+                ForEach(verifiedIndices, id: \.self) { i in
+                    LineMark(
+                        x: .value("频率", log2(bands[i])),
+                        y: .value("复测", verification.measured.report.relativeDB[i]),
+                        series: .value("系列", "复测线")
+                    )
+                    .interpolationMethod(.catmullRom)
+                    .foregroundStyle(StudioTheme.sky)
+                    .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                }
+            }
+
+            ForEach(0..<count, id: \.self) { i in
+                let x = log2(bands[i])
+                if showTarget {
+                    PointMark(x: .value("频率", x), y: .value("目标", report.targetDB[i]))
+                        .foregroundStyle(StudioTheme.amber)
+                        .symbol(.diamond)
+                        .symbolSize(40)
+                }
+                if showMeasured && report.trusted[i] {
+                    PointMark(x: .value("频率", x), y: .value("实测", report.relativeDB[i]))
+                        .foregroundStyle(StudioTheme.accent)
+                        .symbolSize(58)
+                }
+                if showVerified, let verification, verification.included.contains(i) {
+                    PointMark(x: .value("频率", x), y: .value("复测", verification.measured.report.relativeDB[i]))
+                        .foregroundStyle(StudioTheme.sky)
+                        .symbol(.square)
+                        .symbolSize(26)
+                }
+            }
+        }
+        .chartXScale(domain: log2(31.0) - 0.35 ... log2(16000.0) + 0.35)
+        .chartYAxis {
+            AxisMarks(position: .trailing) { _ in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                    .foregroundStyle(.white.opacity(0.10))
+                AxisValueLabel()
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .chartXAxis {
+            AxisMarks(values: [31.0, 125, 500, 2000, 8000, 16000].map { log2($0) }) { v in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                    .foregroundStyle(.white.opacity(0.10))
+                AxisValueLabel {
+                    if let x = v.as(Double.self) {
+                        let hz = Int(pow(2.0, x).rounded())
+                        Text(hz >= 1000 ? "\(hz / 1000)k" : "\(hz)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
         }
     }
 
@@ -331,7 +478,7 @@ struct MeasurementCard: View {
                 Text("预估")
                 Text("增益")
             }.font(.caption.bold()).foregroundStyle(.secondary)
-            Divider()
+            Divider().overlay(.white.opacity(0.12))
             ForEach(0..<count, id: \.self) { i in
                 let trusted = report.trusted[i]
                 let protected = spatial?.nullProtected.indices.contains(i) == true && spatial?.nullProtected[i] == true
@@ -342,7 +489,7 @@ struct MeasurementCard: View {
                     Text(trusted && effectivePredicted.indices.contains(i) ? db(effectivePredicted[i]) : "—")
                         .foregroundStyle(.secondary)
                     Text(trusted ? (protected ? "\(db(Double(effectiveGains[i])))*" : db(Double(effectiveGains[i]))) : "跳过")
-                        .foregroundStyle(trusted ? Color.mint : Color.orange)
+                        .foregroundStyle(trusted ? StudioTheme.accent : StudioTheme.amber)
                 }
                 .font(.caption.monospacedDigit())
                 .accessibilityElement(children: .combine)

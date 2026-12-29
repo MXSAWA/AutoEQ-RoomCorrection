@@ -3,7 +3,7 @@ import Foundation
 
 /// SpeakerProbe：iPhone 蓝牙音箱声学扫频测量，离线分析得到 10 段参量 EQ 增益（dB）。
 /// 扫频信号与桌面端 room_eq/dsp.py 采用同一 Farina 对数正弦扫频公式（22 Hz–20 kHz，4 秒），
-/// 配合三段中频匹配滤波对齐（自动吸收蓝牙 A2DP 延迟与低频底噪）及 Tukey 窗带内功率积分（免疫蓝牙时钟频偏和谐波失真）。
+/// 配合三段中频匹配滤波对齐（自动吸收蓝牙 A2DP 延迟与低频底噪）及 Hann 窗 1/4 倍频程带内功率积分（免疫蓝牙时钟频偏和谐波失真）。
 /// 使用流程：先开始录音，至少 0.6 秒后再播放 `stimulus(rate:)`；播放结束后继续录音至少 0.8 秒。
 /// 然后在后台调用 `analyzeInBackground`，或在非主线程直接调用 `analyze` / `report`。
 enum SpeakerProbe {
@@ -126,11 +126,11 @@ enum SpeakerProbe {
             }
         }
 
-        // 3. 沿扫频轨迹逐段做平顶 Tukey 窗 FFT 带内功率积分：
-        //    每段积分 [fc / 2^(1/4), fc * 2^(1/4)]，天然排除 2/3 次谐波并免疫蓝牙时钟微偏，
+        // 3. 沿扫频轨迹逐段做 Hann 窗 FFT 1/4 倍频程带内功率积分：
+        //    每段积分 [fc / 2^(1/8), fc * 2^(1/8)]，强旁瓣抑制（-31.5 dB）天然排除 2/3 次谐波并免疫蓝牙时钟微偏，
         //    同时扣除 0.10–0.75 s 静音基线的同频带底噪功率。
         let nfft = 16_384
-        let win = tukeyWindow(nfft, alpha: 0.25)
+        let win = hann(nfft)
         guard let fftSetup = vDSP_create_fftsetupD(vDSP_Length(14), FFTRadix(kFFTRadix2)) else {
             throw ProbeError.insufficientData
         }
@@ -394,9 +394,9 @@ enum SpeakerProbe {
             }
         }
         let df = fs / Double(nfft)
-        let quarterOct = pow(2.0, 0.25)
-        let lo = max(1, Int(ceil((fc / quarterOct) / df)))
-        let hi = min(half - 1, Int(floor((fc * quarterOct) / df)))
+        let eighthOct = pow(2.0, 0.125)
+        let lo = max(1, Int(ceil((fc / eighthOct) / df)))
+        let hi = min(half - 1, Int(floor((fc * eighthOct) / df)))
         guard hi >= lo else { return 0 }
         var sum = 0.0
         for k in lo...hi {
@@ -409,19 +409,6 @@ enum SpeakerProbe {
         var p = 1
         while p < n { p <<= 1 }
         return p
-    }
-
-    private static func tukeyWindow(_ n: Int, alpha: Double) -> [Double] {
-        var w = [Double](repeating: 1.0, count: n)
-        let edge = Int((alpha * Double(n - 1) / 2.0).rounded())
-        if edge > 0 {
-            for k in 0..<edge {
-                let taper = 0.5 * (1.0 - cos(.pi * Double(k) / Double(edge)))
-                w[k] = taper
-                w[n - 1 - k] = taper
-            }
-        }
-        return w
     }
 
     /// 二阶 250 Hz 巴特沃斯高通滤波器（仅用于中段连续性检测，不改变原始测量样本）。

@@ -1,21 +1,47 @@
 import SwiftUI
 import AVKit
+import Charts
 import UIKit
 import UniformTypeIdentifiers
 
 struct PlayerView: View {
-    private enum Stage: String, CaseIterable, Identifiable {
+    enum Tab: String, CaseIterable, Identifiable {
         case measure
         case tune
         case listen
+        case report
 
         var id: String { rawValue }
 
         var title: String {
             switch self {
-            case .measure: "测量与报告"
-            case .tune: "目标与均衡"
-            case .listen: "监听与盲听"
+            case .measure: "测量"
+            case .tune: "调音"
+            case .listen: "试听"
+            case .report: "报告"
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .measure: "dot.radiowaves.left.and.right"
+            case .tune: "slider.horizontal.3"
+            case .listen: "headphones"
+            case .report: "chart.xyaxis.line"
+            }
+        }
+    }
+
+    private enum BlindMode: String, CaseIterable, Identifiable {
+        case abComparison
+        case tonePreference
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .abComparison: "原声 vs 校正（3 轮）"
+            case .tonePreference: "个人偏好（6 轮）"
             }
         }
     }
@@ -27,49 +53,87 @@ struct PlayerView: View {
         let pointLabel: String
     }
 
+    private struct CurvePoint: Identifiable {
+        let id: Int
+        let logHz: Double
+        let db: Double
+    }
+
+    let onOpenCompanion: (() -> Void)?
+
     @StateObject private var player = LocalPlayer()
     @StateObject private var calibration = SpeakerCalibration()
+    @StateObject private var ambientMeter = AmbientMeter()
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    @State private var stage: Stage = .measure
+    @State private var tab: Tab
     @State private var importing = false
     @State private var presets = false
     @State private var pendingMeasure: PendingMeasurement?
     @State private var confirmReset = false
     @State private var confirmRefinement = false
     @State private var copiedEQ = false
+    @State private var blindMode: BlindMode = .abComparison
     @State private var blindCompareMode: EQPlan.AuditionMode = .full
+
+    init(initialTab: Tab = .measure, onOpenCompanion: (() -> Void)? = nil) {
+        self.onOpenCompanion = onOpenCompanion
+        _tab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.04, green: 0.12, blue: 0.21),
-                                    Color(red: 0.02, green: 0.05, blue: 0.10)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            StudioCanvas()
             ScrollView {
                 VStack(spacing: 14) {
-                    outputBar
-                    stagePicker
-                    switch stage {
+                    compactOutputDock
+                    switch tab {
                     case .measure:
-                        measurementStage
+                        measureTab
                     case .tune:
-                        tuningStage
+                        tuneTab
                     case .listen:
-                        listeningStage
+                        listenTab
+                    case .report:
+                        reportTab
                     }
-                    Text("EQ 仅作用于本页参考信号与导入的本地音频。原声、仅低频与完整方案共用相同前级衰减余量，不修改原文件或其他 App 输出。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Text("EQ 仅作用于本应用内参考信号与本地音频监听，不修改原文件或其他 App 输出；原声、仅低频与完整模式共用相同前级余量。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }.padding()
+                        .padding(.horizontal, 4)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
             }
         }
-        .navigationTitle("蓝牙音箱工作台")
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            floatingTabBar
+        }
+        .navigationTitle("AutoEQ")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("预设") { presets = true }
-                    .disabled(calibration.busy || player.blindTest != nil)
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    presets = true
+                } label: {
+                    Image(systemName: "bookmark.fill")
+                }
+                .disabled(calibration.busy || player.isBlindSessionActive)
+                .accessibilityLabel("预设库")
+
+                if let onOpenCompanion {
+                    Button {
+                        ambientMeter.stop()
+                        onOpenCompanion()
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                    }
+                    .disabled(calibration.busy || player.isBlindSessionActive)
+                    .accessibilityLabel("连接电脑伴侣")
+                }
             }
         }
         .sheet(isPresented: $presets) { PresetView(player: player) }
@@ -80,7 +144,7 @@ struct PlayerView: View {
             get: { pendingMeasure != nil }, set: { if !$0 { pendingMeasure = nil } }
         ), presenting: pendingMeasure) { req in
             Button("取消", role: .cancel) {}
-            Button("播放测试信号") { executeMeasure(req) }
+            Button("播放扫频信号") { executeMeasure(req) }
         } message: { req in
             Text(measureAlertMessage(for: req))
         }
@@ -95,119 +159,246 @@ struct PlayerView: View {
             Button("取消", role: .cancel) {}
         } message: {
             if let proposal = player.residualProposal {
-                Text(String(format: "基于共同稳定频段的复测残差保守微调（步长 ≤ ±1.5 dB，预估 RMS %.2f → %.2f dB）。应用后可再次带 EQ 复测确认。",
+                Text(String(format: "基于共同稳定频段的复测残差保守微调（单步 ≤ ±1.5 dB，预估 RMS %.2f → %.2f dB）。应用后可再次带 EQ 复测确认。",
                             proposal.currentRMS, proposal.predictedRMS))
             } else {
                 Text("当前暂无可应用的残差微调建议。")
             }
         }
         .onAppear { player.prepare() }
+        .onChange(of: tab) { _, next in
+            if next != .measure { ambientMeter.stop() }
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
                 pendingMeasure = nil
+                ambientMeter.stop()
                 calibration.cancel()
-                player.cancelBlindTest(silent: true)
+                player.cancelAllBlindSessions(silent: true)
                 player.stop()
             } else if phase == .active && !calibration.busy {
                 player.prepare()
             }
         }
-        .onDisappear { calibration.cancel(); player.close() }
+        .onDisappear {
+            ambientMeter.stop()
+            calibration.cancel()
+            player.close()
+        }
     }
 
-    // MARK: - Top Header & Stage Switcher
+    // MARK: - Top Compact Output Dock & Floating Liquid Glass Tab Bar
 
-    private var outputBar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) {
-                        Text("当前输出").font(.caption).foregroundStyle(.secondary)
-                        outputStatusBadge
-                    }
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("当前输出").font(.caption).foregroundStyle(.secondary)
-                        outputStatusBadge
-                    }
+    private var compactOutputDock: some View {
+        let isBT = player.output?.isBluetooth == true
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill((isBT ? StudioTheme.accent : StudioTheme.amber).opacity(0.18))
+                    .frame(width: 34, height: 34)
+                Image(systemName: isBT ? "hifispeaker.2.fill" : "airplayaudio")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isBT ? StudioTheme.accent : StudioTheme.amber)
+            }
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(player.output?.name ?? "未选择蓝牙音箱")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    Text(isBT ? "A2DP" : "待连接")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(isBT ? StudioTheme.inkOnAccent : StudioTheme.amber)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(isBT ? StudioTheme.accent : StudioTheme.amber.opacity(0.18), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                Label(player.output?.name ?? "请选择输出设备", systemImage: "hifispeaker.2.fill")
-                    .font(.headline)
+                Text(isBT ? "22 Hz–20 kHz 对数扫频 · 十段参量 EQ 就绪" : "轻点右侧输出图标选择蓝牙音箱")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
             }
-            Spacer()
-            OutputPicker().frame(width: 44, height: 44)
-                .disabled(calibration.busy || player.blindTest != nil)
+
+            Spacer(minLength: 4)
+
+            OutputPicker()
+                .frame(width: 40, height: 40)
+                .disabled(calibration.busy || player.isBlindSessionActive)
                 .accessibilityLabel("选择音频输出")
         }
-        .panel()
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .studioGlassCard(cornerRadius: 20, interactive: true)
     }
 
-    private var outputStatusBadge: some View {
-        Text(player.output?.isBluetooth == true ? "蓝牙 A2DP" : "待选蓝牙音箱")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(player.output?.isBluetooth == true ? Color.mint : Color.secondary)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background((player.output?.isBluetooth == true ? Color.mint : Color.white).opacity(0.12),
-                        in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+    @ViewBuilder
+    private var floatingTabBar: some View {
+        let locked = calibration.busy || player.isBlindSessionActive
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: 8) {
+                tabBarContent
+                    .padding(6)
+                    .glassEffect(.regular.tint(StudioTheme.glassTint), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.8)
+                    )
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+            .disabled(locked)
+            .opacity(locked ? 0.55 : 1)
+        } else {
+            tabBarContent
+                .padding(6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .background(StudioTheme.glassTint, in: Capsule())
+                .overlay(
+                    Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.9)
+                )
+                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+                .disabled(locked)
+                .opacity(locked ? 0.55 : 1)
+        }
     }
 
-    private var stagePicker: some View {
-        Picker("工作台阶段", selection: $stage) {
-            ForEach(Stage.allCases) { item in
-                Text(item.title).tag(item)
+    private var tabBarContent: some View {
+        HStack(spacing: 4) {
+            ForEach(Tab.allCases) { item in
+                let selected = tab == item
+                Button {
+                    tab = item
+                } label: {
+                    VStack(spacing: 3) {
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: item.symbol)
+                                .font(.system(size: 16, weight: selected ? .semibold : .medium))
+                            if item == .report && player.report != nil && !selected {
+                                Circle()
+                                    .fill(StudioTheme.accent)
+                                    .frame(width: 6, height: 6)
+                                    .offset(x: 4, y: -2)
+                            }
+                        }
+                        Text(item.title)
+                            .font(.caption2.weight(selected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .foregroundStyle(selected ? StudioTheme.inkOnAccent : Color.white.opacity(0.76))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(
+                        Group {
+                            if selected {
+                                LinearGradient(
+                                    colors: [StudioTheme.accent, Color(red: 0.16, green: 0.78, blue: 0.70)],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            } else {
+                                Color.clear
+                            }
+                        },
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule().strokeBorder(selected ? .white.opacity(0.35) : .clear, lineWidth: 0.7)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .pickerStyle(.segmented)
-        .disabled(calibration.busy || player.blindTest != nil)
     }
 
-    // MARK: - Stage 1: Measurement & Acoustic Report
+    // MARK: - Tab 1: Measure (Studio Workflow Hero + Spatial Capture + Ambient Noise Check)
 
-    private var measurementStage: some View {
-        VStack(spacing: 14) {
+    private var workflowHeroInfo: (step: String, headline: String, detail: String) {
+        if player.verification != nil {
+            return ("校准闭环完成", "带 EQ 复测已通过", "可在「报告」查看残差微调建议，或进入「试听」做双盲验证。")
+        }
+        if player.report != nil {
+            return ("步骤 2 / 4 · 空间优化", "已获取 \(player.takes.count) 点空间响应",
+                    player.takes.count < 3
+                        ? "建议补测左右听音位以抑制局部抵消，或直接前往「调音」与「复测」。"
+                        : "三点空间平均已完成，可在主听音位执行带 EQ 复测。")
+        }
+        if player.output?.isBluetooth == true {
+            return ("步骤 1 / 4 · 主位扫频", "蓝牙音箱已就绪", "将 iPhone 置于主听音位耳朵高度，音量 50%–70%，开始 4 秒对数扫频。")
+        }
+        return ("蓝牙音箱声学工作台", "对标桌面端全流程校准", "连接外放蓝牙音箱后可进行 1–3 点对数扫频、目标曲线调节、双盲试听与带 EQ 复测。")
+    }
+
+    private var measureTab: some View {
+        let hero = workflowHeroInfo
+        return VStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                StudioCardHeader(
+                    title: hero.headline,
+                    systemImage: "waveform.path.ecg.rectangle",
+                    telemetry: hero.step
+                )
+                Text(hero.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(16)
+            .studioGlassCard()
+
             spatialMeasurementCard
+            ambientNoiseCard
+
             if let report = player.report {
-                MeasurementCard(report: report,
-                                verification: player.verification,
-                                speakerName: player.output?.name,
-                                preampDB: player.preampDB,
-                                predictedDB: player.predictedRelativeDB,
-                                spatial: player.spatial,
-                                profile: player.targetProfile,
-                                currentGains: player.gains,
-                                residualProposal: player.residualProposal,
-                                onApplyRefinement: { confirmRefinement = true })
+                let summary = AcousticSummary(report: report,
+                                              verification: player.verification,
+                                              predictedDB: player.predictedRelativeDB,
+                                              spatial: player.spatial)
+                VStack(alignment: .leading, spacing: 10) {
+                    StudioCardHeader(
+                        title: "最新声学结论",
+                        systemImage: "sparkles",
+                        telemetry: summary.ratingLabel
+                    )
+                    Text(summary.headline)
+                        .font(.subheadline.weight(.medium))
+                    AdaptiveActionRow(spacing: 8) {
+                        Button {
+                            tab = .tune
+                        } label: {
+                            Label("进入目标与均衡", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle(active: true))
+
+                        Button {
+                            tab = .report
+                        } label: {
+                            Label("查看完整报告", systemImage: "chart.xyaxis.line")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.sky))
+                    }
+                }
+                .padding(16)
+                .studioGlassCard()
             }
         }
     }
 
-    private var nextSpotIndex: Int {
-        min(player.takes.count, 2)
-    }
-
-    private var nextExtraPointLabel: String {
-        player.takes.count == 1 ? "左侧位" : "右侧位"
-    }
+    private var nextSpotIndex: Int { min(player.takes.count, 2) }
+    private var nextExtraPointLabel: String { player.takes.count == 1 ? "左侧位" : "右侧位" }
 
     private var spatialMeasurementCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    Label("空间测点采集", systemImage: "dot.radiowaves.left.and.right").font(.headline)
-                    Spacer()
-                    Text("\(player.takes.count) / 3 点")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.mint)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("空间测点采集", systemImage: "dot.radiowaves.left.and.right").font(.headline)
-                    Text("\(player.takes.count) / 3 点")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.mint)
-                }
-            }
+            StudioCardHeader(
+                title: "1–3 点空间测点采集",
+                systemImage: "dot.radiowaves.left.and.right",
+                telemetry: "\(player.takes.count) / 3 点"
+            )
 
             PositionView(point: nextSpotIndex, channel: "", completed: player.takes.count)
                 .accessibilityElement(children: .ignore)
@@ -215,218 +406,515 @@ struct PlayerView: View {
                 .accessibilityValue("已完成 \(player.takes.count) 个测点，共 3 个可选测点")
 
             if !calibration.message.isEmpty {
-                Text(calibration.message).font(.callout).foregroundStyle(.orange)
-                if !calibration.busy { PermissionShortcut() }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(calibration.message)
+                        .font(.callout)
+                        .foregroundStyle(StudioTheme.amber)
+                    if !calibration.busy { PermissionShortcut() }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(StudioTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             if calibration.busy {
-                ProgressView("正在播放 22 Hz–20 kHz 对数扫频并分析…").tint(.mint)
+                HStack(spacing: 10) {
+                    ProgressView().tint(StudioTheme.accent)
+                    Text("正在播放 22 Hz–20 kHz 对数扫频并分析…")
+                        .font(.subheadline)
+                }
+                .padding(.vertical, 4)
                 Button(role: .destructive) { calibration.cancel() } label: {
-                    Text("立即中止测量")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                }.buttonStyle(.bordered)
+                    Label("立即中止测量", systemImage: "xmark.circle")
+                }
+                .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.amber))
             } else if player.output?.isBluetooth == true {
                 if let main = player.measurement {
-                    Text("基准条件：音量 \(Int((main.systemVolume * 100).rounded()))% · \(main.rate) Hz · 目标 \(player.targetProfile.summaryLabel)")
-                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    if player.takes.count < 3 {
-                        Text(player.takes.count == 1
-                             ? "可选多点平均：面向音箱向左平移 15–20 cm 补测左侧位，有助于识别位置相关低频抵消。"
-                             : "可选多点平均：回到中心后再向右平移 15–20 cm 补测右侧位，完成三点空间平均。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    } else {
-                        Text("已完成三点空间平均与局部抵消保护。保持主听音位与基准音量，可进行带 EQ 复测。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                    Button("带当前 EQ 复测") {
+                    Text("基准条件：音量 \(Int((main.systemVolume * 100).rounded()))% · \(main.rate) Hz · \(player.targetProfile.summaryLabel)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Text(player.takes.count < 3
+                         ? (player.takes.count == 1
+                            ? "可选多点平均：面向音箱向左平移 15–20 cm 补测左侧位，可识别并保护局部低频抵消。"
+                            : "可选多点平均：回到中心后再向右平移 15–20 cm 补测右侧位，完成三点功率域平均。")
+                         : "已完成三点空间平均与局部抵消保护。保持主听音位与基准音量，可进行带 EQ 复测。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button {
                         requestMeasure(role: .verify, label: "主听音位")
+                    } label: {
+                        Label("带当前 EQ 复测", systemImage: "checkmark.seal.fill")
                     }
-                    .buttonStyle(PrimaryActionButtonStyle())
+                    .buttonStyle(StudioPrimaryButtonStyle())
                     .disabled(!player.enabled)
 
-                    AdaptiveActionRow {
+                    AdaptiveActionRow(spacing: 8) {
                         if player.takes.count < 3 {
                             Button {
                                 requestMeasure(role: .extraPoint, label: nextExtraPointLabel)
                             } label: {
-                                Text("补测\(nextExtraPointLabel)")
-                                    .multilineTextAlignment(.center)
-                                    .frame(maxWidth: .infinity, minHeight: 36)
+                                Label("补测\(nextExtraPointLabel)", systemImage: "plus.viewfinder")
                             }
+                            .buttonStyle(StudioGlassButtonStyle(active: true))
                         }
                         Button {
                             requestMeasure(role: .main, label: "主听音位")
                         } label: {
-                            Text("重测主听音位")
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity, minHeight: 36)
+                            Label("重测主听音位", systemImage: "arrow.counterclockwise")
                         }
-                    }.buttonStyle(.bordered)
-                } else {
-                    Text("将 iPhone 置于主听音位耳朵高度，保持底部麦克风无遮挡。蓝牙耳机也可能呈现为 A2DP，请确认当前为外放音箱。")
-                        .font(.footnote).foregroundStyle(.secondary)
-                    Button("测量主听音位") {
-                        requestMeasure(role: .main, label: "主听音位")
+                        .buttonStyle(StudioGlassButtonStyle())
                     }
-                    .buttonStyle(PrimaryActionButtonStyle())
+                } else {
+                    Text("保持底部麦克风无遮挡，距音箱约 0.5–1 米，建议音量 50%–70%。蓝牙耳机也可能显示为 A2DP，请确认当前为外放音箱。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        requestMeasure(role: .main, label: "主听音位")
+                    } label: {
+                        Label("开始测量主听音位", systemImage: "waveform.badge.mic")
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
                 }
             } else {
-                Text("通过右上角音频输出按钮选择蓝牙音箱（A2DP）即可开始 1–3 点声学测量。未连接蓝牙音箱时，可直接前往监听台或手动配置十段参量均衡。")
-                    .font(.footnote).foregroundStyle(.secondary)
-                AdaptiveActionRow {
-                    Button { stage = .listen } label: {
-                        Label("参考信号监听", systemImage: "headphones")
-                            .foregroundStyle(Color(red: 0.02, green: 0.07, blue: 0.12))
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Button { stage = .tune } label: {
-                        Label("目标与均衡", systemImage: "slider.horizontal.3")
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                    }
-                    .buttonStyle(.bordered)
+                Text("通过顶部输出按钮连接蓝牙音箱（A2DP）即可开启 22 Hz–20 kHz 对数扫频校准。未连接时也可先预演目标曲线、十段均衡与内置参考监听。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    tab = .tune
+                } label: {
+                    Label("进入目标曲线与十段均衡", systemImage: "slider.horizontal.3")
                 }
+                .buttonStyle(StudioPrimaryButtonStyle())
+
+                Button {
+                    tab = .listen
+                } label: {
+                    Label("前往参考信号监听与盲听", systemImage: "headphones")
+                }
+                .buttonStyle(StudioGlassButtonStyle())
             }
         }
-        .panel()
+        .padding(16)
+        .studioGlassCard()
     }
 
-    // MARK: - Stage 2: Target Curve & 10-Band Equalizer
+    private var ambientNoiseCard: some View {
+        let normalized = ambientMeter.active ? max(0.0, min(1.0, (ambientMeter.levelDB + 80.0) / 80.0)) : 0.0
+        let barColor: Color = ambientMeter.isLoud ? StudioTheme.amber : StudioTheme.accent
+        return VStack(alignment: .leading, spacing: 10) {
+            StudioCardHeader(
+                title: "环境底噪预检",
+                systemImage: "mic.fill",
+                telemetry: ambientMeter.active ? "\(Int(ambientMeter.levelDB.rounded())) dBFS" : "待检测",
+                telemetryColor: ambientMeter.active ? barColor : .secondary
+            )
 
-    private var tuningStage: some View {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.black.opacity(0.28))
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [StudioTheme.accent, ambientMeter.isLoud ? StudioTheme.amber : StudioTheme.sky],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .frame(width: max(ambientMeter.active ? 8 : 0, geo.size.width * normalized))
+                }
+            }
+            .frame(height: 8)
+            .overlay(Capsule().strokeBorder(.white.opacity(0.10), lineWidth: 0.7))
+
+            HStack {
+                Text("-80 dBFS")
+                Spacer()
+                Text("-46 理想")
+                Spacer()
+                Text("-30 警戒")
+                Spacer()
+                Text("0")
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary.opacity(0.8))
+
+            Text(ambientMeter.status.isEmpty ? ambientMeter.qualityLabel : ambientMeter.status)
+                .font(.caption)
+                .foregroundStyle(ambientMeter.status.isEmpty ? .secondary : StudioTheme.amber)
+
+            Button {
+                ambientMeter.toggle()
+            } label: {
+                Label(ambientMeter.active ? "停止底噪监测" : "检查当前环境底噪",
+                      systemImage: ambientMeter.active ? "stop.circle" : "waveform.and.mic")
+            }
+            .buttonStyle(StudioGlassButtonStyle(tint: barColor, active: ambientMeter.active))
+            .disabled(calibration.busy)
+        }
+        .padding(16)
+        .studioGlassCard()
+    }
+
+    // MARK: - Tab 2: Tune (Live Interactive Response Chart + Target Profile + 10-Band EQ)
+
+    private var tuneTab: some View {
         VStack(spacing: 14) {
+            liveCurvePreviewCard
             targetCurveCard
             equalizerCard
         }
     }
 
-    private var targetCurveCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    Label("室内目标曲线", systemImage: "waveform.path.ecg").font(.headline)
-                    Spacer()
-                    Text(player.targetProfile.summaryLabel)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.mint)
+    private var liveEQTransferPoints: [CurvePoint] {
+        let plan = player.activePlan
+        let mode = player.auditionMode
+        let samples = 48
+        let lo = log2(31.0), hi = log2(16_000.0)
+        return (0...samples).map { idx in
+            let frac = Double(idx) / Double(samples)
+            let logHz = lo + (hi - lo) * frac
+            let hz = pow(2.0, logHz)
+            return CurvePoint(id: idx, logHz: logHz, db: plan.responseDB(at: hz, mode: mode))
+        }
+    }
+
+    private var liveCurvePreviewCard: some View {
+        let bands = SpeakerProbe.bands
+        let targetVals = player.report?.targetDB ?? player.targetProfile.targetDB(for: bands)
+        let measured = player.report
+        let predicted = player.predictedRelativeDB
+        let transfer = liveEQTransferPoints
+        let yDomain: ClosedRange<Double> = {
+            guard let measured else { return -7.0 ... 7.0 }
+            var vals = targetVals
+            for i in bands.indices where measured.trusted.indices.contains(i) && measured.trusted[i] {
+                vals.append(measured.relativeDB[i])
+                if let predicted, predicted.indices.contains(i) { vals.append(predicted[i]) }
+            }
+            let lo = min(-6.0, floor((vals.min() ?? -6.0) - 2.0))
+            let hi = max(6.0, ceil((vals.max() ?? 6.0) + 2.0))
+            return lo ... hi
+        }()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            StudioCardHeader(
+                title: measured != nil ? "实时频响与预估曲线" : "目标曲线与 EQ 传递响应",
+                systemImage: "waveform.path.ecg",
+                telemetry: player.auditionMode.shortLabel
+            )
+
+            Chart {
+                RuleMark(y: .value("0 dB", 0))
+                    .foregroundStyle(.white.opacity(0.20))
+                    .lineStyle(StrokeStyle(lineWidth: 0.9, dash: [4, 4]))
+
+                ForEach(bands.indices, id: \.self) { i in
+                    LineMark(
+                        x: .value("频率", log2(bands[i])),
+                        y: .value("目标", targetVals[i]),
+                        series: .value("系列", "目标")
+                    )
+                    .foregroundStyle(StudioTheme.amber.opacity(0.90))
+                    .lineStyle(StrokeStyle(lineWidth: 1.6, dash: [5, 3]))
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("室内目标曲线", systemImage: "waveform.path.ecg").font(.headline)
-                    Text(player.targetProfile.summaryLabel)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.mint)
+
+                if let measured {
+                    let trusted = bands.indices.filter { measured.trusted.indices.contains($0) && measured.trusted[$0] }
+                    ForEach(trusted, id: \.self) { i in
+                        LineMark(
+                            x: .value("频率", log2(bands[i])),
+                            y: .value("实测", measured.relativeDB[i]),
+                            series: .value("系列", "实测")
+                        )
+                        .interpolationMethod(.catmullRom)
+                        .foregroundStyle(StudioTheme.accent.opacity(0.55))
+                        .lineStyle(StrokeStyle(lineWidth: 1.5))
+                    }
+                    if let predicted {
+                        ForEach(trusted, id: \.self) { i in
+                            AreaMark(
+                                x: .value("频率", log2(bands[i])),
+                                yStart: .value("基准", 0.0),
+                                yEnd: .value("预估", predicted[i]),
+                                series: .value("系列", "预估面")
+                            )
+                            .interpolationMethod(.catmullRom)
+                            .foregroundStyle(
+                                LinearGradient(
+                                    colors: [StudioTheme.accent.opacity(0.24), StudioTheme.accent.opacity(0.03)],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                        }
+                        ForEach(trusted, id: \.self) { i in
+                            LineMark(
+                                x: .value("频率", log2(bands[i])),
+                                y: .value("预估", predicted[i]),
+                                series: .value("系列", "预估线")
+                            )
+                            .interpolationMethod(.catmullRom)
+                            .foregroundStyle(StudioTheme.accent)
+                            .lineStyle(StrokeStyle(lineWidth: 2.2))
+                        }
+                    }
+                } else {
+                    ForEach(transfer) { pt in
+                        AreaMark(
+                            x: .value("频率", pt.logHz),
+                            yStart: .value("基准", 0.0),
+                            yEnd: .value("EQ", pt.db),
+                            series: .value("系列", "EQ面")
+                        )
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [StudioTheme.accent.opacity(0.24), StudioTheme.accent.opacity(0.03)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    }
+                    ForEach(transfer) { pt in
+                        LineMark(
+                            x: .value("频率", pt.logHz),
+                            y: .value("EQ", pt.db),
+                            series: .value("系列", "EQ线")
+                        )
+                        .foregroundStyle(StudioTheme.accent)
+                        .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                    }
                 }
             }
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("稳态倾斜斜率（1 kHz 锚点）").font(.caption).foregroundStyle(.secondary)
-                Picker("稳态倾斜斜率", selection: Binding(
-                    get: { player.targetProfile.slope },
-                    set: {
-                        var next = player.targetProfile
-                        next.slope = $0
-                        player.updateTargetProfile(next)
-                    }
-                )) {
-                    ForEach(TargetProfile.Slope.allCases) { s in
-                        Text(s.shortLabel).tag(s)
+            .chartXScale(domain: log2(31.0) - 0.3 ... log2(16_000.0) + 0.3)
+            .chartYScale(domain: yDomain)
+            .chartYAxis {
+                AxisMarks(position: .trailing) { _ in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(.white.opacity(0.10))
+                    AxisValueLabel()
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .chartXAxis {
+                AxisMarks(values: [31.0, 125, 500, 2000, 8000, 16000].map { log2($0) }) { v in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                        .foregroundStyle(.white.opacity(0.10))
+                    AxisValueLabel {
+                        if let x = v.as(Double.self) {
+                            let hz = Int(pow(2.0, x).rounded())
+                            Text(hz >= 1000 ? "\(hz / 1000)k" : "\(hz)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                Text(player.targetProfile.slope.detailLabel)
-                    .font(.caption2).foregroundStyle(.secondary)
+            }
+            .frame(height: 146)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .background(StudioTheme.plotWell, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(.white.opacity(0.10), lineWidth: 0.8)
+            )
+            .accessibilityHidden(true)
+
+            HStack(spacing: 14) {
+                Label("目标曲线", systemImage: "line.diagonal")
+                    .foregroundStyle(StudioTheme.amber)
+                Label(measured != nil ? "预估校正后" : "当前 EQ 传递", systemImage: "waveform")
+                    .foregroundStyle(StudioTheme.accent)
+                Spacer()
+                Text(String(format: "Preamp %.1f dB", player.preampDB))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .font(.caption2)
+        }
+        .padding(16)
+        .studioGlassCard()
+    }
+
+    private var targetCurveCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            StudioCardHeader(
+                title: "室内目标曲线",
+                systemImage: "dial.medium",
+                telemetry: player.targetProfile.summaryLabel
+            )
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("稳态倾斜斜率（1 kHz 锚点）").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(player.targetProfile.slope.detailLabel).font(.caption2).foregroundStyle(StudioTheme.accent)
+                }
+                StudioSegmentedControl(
+                    options: TargetProfile.Slope.allCases,
+                    selection: Binding(
+                        get: { player.targetProfile.slope },
+                        set: {
+                            var next = player.targetProfile
+                            next.slope = $0
+                            player.updateTargetProfile(next)
+                        }
+                    ),
+                    label: { $0.shortLabel }
+                )
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("低频低架补偿（150 Hz 以下）").font(.caption).foregroundStyle(.secondary)
-                Picker("低频低架补偿", selection: Binding(
-                    get: { player.targetProfile.bassShelf },
-                    set: {
-                        var next = player.targetProfile
-                        next.bassShelf = $0
-                        player.updateTargetProfile(next)
-                    }
-                )) {
-                    ForEach(TargetProfile.BassShelf.allCases) { b in
-                        Text(b.shortLabel).tag(b)
-                    }
-                }
-                .pickerStyle(.segmented)
+                StudioSegmentedControl(
+                    options: TargetProfile.BassShelf.allCases,
+                    selection: Binding(
+                        get: { player.targetProfile.bassShelf },
+                        set: {
+                            var next = player.targetProfile
+                            next.bassShelf = $0
+                            player.updateTargetProfile(next)
+                        }
+                    ),
+                    label: { $0.shortLabel }
+                )
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("自动校正强度").font(.caption).foregroundStyle(.secondary)
-                Picker("自动校正强度", selection: Binding(
-                    get: { player.targetProfile.strength },
-                    set: {
-                        var next = player.targetProfile
-                        next.strength = $0
-                        player.updateTargetProfile(next)
-                    }
-                )) {
-                    ForEach(TargetProfile.Strength.allCases) { st in
-                        Text(st.shortLabel).tag(st)
-                    }
-                }
-                .pickerStyle(.segmented)
+                StudioSegmentedControl(
+                    options: TargetProfile.Strength.allCases,
+                    selection: Binding(
+                        get: { player.targetProfile.strength },
+                        set: {
+                            var next = player.targetProfile
+                            next.strength = $0
+                            player.updateTargetProfile(next)
+                        }
+                    ),
+                    label: { $0.shortLabel }
+                )
             }
 
-            Text("调整目标曲线或校正强度将基于已有测点即时重算建议增益，无需重新测量。已存在的复测记录会同步清空以保持目标一致。")
-                .font(.caption).foregroundStyle(.secondary)
+            Text("切换斜率、低架或强度将基于已有测点实时重算十段建议，无需重新测量。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
-        .panel()
-        .disabled(calibration.busy || player.blindTest != nil)
+        .padding(16)
+        .studioGlassCard()
+        .disabled(calibration.busy || player.isBlindSessionActive)
+    }
+
+    private var eqVisualSilhouette: some View {
+        HStack(alignment: .center, spacing: 6) {
+            ForEach(player.frequencies.indices, id: \.self) { i in
+                let f = player.frequencies[i]
+                let available = i != 9 || player.topBandAvailable
+                let active = available && (player.auditionMode == .full || (player.auditionMode == .bassOnly && f <= EQPlan.bassCeilingHz))
+                let gain = CGFloat(player.gains[i])
+                let ratio = min(1.0, abs(gain) / 6.0)
+                let shortFreq = f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))"
+
+                VStack(spacing: 4) {
+                    GeometryReader { geo in
+                        let half = geo.size.height / 2
+                        let barH = max(2, half * ratio)
+                        ZStack {
+                            Capsule()
+                                .fill(Color.white.opacity(0.07))
+                                .frame(width: 6)
+                            Rectangle()
+                                .fill(Color.white.opacity(0.24))
+                                .frame(height: 1)
+                            if abs(gain) >= 0.05 {
+                                Capsule()
+                                    .fill(active ? (gain > 0 ? StudioTheme.accent : StudioTheme.sky) : Color.white.opacity(0.22))
+                                    .frame(width: 6, height: barH)
+                                    .offset(y: gain > 0 ? -barH / 2 : barH / 2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(height: 54)
+
+                    Text(shortFreq)
+                        .font(.system(size: 9, weight: .medium).monospacedDigit())
+                        .foregroundStyle(active ? .secondary : .secondary.opacity(0.4))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 10)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
+        )
+        .accessibilityHidden(true)
     }
 
     private var equalizerCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label("十段参量均衡", systemImage: "slider.horizontal.3").font(.headline)
+        VStack(alignment: .leading, spacing: 12) {
+            StudioCardHeader(
+                title: "十段参量均衡",
+                systemImage: "slider.horizontal.3",
+                telemetry: String(format: "余量 %.1f dB", player.preampDB)
+            )
 
-            Picker("监听模式", selection: Binding(
-                get: { player.auditionMode },
-                set: player.setAuditionMode
-            )) {
-                ForEach(EQPlan.AuditionMode.allCases) { m in
-                    Text(m.shortLabel).tag(m)
-                }
-            }
-            .pickerStyle(.segmented)
+            StudioSegmentedControl(
+                options: EQPlan.AuditionMode.allCases,
+                selection: Binding(
+                    get: { player.auditionMode },
+                    set: player.setAuditionMode
+                ),
+                label: { $0.shortLabel }
+            )
 
-            Text(String(format: "前级衰减余量  %.1f dB · 三种模式共用（切换无响度跳变）", player.preampDB))
-                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+            eqVisualSilhouette
 
             if player.auditionMode == .bassOnly {
                 Text("当前仅启用 31–250 Hz 低频房间驻波段，500 Hz 及以上保持直通。")
-                    .font(.caption).foregroundStyle(.mint)
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.accent)
             }
             if !player.topBandAvailable {
-                Text("当前音频采样率低于 33 kHz，已自动停用 16 kHz 频段。").font(.caption).foregroundStyle(.orange)
+                Text("当前音频采样率低于 33 kHz，已自动停用 16 kHz 频段。")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.amber)
             }
 
-            ForEach(player.frequencies.indices, id: \.self) { i in
-                bandRow(i)
-            }
+            Text("提示：双击任一频段数值可将该段快速归零（0.0 dB）。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
 
-            AdaptiveActionRow {
-                Button { confirmReset = true } label: {
-                    Text("重置全部")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
+            VStack(spacing: 4) {
+                ForEach(player.frequencies.indices, id: \.self) { i in
+                    bandRow(i)
                 }
+            }
+
+            AdaptiveActionRow(spacing: 8) {
+                Button { confirmReset = true } label: {
+                    Label("重置全部", systemImage: "arrow.counterclockwise")
+                }
+                .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.amber))
+
                 if player.report != nil {
                     Button { player.restoreSuggestion() } label: {
-                        Text("恢复测量建议")
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
+                        Label("恢复测量建议", systemImage: "sparkles")
                     }
+                    .buttonStyle(StudioGlassButtonStyle(active: true))
                     .disabled(player.gains == player.report?.gains && player.auditionMode == .full)
                 }
-            }.buttonStyle(.bordered)
+            }
 
-            AdaptiveActionRow {
+            AdaptiveActionRow(spacing: 8) {
                 Button {
                     UIPasteboard.general.string = exportString
                     copiedEQ = true
@@ -437,33 +925,33 @@ struct PlayerView: View {
                 } label: {
                     Label(copiedEQ ? "已复制参数" : "复制 EQ 参数",
                           systemImage: copiedEQ ? "checkmark" : "doc.on.doc")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
+                .buttonStyle(StudioGlassButtonStyle(active: copiedEQ))
+
                 ShareLink(item: exportString) {
                     Label("分享 EQ 配置", systemImage: "square.and.arrow.up")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
-            }.buttonStyle(.bordered)
+                .buttonStyle(StudioGlassButtonStyle())
+            }
         }
-        .panel()
-        .disabled(calibration.busy || player.blindTest != nil)
+        .padding(16)
+        .studioGlassCard()
+        .disabled(calibration.busy || player.isBlindSessionActive)
     }
 
-    // MARK: - Stage 3: Reference Signal Monitoring & Blind Test
+    // MARK: - Tab 3: Listen (Reference Signal Monitor + Dual Scientific Blind Tests)
 
-    private var listeningStage: some View {
+    private var listenTab: some View {
         VStack(spacing: 14) {
             referenceMonitorCard
-            blindTestCard
+            blindTestWorkbenchCard
         }
     }
 
     private var sourceBadge: String {
         switch player.source {
         case .builtin: "内置参考信号"
-        case .file: "本地参考音频"
+        case .file: "本地音频"
         }
     }
 
@@ -473,21 +961,20 @@ struct PlayerView: View {
 
     private var referenceMonitorCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    Label("参考信号监听", systemImage: "headphones").font(.headline)
-                    Spacer()
-                    Text(sourceBadge).font(.caption).foregroundStyle(.mint)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("参考信号监听", systemImage: "headphones").font(.headline)
-                    Text(sourceBadge).font(.caption).foregroundStyle(.mint)
-                }
+            StudioCardHeader(
+                title: "参考信号监听台",
+                systemImage: "headphones",
+                telemetry: sourceBadge
+            )
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(player.title.isEmpty ? "本地参考音频" : player.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                Text(player.message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            Text(player.title.isEmpty ? "本地音频" : player.title)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
-            Text(player.message).font(.footnote).foregroundStyle(.secondary)
 
             AdaptiveActionRow(spacing: 8) {
                 ForEach(AuditionTrack.allCases) { track in
@@ -496,47 +983,42 @@ struct PlayerView: View {
                         player.selectBuiltIn(track)
                     } label: {
                         Text(track.title)
-                            .font(.caption.weight(selected ? .semibold : .regular))
-                            .foregroundStyle(selected ? Color.mint : Color.primary)
+                            .font(.caption.weight(selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? StudioTheme.accent : Color.primary)
                             .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
-                            .padding(.horizontal, 6)
-                            .background(selected ? Color.mint.opacity(0.16) : Color.white.opacity(0.06),
-                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(selected ? Color.mint.opacity(0.75) : Color.clear, lineWidth: 1)
-                            )
+                            .frame(maxWidth: .infinity, minHeight: 38)
+                            .padding(.horizontal, 8)
+                            .studioGlassPill(active: selected)
                     }
                     .buttonStyle(.plain)
-                    .disabled(player.blindTest != nil)
+                    .disabled(player.isBlindSessionActive)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
             }
 
-            if player.blindTest == nil {
-                Picker("实时对比模式", selection: Binding(
-                    get: { player.auditionMode },
-                    set: player.setAuditionMode
-                )) {
-                    ForEach(EQPlan.AuditionMode.allCases) { mode in
-                        Text(mode.shortLabel).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
+            if !player.isBlindSessionActive {
+                StudioSegmentedControl(
+                    options: EQPlan.AuditionMode.allCases,
+                    selection: Binding(
+                        get: { player.auditionMode },
+                        set: player.setAuditionMode
+                    ),
+                    label: { $0.shortLabel }
+                )
             } else {
-                Label("盲听进行中：已隐藏监听模式，原声与校正共用相同前级余量。", systemImage: "eye.slash")
+                Label("盲听进行中：已隐藏监听标签，各对比方案保持相同前级衰减余量。", systemImage: "eye.slash")
                     .font(.caption)
-                    .foregroundStyle(.mint)
+                    .foregroundStyle(StudioTheme.accent)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.mint.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(StudioTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
 
             VStack(spacing: 4) {
                 Slider(value: Binding(get: { player.currentTime }, set: { player.seek(to: $0) }),
                        in: 0...max(player.duration, 0.1))
-                    .disabled(player.blindTest != nil)
+                    .tint(StudioTheme.accent)
+                    .disabled(player.isBlindSessionActive)
                     .accessibilityLabel("播放进度")
                     .accessibilityValue("\(formatTime(player.currentTime))，总长 \(formatTime(player.duration))")
                 HStack {
@@ -544,158 +1026,332 @@ struct PlayerView: View {
                     Spacer()
                     Text(formatTime(player.duration))
                 }
-                .font(.caption.monospacedDigit())
+                .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
             }
 
-            if player.blindTest == nil {
-                AdaptiveActionRow {
+            if !player.isBlindSessionActive {
+                AdaptiveActionRow(spacing: 8) {
                     Button { player.togglePlayPause() } label: {
-                        Label(player.isPlaying ? "暂停" : (player.isPaused ? "继续" : "开始监听"),
+                        Label(player.isPlaying ? "暂停监听" : (player.isPaused ? "继续监听" : "开始监听"),
                               systemImage: player.isPlaying ? "pause.fill" : "play.fill")
-                            .foregroundStyle(Color(red: 0.02, green: 0.07, blue: 0.12))
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(StudioPrimaryButtonStyle())
                     .disabled(!player.canPlay)
 
                     Button { player.stop() } label: {
                         Label("停止", systemImage: "stop.fill")
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(StudioGlassButtonStyle())
                     .disabled(!player.isPlaying && !player.isPaused)
                 }
 
-                AdaptiveActionRow {
+                AdaptiveActionRow(spacing: 8) {
                     Button { player.setLoop(!player.loop) } label: {
                         Label(player.loop ? "循环：开" : "循环：关", systemImage: "repeat")
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
                     }
+                    .buttonStyle(StudioGlassButtonStyle(active: player.loop))
+
                     Button { importing = true } label: {
                         Label("导入本地音频", systemImage: "folder")
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 36)
                     }
+                    .buttonStyle(StudioGlassButtonStyle())
                 }
-                .buttonStyle(.bordered)
             }
         }
-        .panel()
+        .padding(16)
+        .studioGlassCard()
         .disabled(calibration.busy)
     }
 
-    private var blindTestCard: some View {
+    private var blindTestWorkbenchCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    Label("三轮盲听偏好校验", systemImage: "ear.badge.checkmark").font(.headline)
-                    Spacer()
-                    if let blind = player.blindTest {
-                        Text("第 \(blind.currentRoundNumber) / \(BlindTest.totalRounds) 轮")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.mint)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("三轮盲听偏好校验", systemImage: "ear.badge.checkmark").font(.headline)
-                    if let blind = player.blindTest {
-                        Text("第 \(blind.currentRoundNumber) / \(BlindTest.totalRounds) 轮")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.mint)
-                    }
-                }
-            }
-
             if let blind = player.blindTest {
-                Text("每轮顺序随机且保持相同前级余量与起播位置。请分别监听两个方案（各 ≥ 0.6 秒），两段均听满后解锁选择。")
-                    .font(.footnote).foregroundStyle(.secondary)
-
-                AdaptiveActionRow {
-                    ForEach(BlindTest.Slot.allCases, id: \.self) { slot in
-                        let active = blind.activeSlot == slot && player.isPlaying
-                        let heard = blind.heardSlots.contains(slot)
-                        Button {
-                            player.auditionBlindSlot(slot)
-                        } label: {
-                            Label(heard ? "\(slot.label) · 已听" : "监听 \(slot.label)",
-                                  systemImage: active ? "speaker.wave.2.fill" : (heard ? "checkmark.circle.fill" : "play.circle"))
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: .infinity, minHeight: 40)
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(active || heard ? .mint : .secondary)
-                    }
-                }
-
-                AdaptiveActionRow {
-                    Button {
-                        player.voteBlind(choiceSlot: .first)
-                    } label: {
-                        Text("偏好方案 1").multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 36)
-                    }
-                    Button {
-                        player.voteBlind(choiceSlot: .second)
-                    } label: {
-                        Text("偏好方案 2").multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 36)
-                    }
-                    Button {
-                        player.voteBlind(choiceSlot: nil)
-                    } label: {
-                        Text("无明显差异").multilineTextAlignment(.center).frame(maxWidth: .infinity, minHeight: 36)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(!blind.canVote)
-
-                Button(role: .destructive) {
-                    player.cancelBlindTest()
-                } label: {
-                    Text("退出盲听并恢复原模式")
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                }
-                .buttonStyle(.bordered)
+                StudioCardHeader(
+                    title: "三轮双盲偏好校验",
+                    systemImage: "ear.badge.checkmark",
+                    telemetry: "第 \(blind.currentRoundNumber) / \(BlindTest.totalRounds) 轮"
+                )
+                activeABBlindBody(blind)
+            } else if let tone = player.toneTest {
+                StudioCardHeader(
+                    title: "六轮个人音色偏好学习",
+                    systemImage: "tuningfork",
+                    telemetry: "第 \(tone.currentRoundNumber) / \(TonePreferenceTest.totalRounds) 轮 · \(tone.currentAxis.title)"
+                )
+                activeToneBlindBody(tone)
             } else {
-                Text("随机隐藏原声与校正方案的映射关系，排除心理预期干扰，客观检验当前 EQ 在所选参考音频上的实际改善。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                StudioCardHeader(
+                    title: "科学盲听与偏好学习",
+                    systemImage: "ear.badge.checkmark",
+                    telemetry: blindMode == .abComparison ? "3 轮校验" : "6 轮学习"
+                )
+                StudioSegmentedControl(
+                    options: BlindMode.allCases,
+                    selection: $blindMode,
+                    label: { $0.title }
+                )
 
-                Picker("盲听对比对象", selection: $blindCompareMode) {
-                    Text("原声 vs 完整方案").tag(EQPlan.AuditionMode.full)
-                    Text("原声 vs 仅低频").tag(EQPlan.AuditionMode.bassOnly)
-                }
-                .pickerStyle(.segmented)
-
-                Button {
-                    player.startBlindTest(compareMode: blindCompareMode)
-                } label: {
-                    Label("开始三轮盲听校验", systemImage: "shuffle")
-                }
-                .buttonStyle(PrimaryActionButtonStyle())
-                .disabled(!hasNonZeroEQ || !player.canPlay)
-
-                if !hasNonZeroEQ {
-                    Text("当前十段增益全为 0 dB，请先完成测量或调整均衡后再开始盲听。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-
-                if let result = player.lastBlindResult {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("最近一次三轮盲听统计").font(.caption.bold()).foregroundStyle(.mint)
-                        Text(result.resultHeadline).font(.subheadline.weight(.semibold).monospacedDigit())
-                        Text(result.conclusion).font(.caption).foregroundStyle(.secondary)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                if blindMode == .abComparison {
+                    idleABBlindBody
+                } else {
+                    idleToneBlindBody
                 }
             }
         }
-        .panel()
+        .padding(16)
+        .studioGlassCard()
         .disabled(calibration.busy)
+    }
+
+    @ViewBuilder
+    private func activeABBlindBody(_ blind: BlindTest) -> some View {
+        Text("每轮随机隐藏原声与校正映射，起播位置与前级余量完全一致。两段各听满 ≥ 0.6 秒后解锁投票。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        AdaptiveActionRow(spacing: 8) {
+            ForEach(BlindTest.Slot.allCases, id: \.self) { slot in
+                let active = blind.activeSlot == slot && player.isPlaying
+                let heard = blind.heardSlots.contains(slot)
+                Button {
+                    player.auditionBlindSlot(slot)
+                } label: {
+                    Label(heard ? "\(slot.label) · 已听" : "监听 \(slot.label)",
+                          systemImage: active ? "speaker.wave.2.fill" : (heard ? "checkmark.circle.fill" : "play.circle"))
+                }
+                .buttonStyle(StudioGlassButtonStyle(active: active || heard))
+            }
+        }
+
+        AdaptiveActionRow(spacing: 8) {
+            Button("偏好方案 1") { player.voteBlind(choiceSlot: .first) }
+                .buttonStyle(StudioGlassButtonStyle(active: blind.canVote))
+            Button("偏好方案 2") { player.voteBlind(choiceSlot: .second) }
+                .buttonStyle(StudioGlassButtonStyle(active: blind.canVote))
+            Button("无明显差异") { player.voteBlind(choiceSlot: nil) }
+                .buttonStyle(StudioGlassButtonStyle())
+        }
+        .disabled(!blind.canVote)
+
+        Button(role: .destructive) {
+            player.cancelBlindTest()
+        } label: {
+            Label("退出盲听并恢复原模式", systemImage: "xmark.circle")
+        }
+        .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.amber))
+    }
+
+    @ViewBuilder
+    private func activeToneBlindBody(_ tone: TonePreferenceTest) -> some View {
+        Text("本轮评估「\(tone.currentAxis.title)」，两个方案在相同前级余量下进行 ±1.5 dB 盲听对照。两段各听满 ≥ 0.6 秒后解锁投票。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        AdaptiveActionRow(spacing: 8) {
+            ForEach(BlindTest.Slot.allCases, id: \.self) { slot in
+                let active = tone.activeSlot == slot && player.isPlaying
+                let heard = tone.heardSlots.contains(slot)
+                Button {
+                    player.auditionToneSlot(slot)
+                } label: {
+                    Label(heard ? "\(slot.label) · 已听" : "监听 \(slot.label)",
+                          systemImage: active ? "speaker.wave.2.fill" : (heard ? "checkmark.circle.fill" : "play.circle"))
+                }
+                .buttonStyle(StudioGlassButtonStyle(active: active || heard))
+            }
+        }
+
+        AdaptiveActionRow(spacing: 8) {
+            Button("偏好方案 1") { player.voteTone(choiceSlot: .first) }
+                .buttonStyle(StudioGlassButtonStyle(active: tone.canVote))
+            Button("偏好方案 2") { player.voteTone(choiceSlot: .second) }
+                .buttonStyle(StudioGlassButtonStyle(active: tone.canVote))
+            Button("无明显差异") { player.voteTone(choiceSlot: nil) }
+                .buttonStyle(StudioGlassButtonStyle())
+        }
+        .disabled(!tone.canVote)
+
+        Button(role: .destructive) {
+            player.cancelTonePreferenceTest()
+        } label: {
+            Label("退出偏好测试并恢复原 EQ", systemImage: "xmark.circle")
+        }
+        .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.amber))
+    }
+
+    @ViewBuilder
+    private var idleABBlindBody: some View {
+        Text("排除视觉与心理预期干扰，客观检验当前 EQ 在所选参考音频上的实际改善。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        StudioSegmentedControl(
+            options: [EQPlan.AuditionMode.full, EQPlan.AuditionMode.bassOnly],
+            selection: $blindCompareMode,
+            label: { $0 == .full ? "原声 vs 完整方案" : "原声 vs 仅低频" }
+        )
+
+        Button {
+            player.startBlindTest(compareMode: blindCompareMode)
+        } label: {
+            Label("开始三轮双盲校验", systemImage: "shuffle")
+        }
+        .buttonStyle(StudioPrimaryButtonStyle())
+        .disabled(!hasNonZeroEQ || !player.canPlay)
+
+        if !hasNonZeroEQ {
+            Text("当前十段增益全为 0 dB，请先完成测量或调整均衡后再开始原声/校正盲听。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+
+        if let result = player.lastBlindResult {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("最近一次三轮盲听统计").font(.caption.bold()).foregroundStyle(StudioTheme.accent)
+                Text(result.resultHeadline).font(.subheadline.weight(.semibold).monospacedDigit())
+                Text(result.conclusion).font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(StudioTheme.accent.opacity(0.25), lineWidth: 0.7)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var idleToneBlindBody: some View {
+        Text("对标桌面端六轮偏好学习：交替对比 3 轮低频量感（63–250 Hz）与 3 轮高频明暗（4–8 kHz），仅在形成一致倾向时输出保守音色微调（不提升 31 Hz / 16 kHz）。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+        Button {
+            player.startTonePreferenceTest()
+        } label: {
+            Label("开始六轮个人音色偏好学习", systemImage: "tuningfork")
+        }
+        .buttonStyle(StudioPrimaryButtonStyle())
+        .disabled(!player.canPlay)
+
+        if let toneResult = player.lastToneResult {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("最近一次六轮偏好学习结论").font(.caption.bold()).foregroundStyle(StudioTheme.accent)
+                Text(toneResult.summary).font(.caption).foregroundStyle(.primary)
+                if toneResult.bassDeltaDB != 0 || toneResult.trebleDeltaDB != 0 {
+                    Button {
+                        player.applyTonePreference(toneResult.bandDeltas)
+                    } label: {
+                        Label("一键叠加学到的音色偏好", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(StudioGlassButtonStyle(active: true))
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(StudioTheme.accent.opacity(0.25), lineWidth: 0.7)
+            )
+        }
+    }
+
+    // MARK: - Tab 4: Report (Full Acoustic Report, Verification & Export)
+
+    private var reportTab: some View {
+        VStack(spacing: 14) {
+            if let report = player.report {
+                MeasurementCard(
+                    report: report,
+                    verification: player.verification,
+                    speakerName: player.output?.name,
+                    preampDB: player.preampDB,
+                    predictedDB: player.predictedRelativeDB,
+                    spatial: player.spatial,
+                    profile: player.targetProfile,
+                    currentGains: player.gains,
+                    residualProposal: player.residualProposal,
+                    onApplyRefinement: { confirmRefinement = true }
+                )
+
+                if player.output?.isBluetooth == true {
+                    VStack(alignment: .leading, spacing: 10) {
+                        StudioCardHeader(
+                            title: "闭环带 EQ 复测",
+                            systemImage: "checkmark.seal",
+                            telemetry: player.verification != nil ? "已复测" : "待复测"
+                        )
+                        Text("保持主听音位、朝向与基准音量不变，使用当前十段 EQ 重放对数扫频，验证实际听音位收敛幅度。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button {
+                            requestMeasure(role: .verify, label: "主听音位")
+                        } label: {
+                            Label("执行带当前 EQ 复测", systemImage: "waveform.badge.checkmark")
+                        }
+                        .buttonStyle(StudioPrimaryButtonStyle())
+                        .disabled(!player.enabled || calibration.busy)
+                    }
+                    .padding(16)
+                    .studioGlassCard()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    StudioCardHeader(
+                        title: "尚未生成声学测量报告",
+                        systemImage: "chart.xyaxis.line",
+                        telemetry: "0 / 3 点"
+                    )
+                    Text("完成主听音位 22 Hz–20 kHz 对数正弦扫频后，此处将呈现完整的相对频响图、四段 RMS 量化指标、闭环复测对比、保守残差微调建议，以及 Equalizer APO 与匿名 JSON 快照导出。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        tab = .measure
+                    } label: {
+                        Label("前往测量主听音位", systemImage: "dot.radiowaves.left.and.right")
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                }
+                .padding(16)
+                .studioGlassCard()
+
+                VStack(alignment: .leading, spacing: 10) {
+                    StudioCardHeader(
+                        title: "手动 EQ 配置导出",
+                        systemImage: "doc.text",
+                        telemetry: String(format: "Preamp %.1f dB", player.preampDB)
+                    )
+                    Text("即使尚未执行声学扫频，也可直接导出当前十段参量均衡配置至音箱 App 或 Equalizer APO。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    AdaptiveActionRow(spacing: 8) {
+                        Button {
+                            UIPasteboard.general.string = exportString
+                            copiedEQ = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                copiedEQ = false
+                            }
+                        } label: {
+                            Label(copiedEQ ? "已复制参数" : "复制 EQ 参数",
+                                  systemImage: copiedEQ ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle(active: copiedEQ))
+
+                        ShareLink(item: exportString) {
+                            Label("分享配置文本", systemImage: "square.and.arrow.up")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle())
+                    }
+                }
+                .padding(16)
+                .studioGlassCard()
+            }
+        }
     }
 
     // MARK: - Helpers
@@ -717,6 +1373,7 @@ struct PlayerView: View {
     }
 
     private func requestMeasure(role: LocalPlayer.MeasurementRole, label: String) {
+        ambientMeter.stop()
         player.refreshOutput()
         guard let output = player.output, output.isBluetooth else { return }
         pendingMeasure = PendingMeasurement(output: output, role: role, pointLabel: label)
@@ -746,7 +1403,8 @@ struct PlayerView: View {
 
     private func executeMeasure(_ req: PendingMeasurement) {
         if req.role == .verify && (!player.enabled || player.measurement == nil) { return }
-        player.cancelBlindTest(silent: true)
+        ambientMeter.stop()
+        player.cancelAllBlindSessions(silent: true)
         player.stop()
         let correction: [Float]? = req.role == .verify ? player.gains : nil
         let ref: SpeakerTake? = req.role == .main ? nil : player.measurement
@@ -755,6 +1413,9 @@ struct PlayerView: View {
                           mode: player.auditionMode,
                           reference: ref) { result in
             player.apply(result, outputID: req.output.id, role: req.role)
+            if req.role == .verify && player.verification != nil {
+                tab = .report
+            }
         }
     }
 
@@ -764,17 +1425,26 @@ struct PlayerView: View {
         let activeInMode = available && (player.auditionMode == .full || (player.auditionMode == .bassOnly && f <= EQPlan.bassCeilingHz))
         let freqText = f >= 1000 ? "\(Int(f / 1000)) kHz" : "\(Int(f)) Hz"
         let gainText = !available ? "停用" : String(format: "%+.1f dB", player.gains[i])
-        let freqLabel = Text(freqText).fixedSize(horizontal: true, vertical: false)
-        let gainLabel = Text(gainText)
-            .foregroundStyle(!available ? Color.orange : (activeInMode ? Color.mint : Color.secondary))
+        let freqLabel = Text(freqText)
+            .fontWeight(.medium)
             .fixedSize(horizontal: true, vertical: false)
+            .onTapGesture(count: 2) {
+                if activeInMode { player.resetBand(i) }
+            }
+        let gainLabel = Text(gainText)
+            .foregroundStyle(!available ? StudioTheme.amber : (activeInMode ? StudioTheme.accent : Color.secondary))
+            .fixedSize(horizontal: true, vertical: false)
+            .onTapGesture(count: 2) {
+                if activeInMode { player.resetBand(i) }
+            }
         let slider = Slider(value: Binding(get: { player.gains[i] }, set: { player.setBand(i, $0) }),
                             in: -6...6, step: 0.1)
-            .frame(minHeight: 44)
+            .tint(activeInMode ? StudioTheme.accent : .secondary)
+            .frame(minHeight: 40)
             .accessibilityLabel(freqText)
             .accessibilityValue(gainText)
 
-        let twoLine = VStack(alignment: .leading, spacing: 4) {
+        let twoLine = VStack(alignment: .leading, spacing: 2) {
             HStack {
                 freqLabel
                 Spacer()
@@ -783,7 +1453,7 @@ struct PlayerView: View {
             .accessibilityHidden(true)
             slider
         }
-        let threeLine = VStack(alignment: .leading, spacing: 4) {
+        let threeLine = VStack(alignment: .leading, spacing: 2) {
             VStack(alignment: .leading, spacing: 2) {
                 freqLabel
                 gainLabel
@@ -817,27 +1487,16 @@ struct PlayerView: View {
         }
         .font(.caption.monospacedDigit())
         .disabled(!activeInMode)
-        .opacity(activeInMode ? 1 : 0.45)
+        .opacity(activeInMode ? 1 : 0.42)
     }
 }
 
 private struct OutputPicker: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
-        view.tintColor = .systemMint
-        view.activeTintColor = .systemMint
+        view.tintColor = UIColor(red: 0.24, green: 0.92, blue: 0.78, alpha: 1.0)
+        view.activeTintColor = UIColor(red: 0.24, green: 0.92, blue: 0.78, alpha: 1.0)
         return view
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
-}
-
-private extension View {
-    func panel() -> some View {
-        padding().frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .stroke(.white.opacity(0.08), lineWidth: 1)
-            )
-    }
 }

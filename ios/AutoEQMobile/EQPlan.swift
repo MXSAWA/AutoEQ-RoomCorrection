@@ -108,12 +108,13 @@ struct EQPlan: Equatable, Sendable {
         apply(to: eq, mode: enabled ? .full : .original)
     }
 
-    func apply(to eq: AVAudioUnitEQ, mode: AuditionMode) {
+    func apply(to eq: AVAudioUnitEQ, mode: AuditionMode, globalGainFloor: Float? = nil) {
         precondition(eq.bands.count == Self.centers.count)
-        // Preserve the same trim across original / bass-only / full to avoid level jumps.
-        // Apply extra attenuation before a boost and release it after a cut.
+        // Preserve the same trim across original / bass-only / full (or blind-test slots)
+        // to avoid level jumps. Apply extra attenuation before a boost and release it after a cut.
         // Avoid touching unrelated filters while the user drags one slider.
-        if preampDB < eq.globalGain { eq.globalGain = preampDB }
+        let targetGain = min(preampDB, globalGainFloor ?? preampDB)
+        if targetGain < eq.globalGain { eq.globalGain = targetGain }
         for i in Self.centers.indices {
             let band = eq.bands[i]
             let on = bandEnabled(i, mode: mode)
@@ -127,6 +128,6 @@ struct EQPlan: Equatable, Sendable {
             if band.gain != gains[i] { band.gain = gains[i] }
             if band.bypass == on { band.bypass = !on }
         }
-        if eq.globalGain != preampDB { eq.globalGain = preampDB }
+        if eq.globalGain != targetGain { eq.globalGain = targetGain }
     }
 }

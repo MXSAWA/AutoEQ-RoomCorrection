@@ -34,8 +34,11 @@ final class LocalPlayer: ObservableObject {
     @Published private(set) var verification: Verification?
     @Published private(set) var blindTest: BlindTest?
     @Published private(set) var lastBlindResult: BlindTest?
+    @Published private(set) var toneTest: TonePreferenceTest?
+    @Published private(set) var lastToneResult: TonePreferenceTest.Result?
 
     var enabled: Bool { auditionMode != .original }
+    var isBlindSessionActive: Bool { blindTest != nil || toneTest != nil }
     var measurement: SpeakerTake? { takes.first }
     var report: SpeakerProbe.Report? { spatial?.report ?? takes.first?.report }
     var activePlan: EQPlan { EQPlan(gains: gains, sampleRate: activeSampleRate) }
@@ -74,6 +77,11 @@ final class LocalPlayer: ObservableObject {
     private var startFrameOffset: AVAudioFramePosition = 0
     private var preBlindMode: EQPlan.AuditionMode = .full
     private var blindAnchorTime: Double = 0
+    private var preToneGains: [Float]?
+    private var preToneMode: EQPlan.AuditionMode = .full
+    private var toneAnchorTime: Double = 0
+    private var activeToneSlotGains: [Float]?
+    private var activeToneHeadroomDB: Float?
     nonisolated(unsafe) private var progressTask: Task<Void, Never>?
     nonisolated(unsafe) private var blindListenTask: Task<Void, Never>?
 
@@ -91,7 +99,7 @@ final class LocalPlayer: ObservableObject {
     func refreshOutput() {
         let next = Self.currentOutput()
         if (isPlaying || isPaused), let playingOutput, next?.id != playingOutput {
-            cancelBlindTest(silent: true)
+            cancelAllBlindSessions(silent: true)
             stop()
             message = "输出设备已切换，已停止播放。"
         }
@@ -119,7 +127,7 @@ final class LocalPlayer: ObservableObject {
             message = "输出设备已变更，未应用测量结果。"
             return
         }
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         switch role {
         case .main:
             let nextTakes = [result]
@@ -127,6 +135,7 @@ final class LocalPlayer: ObservableObject {
             spatial = SpeakerProbe.combine(takes: nextTakes, profile: targetProfile)
             verification = nil
             lastBlindResult = nil
+            lastToneResult = nil
             measuredOutput = outputID
             gains = spatial?.report.gains ?? result.report.gains
             auditionMode = .full
@@ -171,10 +180,11 @@ final class LocalPlayer: ObservableObject {
 
     func updateTargetProfile(_ profile: TargetProfile) {
         guard targetProfile != profile else { return }
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         targetProfile = profile
         verification = nil
         lastBlindResult = nil
+        lastToneResult = nil
         guard !takes.isEmpty, let combined = SpeakerProbe.combine(takes: takes, profile: profile) else {
             message = "已切换目标曲线（\(profile.summaryLabel)）。"
             return
@@ -188,10 +198,11 @@ final class LocalPlayer: ObservableObject {
 
     func applyResidualRefinement() {
         guard let proposal = residualProposal else { return }
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         gains = proposal.gains
         verification = nil
         lastBlindResult = nil
+        lastToneResult = nil
         applyEQ()
         message = String(format: "已应用复测残差微调（预估 RMS %.2f → %.2f dB），建议再次复测确认。",
                          proposal.currentRMS, proposal.predictedRMS)
@@ -200,12 +211,13 @@ final class LocalPlayer: ObservableObject {
     func loadPreset(_ preset: PresetStore.Preset) {
         refreshOutput()
         guard let output else { message = "请先选择输出设备。"; return }
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         measuredOutput = output.id
         takes = []
         spatial = nil
         verification = nil
         lastBlindResult = nil
+        lastToneResult = nil
         gains = preset.gains
         auditionMode = .full
         applyEQ()
@@ -214,9 +226,10 @@ final class LocalPlayer: ObservableObject {
 
     func restoreSuggestion() {
         guard let report else { return }
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         verification = nil
         lastBlindResult = nil
+        lastToneResult = nil
         gains = report.gains
         auditionMode = .full
         applyEQ()
@@ -246,7 +259,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     func setAuditionMode(_ mode: EQPlan.AuditionMode) {
-        guard blindTest == nil else { return }
+        guard !isBlindSessionActive else { return }
         auditionMode = mode
         applyEQ()
     }
@@ -256,20 +269,25 @@ final class LocalPlayer: ObservableObject {
     }
 
     func setBand(_ i: Int, _ db: Float) {
-        guard blindTest == nil, gains.indices.contains(i), db.isFinite else { return }
+        guard !isBlindSessionActive, gains.indices.contains(i), db.isFinite else { return }
         verification = nil
         lastBlindResult = nil
         gains[i] = min(6, max(-6, db))
         applyEQ()
     }
 
+    func resetBand(_ i: Int) {
+        setBand(i, 0)
+    }
+
     func reset() {
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         if isPlaying || isPaused { stop() }
         takes = []
         spatial = nil
         verification = nil
         lastBlindResult = nil
+        lastToneResult = nil
         measuredOutput = nil
         gains = Array(repeating: 0, count: 10)
         auditionMode = .full
@@ -277,10 +295,15 @@ final class LocalPlayer: ObservableObject {
         message = "已重置均衡器与测量数据"
     }
 
+    func cancelAllBlindSessions(silent: Bool = false) {
+        cancelBlindTest(silent: silent)
+        cancelTonePreferenceTest(silent: silent)
+    }
+
     // MARK: - Blind Test (3-round randomized comparison)
 
     func startBlindTest(compareMode: EQPlan.AuditionMode = .full, roundOrders: [Bool]? = nil) {
-        guard blindTest == nil else { return }
+        guard !isBlindSessionActive else { return }
         preBlindMode = auditionMode
         blindAnchorTime = currentTime >= max(0, duration - 1.0) ? 0 : currentTime
         lastBlindResult = nil
@@ -342,11 +365,113 @@ final class LocalPlayer: ObservableObject {
         }
     }
 
+    // MARK: - Tone Preference Test (6-round bass/treble personal learning)
+
+    func startTonePreferenceTest(firstIsBoostOrders: [Bool]? = nil) {
+        guard !isBlindSessionActive else { return }
+        preToneGains = gains
+        preToneMode = auditionMode
+        toneAnchorTime = currentTime >= max(0, duration - 1.0) ? 0 : currentTime
+        activeToneSlotGains = nil
+        activeToneHeadroomDB = nil
+        lastToneResult = nil
+        stop()
+        toneTest = TonePreferenceTest(firstIsBoostOrders: firstIsBoostOrders)
+        message = "六轮个人音色偏好测试已就绪：交替评估低频量感与高频明暗（各 ≥ 0.6 秒）"
+    }
+
+    func auditionToneSlot(_ slot: BlindTest.Slot) {
+        guard var session = toneTest, !session.isFinished else { return }
+        let base = preToneGains ?? gains
+        session.select(slot)
+        let slotGains = session.temporaryGains(from: base, slot: slot)
+        let otherSlot: BlindTest.Slot = (slot == .first) ? .second : .first
+        let otherGains = session.temporaryGains(from: base, slot: otherSlot)
+        let slotPlan = EQPlan(gains: slotGains, sampleRate: activeSampleRate)
+        let otherPlan = EQPlan(gains: otherGains, sampleRate: activeSampleRate)
+        toneTest = session
+        activeToneSlotGains = slotGains
+        activeToneHeadroomDB = min(slotPlan.preampDB, otherPlan.preampDB)
+        auditionMode = .full
+        applyEQ()
+        blindListenTask?.cancel()
+        play(from: toneAnchorTime)
+        guard isPlaying else { return }
+        let roundIdx = session.currentRoundIndex
+        let playGen = gen
+        blindListenTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(BlindTest.minimumListenSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.isPlaying, self.gen == playGen,
+                  var current = self.toneTest,
+                  current.currentRoundIndex == roundIdx,
+                  current.activeSlot == slot else { return }
+            current.markHeard(slot)
+            self.toneTest = current
+        }
+    }
+
+    func voteTone(choiceSlot: BlindTest.Slot?) {
+        guard var session = toneTest, session.canVote else { return }
+        blindListenTask?.cancel()
+        blindListenTask = nil
+        stop()
+        session.submit(choiceSlot: choiceSlot)
+        activeToneSlotGains = nil
+        activeToneHeadroomDB = nil
+        if session.isFinished {
+            let outcome = session.result
+            lastToneResult = outcome
+            toneTest = nil
+            if let restored = preToneGains { gains = restored }
+            preToneGains = nil
+            auditionMode = preToneMode
+            applyEQ()
+            message = outcome?.summary ?? "六轮音色偏好测试已完成。"
+        } else {
+            toneTest = session
+            message = "第 \(session.currentRoundNumber) / \(TonePreferenceTest.totalRounds) 轮（\(session.currentAxis.title)）：请依次监听方案 1 与方案 2"
+        }
+    }
+
+    func cancelTonePreferenceTest(silent: Bool = false) {
+        blindListenTask?.cancel()
+        blindListenTask = nil
+        guard toneTest != nil else { return }
+        stop()
+        toneTest = nil
+        activeToneSlotGains = nil
+        activeToneHeadroomDB = nil
+        if let restored = preToneGains { gains = restored }
+        preToneGains = nil
+        auditionMode = preToneMode
+        applyEQ()
+        if !silent {
+            message = "已退出音色偏好测试，恢复原有均衡参数。"
+        }
+    }
+
+    func applyTonePreference(_ deltas: [Float]) {
+        guard !isBlindSessionActive else { return }
+        var next = gains
+        for i in next.indices where deltas.indices.contains(i) && deltas[i].isFinite {
+            // 保护 31 Hz 与 16 kHz 不因偏好学习被正向提升
+            if (i == 0 || i == 9), deltas[i] > 0 { continue }
+            let updated = next[i] + deltas[i]
+            next[i] = min(6, max(-6, (updated * 10).rounded() / 10))
+        }
+        gains = next
+        verification = nil
+        lastBlindResult = nil
+        auditionMode = .full
+        applyEQ()
+        message = "已将六轮盲听学到的音色偏好叠加至十段均衡。"
+    }
+
     // MARK: - Playback & Audition Sources
 
     func selectBuiltIn(_ track: AuditionTrack) {
-        let resumePlayback = isPlaying && blindTest == nil
-        cancelBlindTest(silent: true)
+        let resumePlayback = isPlaying && !isBlindSessionActive
+        cancelAllBlindSessions(silent: true)
         stop()
         releaseFile()
         source = .builtin(track)
@@ -360,7 +485,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     func load(_ url: URL) {
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         stop()
         releaseFile()
         let access = url.startAccessingSecurityScopedResource()
@@ -556,7 +681,7 @@ final class LocalPlayer: ObservableObject {
             isPlaying = true
             isPaused = false
             startProgressTicker()
-            message = blindTest == nil ? "正在监听" : "盲听监听中"
+            message = isBlindSessionActive ? "盲听监听中" : "正在监听"
         } catch {
             stop()
             message = "播放失败，请检查音频源与输出设备。"
@@ -573,13 +698,13 @@ final class LocalPlayer: ObservableObject {
             playbackActive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
-        if blindTest == nil {
+        if !isBlindSessionActive {
             message = "已停止"
         }
     }
 
     func close() {
-        cancelBlindTest(silent: true)
+        cancelAllBlindSessions(silent: true)
         stop()
         releaseFile()
         source = .builtin(.bass)
@@ -591,9 +716,11 @@ final class LocalPlayer: ObservableObject {
     var topBandAvailable: Bool { activeSampleRate * 0.49 > 16_000 }
 
     private func applyEQ() {
-        let plan = EQPlan(gains: gains, sampleRate: activeSampleRate)
-        preampDB = plan.preampDB
-        plan.apply(to: eq, mode: auditionMode)
+        let effectiveGains = activeToneSlotGains ?? gains
+        let plan = EQPlan(gains: effectiveGains, sampleRate: activeSampleRate)
+        let floor = activeToneHeadroomDB
+        preampDB = min(plan.preampDB, floor ?? plan.preampDB)
+        plan.apply(to: eq, mode: auditionMode, globalGainFloor: floor)
     }
 
     private func connectGraph(format: AVAudioFormat) {

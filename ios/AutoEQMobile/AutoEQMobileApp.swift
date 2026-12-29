@@ -8,26 +8,45 @@ struct AutoEQMobileApp: App {
             NavigationStack {
                 #if DEBUG && targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--preview-player") {
-                    PlayerView()
+                    BluetoothStudioRoot(initialTab: .tune)
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-report") {
                     PreviewReportView()
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-large") {
-                    PlayerView().environment(\.dynamicTypeSize, .accessibility1)
+                    BluetoothStudioRoot(initialTab: .tune).environment(\.dynamicTypeSize, .accessibility1)
                 } else {
-                    Studio()
+                    BluetoothStudioRoot(initialTab: .measure)
                 }
                 #else
-                Studio()
+                BluetoothStudioRoot(initialTab: .measure)
                 #endif
             }
-                .preferredColorScheme(.dark)
-                .tint(.mint)
+            .preferredColorScheme(.dark)
+            .tint(StudioTheme.accent)
         }
     }
 }
 
-private struct Studio: View {
+/// 移动端主入口：以蓝牙音箱独立声学工作台为核心，桌面端扫码伴侣收纳于右上角工具栏。
+private struct BluetoothStudioRoot: View {
+    let initialTab: PlayerView.Tab
+    @State private var showCompanion = false
+
+    var body: some View {
+        PlayerView(initialTab: initialTab, onOpenCompanion: { showCompanion = true })
+            .sheet(isPresented: $showCompanion) {
+                NavigationStack {
+                    DesktopCompanionSheet()
+                }
+                .preferredColorScheme(.dark)
+                .tint(StudioTheme.accent)
+            }
+    }
+}
+
+/// 桌面端伴侣工作台（由顶部工具栏二维码图标按需呼出）。
+private struct DesktopCompanionSheet: View {
     @StateObject private var session = Session()
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var phase
     @State private var scanning = false
     @State private var showResults = false
@@ -39,40 +58,64 @@ private struct Studio: View {
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.08, green: 0.19, blue: 0.30),
-                                    Color(red: 0.02, green: 0.05, blue: 0.10)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            StudioCanvas()
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     if !session.message.isEmpty {
-                        Text(session.message).font(.callout).foregroundStyle(.orange)
-                        AdaptiveActionRow {
-                            if session.phase == .idle && session.lastRetryQR != nil {
-                                Button {
-                                    session.retryLastPair()
-                                } label: {
-                                    Label("重试当前连接", systemImage: "arrow.clockwise")
-                                        .foregroundStyle(Color(red: 0.02, green: 0.07, blue: 0.12))
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(session.message)
+                                .font(.callout)
+                                .foregroundStyle(StudioTheme.amber)
+                            AdaptiveActionRow(spacing: 8) {
+                                if session.phase == .idle && session.lastRetryQR != nil {
+                                    Button {
+                                        session.retryLastPair()
+                                    } label: {
+                                        Label("重试当前连接", systemImage: "arrow.clockwise")
+                                    }
+                                    .buttonStyle(StudioPrimaryButtonStyle())
                                 }
-                                .buttonStyle(.borderedProminent)
+                                PermissionShortcut(networkIssue: session.networkIssue)
                             }
-                            PermissionShortcut(networkIssue: session.networkIssue)
                         }
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(StudioTheme.amber.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(StudioTheme.amber.opacity(0.30), lineWidth: 0.8)
+                        )
                     }
+
                     switch session.phase {
-                    case .idle: home
-                    case .pairing: ProgressView("正在核对电脑证书…")
+                    case .idle: companionIntro
+                    case .pairing:
+                        HStack(spacing: 10) {
+                            ProgressView().tint(StudioTheme.accent)
+                            Text("正在核对电脑证书与局域网通道…").font(.subheadline)
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .studioGlassCard()
                     case .paired, .starting, .listening:
                         if !session.approved { pairing }
                         if session.phase == .listening { meter }
                         if session.approved { workspace }
                     }
-                }.padding().frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .navigationTitle("AutoEQ")
+        .navigationTitle("连接电脑伴侣")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                Button("关闭") {
+                    if session.phase != .idle { session.disconnect() }
+                    dismiss()
+                }
+            }
             if session.phase != .idle {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("断开") { session.disconnect(); showResults = false }
@@ -90,7 +133,7 @@ private struct Studio: View {
                     session.message = error
                 }
                 Button("取消扫码") { scanning = false }
-                    .buttonStyle(PrimaryActionButtonStyle(fullWidth: false))
+                    .buttonStyle(StudioPrimaryButtonStyle(fullWidth: false))
                     .padding()
             }
         }
@@ -112,122 +155,137 @@ private struct Studio: View {
                 if session.phase != .idle { session.disconnect("已停止录音，请重新配对。", cause: "background") }
             }
         }
+        .onDisappear {
+            if session.phase != .idle { session.disconnect() }
+        }
     }
 
-    @ViewBuilder private var home: some View {
+    @ViewBuilder private var companionIntro: some View {
         VStack(alignment: .leading, spacing: 14) {
-            homeHeader(title: "测量电脑音箱", systemImage: "waveform.circle.fill")
-            Text("电脑与 iPhone 接入同一可信局域网，在 Windows AutoEQ 1.20+ 中点「连接手机」后扫码。")
+            StudioCardHeader(
+                title: "局域网测量电脑音箱",
+                systemImage: "desktopcomputer",
+                telemetry: "TLS 证书钉扎"
+            )
+            Text("将电脑与 iPhone 接入同一可信局域网，在 Windows AutoEQ 1.20+ 中点「连接手机」，扫描页面上的临时二维码即可将 iPhone 用作无线测量麦克风与遥控端。")
                 .font(.callout)
+                .foregroundStyle(.secondary)
             Button { scanning = true } label: {
                 Label("扫描电脑二维码", systemImage: "qrcode.viewfinder")
-            }.buttonStyle(PrimaryActionButtonStyle())
-        }.card()
-        VStack(alignment: .leading, spacing: 14) {
-            homeHeader(title: "蓝牙音箱独立校准", systemImage: "hifispeaker.2.fill")
-            Text("无需连接电脑，支持 1–3 点空间测量、室内目标曲线调节、十段参量均衡、参考信号三态监听与三轮盲听校验，并可导出通用 EQ 配置。")
-                .font(.callout)
-            NavigationLink {
-                PlayerView()
-            } label: {
-                Label("进入蓝牙音箱工作台", systemImage: "slider.horizontal.3")
-                    .font(.headline)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-        }.card()
-        Text("手机麦克风未单独标定，频响用于相对比较。").font(.footnote).foregroundStyle(.secondary)
-    }
-
-    private func homeHeader(title: String, systemImage: String) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: systemImage)
-                .font(.title2)
-                .foregroundStyle(.mint)
-                .padding(8)
-                .background(.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .accessibilityHidden(true)
-            Text(title).font(.title3.bold())
+            .buttonStyle(StudioPrimaryButtonStyle())
         }
+        .padding(16)
+        .studioGlassCard()
+
+        Text("提示：若局域网扫码连接超时，请在 Windows AutoEQ「连接手机」窗口内使用临时放行或确认 Windows 防火墙允许 AutoEQ 入站。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
     }
 
     private var pairing: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(session.status?.output ?? "核对两端配对码").font(.headline)
-            Text(session.number).font(.largeTitle.monospacedDigit().bold()).tracking(5).foregroundStyle(.mint)
+            StudioCardHeader(title: session.status?.output ?? "核对两端配对码", systemImage: "lock.shield")
+            Text(session.number)
+                .font(.largeTitle.monospacedDigit().bold())
+                .tracking(5)
+                .foregroundStyle(StudioTheme.accent)
             if session.phase == .paired {
-                Text("仅在配对码一致时启用。测量时，单声道录音会传至这台电脑。")
+                Text("仅在配对码一致时启用。测量期间，单声道录音将经局域网加密传至这台电脑。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Button("启用 iPhone 麦克风") { session.enable() }
-                    .buttonStyle(PrimaryActionButtonStyle())
+                    .buttonStyle(StudioPrimaryButtonStyle())
             } else if session.phase == .starting {
-                ProgressView("正在检查输入…")
+                ProgressView("正在检查输入…").tint(StudioTheme.accent)
             } else {
-                Text("在电脑上点「允许测量与遥控」。")
+                Text("请在电脑上点「允许测量与遥控」。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
-        }.card()
+        }
+        .padding(16)
+        .studioGlassCard()
     }
 
     private var meter: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack {
-                    Text("内置麦克风")
-                    Spacer()
-                    Text(String(format: "%.1f kHz", Double(session.rate) / 1000))
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("内置麦克风")
-                    Text(String(format: "%.1f kHz", Double(session.rate) / 1000))
-                }
-            }.font(.caption).foregroundStyle(.secondary)
-            Text(String(format: "%.1f dBFS", session.peak)).font(.title.monospacedDigit().bold())
+            StudioCardHeader(
+                title: "内置麦克风电平",
+                systemImage: "mic.fill",
+                telemetry: String(format: "%.1f kHz", Double(session.rate) / 1000)
+            )
+            Text(String(format: "%.1f dBFS", session.peak))
+                .font(.title.monospacedDigit().bold())
             ProgressView(value: max(0, min(60, session.peak + 60)), total: 60)
-                .tint(session.peak > -3 ? .orange : .mint)
-        }.card()
+                .tint(session.peak > -3 ? StudioTheme.amber : StudioTheme.accent)
+        }
+        .padding(16)
+        .studioGlassCard()
     }
 
     @ViewBuilder private var workspace: some View {
         let live = session.status
-        if session.countdown > 0 {
-            Text("请放稳手机　\(session.countdown)").font(.title.bold())
-            Button("取消倒计时") { session.cancelCountdown() }.buttonStyle(.bordered)
-        } else if live?.measuring == true {
-            Text([live?.point, live?.channel].compactMap { $0 }.joined(separator: " · ")).font(.headline)
-            diagram
-            ProgressView(value: Double(live?.progress ?? 0), total: 100)
-            command("cancel")
-        } else {
-            Picker("工作台", selection: $showResults) {
-                Text("测量").tag(false)
-                Text("调音与复测").tag(true)
-            }.pickerStyle(.segmented)
-            if showResults {
-                if let curve = live?.curve { FrequencyChart(curve: curve) }
-                else { Text("完成主听位测量后可查看频响。") }
-                command("tune")
-                AdaptiveActionRow { command("a"); command("b"); command("stop") }
-                command("apply")
-                command("verify")
-            } else {
+        VStack(alignment: .leading, spacing: 12) {
+            if session.countdown > 0 {
+                Text("请放稳手机　\(session.countdown)")
+                    .font(.title.bold())
+                    .foregroundStyle(StudioTheme.accent)
+                Button("取消倒计时") { session.cancelCountdown() }
+                    .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.amber))
+            } else if live?.measuring == true {
+                Text([live?.point, live?.channel].compactMap { $0 }.joined(separator: " · "))
+                    .font(.headline)
                 diagram
-                if session.points == 0 {
-                    Text("将 iPhone 固定在耳朵高度，保持麦克风无遮挡。首次扫频自动检查电平。")
+                ProgressView(value: Double(live?.progress ?? 0), total: 100)
+                    .tint(StudioTheme.accent)
+                command("cancel")
+            } else {
+                Picker("工作台", selection: $showResults) {
+                    Text("测量").tag(false)
+                    Text("调音与复测").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                if showResults {
+                    if let curve = live?.curve { FrequencyChart(curve: curve) }
+                    else { Text("完成主听位测量后可查看频响。").font(.caption).foregroundStyle(.secondary) }
+                    command("tune")
+                    AdaptiveActionRow(spacing: 8) { command("a"); command("b"); command("stop") }
+                    command("apply")
+                    command("verify")
                 } else {
-                    Button("查看频响并调音") { showResults = true }
-                        .buttonStyle(PrimaryActionButtonStyle())
-                    if session.points < 3 {
-                        Text(session.points == 1 ? "可选补测。面向音箱向左平移 15–20 cm。" : "从左侧回到中心，再向右平移 15–20 cm。")
-                        command(session.points == 1 ? "left" : "right")
+                    diagram
+                    if session.points == 0 {
+                        Text("将 iPhone 固定在耳朵高度，保持麦克风无遮挡。首次扫频自动检查电平。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("查看频响并调音") { showResults = true }
+                            .buttonStyle(StudioPrimaryButtonStyle())
+                        if session.points < 3 {
+                            Text(session.points == 1 ? "可选补测。面向音箱向左平移 15–20 cm。" : "从左侧回到中心，再向右平移 15–20 cm。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            command(session.points == 1 ? "left" : "right")
+                        }
+                    }
+                    AdaptiveActionRow(spacing: 8) { command("main"); command("level") }
+                    if let level = live?.level, !level.isEmpty {
+                        Text(level).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                AdaptiveActionRow { command("main"); command("level") }
-                Text(live?.level ?? "").font(.caption)
+            }
+            if let statusText = live?.status, !statusText.isEmpty {
+                Text(statusText).font(.callout).foregroundStyle(.secondary)
+            }
+            if let outputText = live?.output, !outputText.isEmpty {
+                Text(outputText).font(.caption).foregroundStyle(.secondary)
             }
         }
-        Text(live?.status ?? "").font(.callout).foregroundStyle(.secondary)
-        Text(live?.output ?? "").font(.caption).foregroundStyle(.secondary)
+        .padding(16)
+        .studioGlassCard()
     }
 
     private var diagram: some View {
@@ -240,9 +298,9 @@ private struct Studio: View {
             else { session.perform(key) }
         } label: {
             Text(key == "main" && session.points > 0 ? "重测主听位" : labels[key] ?? key)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: .infinity, minHeight: 36)
-        }.buttonStyle(.bordered).disabled(!session.available(key))
+        }
+        .buttonStyle(StudioGlassButtonStyle())
+        .disabled(!session.available(key))
     }
 }
 
@@ -252,17 +310,26 @@ struct PrimaryActionButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.headline)
+            .font(.subheadline.weight(.semibold))
             .multilineTextAlignment(.center)
-            .foregroundStyle(isEnabled ? Color(red: 0.02, green: 0.07, blue: 0.12) : Color.secondary)
+            .foregroundStyle(isEnabled ? StudioTheme.inkOnAccent : Color.secondary)
             .padding(.vertical, 12)
-            .padding(.horizontal, 16)
-            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 48)
+            .padding(.horizontal, 18)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 46)
             .background(
-                (isEnabled ? Color.mint : Color.white.opacity(0.12))
-                    .opacity(configuration.isPressed ? 0.8 : 1),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                LinearGradient(
+                    colors: isEnabled
+                        ? [StudioTheme.accent, Color(red: 0.16, green: 0.78, blue: 0.70)]
+                        : [Color.white.opacity(0.10), Color.white.opacity(0.08)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
             )
+            .overlay(
+                Capsule().strokeBorder(.white.opacity(isEnabled ? 0.38 : 0.08), lineWidth: 0.8)
+            )
+            .opacity(configuration.isPressed ? 0.86 : 1)
     }
 }
 
@@ -283,13 +350,6 @@ struct AdaptiveActionRow<Content: View>: View {
     }
 }
 
-private extension View {
-    func card() -> some View {
-        padding().frame(maxWidth: .infinity, alignment: .leading)
-            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
-    }
-}
-
 struct PermissionShortcut: View {
     var networkIssue = false
     @Environment(\.openURL) private var openURL
@@ -297,10 +357,12 @@ struct PermissionShortcut: View {
     var body: some View {
         if networkIssue || AVCaptureDevice.authorizationStatus(for: .video) == .denied ||
             AVAudioApplication.shared.recordPermission == .denied {
-            Button("查看 AutoEQ 权限", systemImage: "gearshape") {
+            Button {
                 if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            } label: {
+                Label("查看 AutoEQ 权限", systemImage: "gearshape")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(StudioGlassButtonStyle())
         }
     }
 }
@@ -318,18 +380,23 @@ private struct PreviewReportView: View {
         systemVolume: 0.5, rate: 48000)
     var body: some View {
         ZStack {
-            LinearGradient(colors: [Color(red: 0.04, green: 0.12, blue: 0.21),
-                                    Color(red: 0.02, green: 0.05, blue: 0.10)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            StudioCanvas()
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("模拟数据", systemImage: "testtube.2").font(.headline).foregroundStyle(.mint)
-                        Text("仅用于预览「测量」与「复测」页面，不代表真实测量结果。")
-                            .font(.caption).foregroundStyle(.secondary)
+                    HStack(spacing: 10) {
+                        Image(systemName: "testtube.2")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(StudioTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("模拟数据预览").font(.subheadline.weight(.semibold)).foregroundStyle(StudioTheme.accent)
+                            Text("仅用于检验声学报告与复测界面，不代表真实测量结果。")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        Spacer()
                     }
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(12)
+                    .studioGlassCard(cornerRadius: 16, tint: StudioTheme.accent.opacity(0.14))
+
                     MeasurementCard(report: Self.before.report,
                                     verification: Verification(reference: Self.before, measured: Self.after),
                                     speakerName: "桌面参考蓝牙音箱",
@@ -338,7 +405,7 @@ private struct PreviewReportView: View {
                 .padding(16)
             }
         }
-        .navigationTitle("测量报告预览")
+        .navigationTitle("测量报告")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

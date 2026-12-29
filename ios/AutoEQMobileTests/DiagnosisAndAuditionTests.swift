@@ -269,9 +269,78 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         player.setAuditionMode(.bassOnly)
         player.startBlindTest(compareMode: .bassOnly, roundOrders: [true, false, true])
         XCTAssertNotNil(player.blindTest)
+        XCTAssertTrue(player.isBlindSessionActive)
         player.cancelBlindTest()
         XCTAssertNil(player.blindTest)
+        XCTAssertFalse(player.isBlindSessionActive)
         XCTAssertEqual(player.auditionMode, .bassOnly)
+
+        player.setBand(2, -3.5)
+        XCTAssertEqual(player.gains[2], -3.5, accuracy: 0.01)
+        player.resetBand(2)
+        XCTAssertEqual(player.gains[2], 0, accuracy: 0.01)
+
+        // 六轮音色偏好学习启动、退出恢复与叠加保护
+        player.setBand(2, -2.0)
+        player.setAuditionMode(.full)
+        player.startTonePreferenceTest(firstIsBoostOrders: [true, false, true, false, true, false])
+        XCTAssertNotNil(player.toneTest)
+        XCTAssertTrue(player.isBlindSessionActive)
+        player.cancelTonePreferenceTest()
+        XCTAssertNil(player.toneTest)
+        XCTAssertEqual(player.gains[2], -2.0, accuracy: 0.01)
+
+        player.applyTonePreference([2.0, 1.2, 1.2, 0.6, 0, 0, 0, -0.9, -1.2, 2.0])
+        XCTAssertEqual(player.gains[0], 0, accuracy: 0.01, "31 Hz 不允许因偏好学习被正向提升")
+        XCTAssertEqual(player.gains[9], 0, accuracy: 0.01, "16 kHz 不允许因偏好学习被正向提升")
+        XCTAssertEqual(player.gains[2], -0.8, accuracy: 0.05)
+        XCTAssertEqual(player.gains[8], -1.2, accuracy: 0.05)
+    }
+
+    func testTonePreferenceTestEnforcesBothHeardConsistencyAndExtremesProtection() throws {
+        var test = TonePreferenceTest(firstIsBoostOrders: [true, false, true, false, true, false])
+        XCTAssertEqual(test.currentRoundNumber, 1)
+        XCTAssertEqual(test.currentAxis, .bass)
+        XCTAssertFalse(test.canVote)
+        XCTAssertFalse(test.submit(choiceSlot: .first))
+
+        // 低频全部偏向增强（R1: first=+1, R3: first=+1, R5: first=+1 -> net +3 >= 2）
+        // 高频全部偏向柔和减弱（R2: first=-1, R4: first=-1, R6: first=-1 -> net -3 <= -2）
+        let base = [Float](repeating: 0, count: 10)
+        for r in 0..<TonePreferenceTest.totalRounds {
+            let g1 = test.temporaryGains(from: base, slot: .first)
+            let g2 = test.temporaryGains(from: base, slot: .second)
+            XCTAssertEqual(g1[0], 0, accuracy: 1e-4)
+            XCTAssertEqual(g1[9], 0, accuracy: 1e-4)
+            XCTAssertNotEqual(g1, g2)
+            test.select(.first); test.markHeard(.first)
+            XCTAssertFalse(test.canVote)
+            test.select(.second); test.markHeard(.second)
+            XCTAssertTrue(test.canVote)
+            XCTAssertTrue(test.submit(choiceSlot: .first), "第 \(r + 1) 轮提交失败")
+        }
+
+        XCTAssertTrue(test.isFinished)
+        let result = try XCTUnwrap(test.result)
+        XCTAssertEqual(result.bassDeltaDB, TonePreferenceTest.learnedStepDB, accuracy: 1e-4)
+        XCTAssertEqual(result.trebleDeltaDB, -TonePreferenceTest.learnedStepDB, accuracy: 1e-4)
+        XCTAssertEqual(result.bandDeltas[0], 0, accuracy: 1e-4)
+        XCTAssertEqual(result.bandDeltas[9], 0, accuracy: 1e-4)
+        XCTAssertGreaterThan(result.bandDeltas[2], 1.0)
+        XCTAssertLessThan(result.bandDeltas[8], -1.0)
+
+        // 混合不一致投票（net = +1 / -1）不应输出任意偏移
+        var mixed = TonePreferenceTest(firstIsBoostOrders: [true, true, true, true, true, true])
+        let picks: [BlindTest.Slot?] = [.first, .first, .second, .second, .first, nil]
+        for pick in picks {
+            mixed.select(.first); mixed.markHeard(.first)
+            mixed.select(.second); mixed.markHeard(.second)
+            XCTAssertTrue(mixed.submit(choiceSlot: pick))
+        }
+        let mixedResult = try XCTUnwrap(mixed.result)
+        XCTAssertEqual(mixedResult.bassDeltaDB, 0, accuracy: 1e-4)
+        XCTAssertEqual(mixedResult.trebleDeltaDB, 0, accuracy: 1e-4)
+        XCTAssertTrue(mixedResult.bandDeltas.allSatisfy { abs($0) < 1e-5 })
     }
 
     func testSpeakerProbeSucceedsUnderRoomLowFrequencyRumbleAndCompactSpeakerRolloff() async throws {

@@ -27,6 +27,9 @@
 		CB725E2C996A7FDAADB21B25 /* AcousticSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F25 /* AcousticSummary.swift */; };
 		CB725E2C996A7FDAADB21B27 /* TargetProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F27 /* TargetProfile.swift */; };
 		CB725E2C996A7FDAADB21B28 /* BlindTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F28 /* BlindTest.swift */; };
+		CB725E2C996A7FDAADB21B29 /* LiquidGlassStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F29 /* LiquidGlassStyle.swift */; };
+		CB725E2C996A7FDAADB21B2A /* TonePreferenceTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */; };
+		CB725E2C996A7FDAADB21B2B /* AmbientMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */; };
 		CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F11 /* Assets.xcassets */; };
 		CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F12 /* Tests.swift */; };
 		CB725E2C996A7FDAADB21B23 /* PresetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F23 /* PresetTests.swift */; };
@@ -69,6 +72,9 @@
 		4C100F073EDD8CBD69104F25 /* AcousticSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AcousticSummary.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F27 /* TargetProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TargetProfile.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F28 /* BlindTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlindTest.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F29 /* LiquidGlassStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassStyle.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TonePreferenceTest.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmbientMeter.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F11 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F12 /* Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F23 /* PresetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetTests.swift; sourceTree = "<group>"; };
@@ -132,6 +138,9 @@
 				4C100F073EDD8CBD69104F25 /* AcousticSummary.swift */,
 				4C100F073EDD8CBD69104F27 /* TargetProfile.swift */,
 				4C100F073EDD8CBD69104F28 /* BlindTest.swift */,
+				4C100F073EDD8CBD69104F29 /* LiquidGlassStyle.swift */,
+				4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */,
+				4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */,
 				4C100F073EDD8CBD69104F11 /* Assets.xcassets */,
 			);
 			path = AutoEQMobile;
@@ -278,6 +287,9 @@
 				CB725E2C996A7FDAADB21B25 /* AcousticSummary.swift in Sources */,
 				CB725E2C996A7FDAADB21B27 /* TargetProfile.swift in Sources */,
 				CB725E2C996A7FDAADB21B28 /* BlindTest.swift in Sources */,
+				CB725E2C996A7FDAADB21B29 /* LiquidGlassStyle.swift in Sources */,
+				CB725E2C996A7FDAADB21B2A /* TonePreferenceTest.swift in Sources */,
+				CB725E2C996A7FDAADB21B2B /* AmbientMeter.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -352,7 +364,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
@@ -368,7 +380,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
@@ -384,7 +396,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				MARKETING_VERSION = 0.2.0;
@@ -399,7 +411,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 7;
+				CURRENT_PROJECT_VERSION = 8;
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
 				MARKETING_VERSION = 0.2.0;
