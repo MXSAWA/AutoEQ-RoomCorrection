@@ -294,17 +294,13 @@ struct PlayerView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 8)
                     .background(
-                        Group {
-                            if selected {
-                                LinearGradient(
-                                    colors: [StudioTheme.accent, Color(red: 0.16, green: 0.78, blue: 0.70)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            } else {
-                                Color.clear
-                            }
-                        },
+                        LinearGradient(
+                            colors: selected
+                                ? [StudioTheme.accent, Color(red: 0.16, green: 0.78, blue: 0.70)]
+                                : [.clear, .clear],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        ),
                         in: Capsule()
                     )
                     .overlay(
@@ -811,42 +807,7 @@ struct PlayerView: View {
     private var eqVisualSilhouette: some View {
         HStack(alignment: .center, spacing: 6) {
             ForEach(player.frequencies.indices, id: \.self) { i in
-                let f = player.frequencies[i]
-                let available = i != 9 || player.topBandAvailable
-                let active = available && (player.auditionMode == .full || (player.auditionMode == .bassOnly && f <= EQPlan.bassCeilingHz))
-                let gain = CGFloat(player.gains[i])
-                let ratio = min(1.0, abs(gain) / 6.0)
-                let shortFreq = f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))"
-
-                VStack(spacing: 4) {
-                    GeometryReader { geo in
-                        let half = geo.size.height / 2
-                        let barH = max(2, half * ratio)
-                        ZStack {
-                            Capsule()
-                                .fill(Color.white.opacity(0.07))
-                                .frame(width: 6)
-                            Rectangle()
-                                .fill(Color.white.opacity(0.24))
-                                .frame(height: 1)
-                            if abs(gain) >= 0.05 {
-                                Capsule()
-                                    .fill(active ? (gain > 0 ? StudioTheme.accent : StudioTheme.sky) : Color.white.opacity(0.22))
-                                    .frame(width: 6, height: barH)
-                                    .offset(y: gain > 0 ? -barH / 2 : barH / 2)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                    .frame(height: 54)
-
-                    Text(shortFreq)
-                        .font(.system(size: 9, weight: .medium).monospacedDigit())
-                        .foregroundStyle(active ? .secondary : .secondary.opacity(0.4))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
-                .frame(maxWidth: .infinity)
+                silhouetteColumn(i)
             }
         }
         .padding(.horizontal, 10)
@@ -857,6 +818,49 @@ struct PlayerView: View {
                 .strokeBorder(.white.opacity(0.08), lineWidth: 0.7)
         )
         .accessibilityHidden(true)
+    }
+
+    private func silhouetteColumn(_ i: Int) -> some View {
+        let f = player.frequencies[i]
+        let available = i != 9 || player.topBandAvailable
+        let active = available && (player.auditionMode == .full || (player.auditionMode == .bassOnly && f <= EQPlan.bassCeilingHz))
+        let gain = CGFloat(player.gains[i])
+        let ratio = min(1.0, abs(gain) / 6.0)
+        let shortFreq = f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))"
+        let barColor: Color = active ? (gain > 0 ? StudioTheme.accent : StudioTheme.sky) : Color.white.opacity(0.22)
+        let labelColor: Color = active ? Color.white.opacity(0.68) : Color.white.opacity(0.28)
+        let isPositive = gain > 0
+        let hasGain = abs(gain) >= 0.05
+
+        return VStack(spacing: 4) {
+            GeometryReader { geo in
+                let half = geo.size.height / 2
+                let barH = max(2, half * ratio)
+                ZStack {
+                    Capsule()
+                        .fill(Color.white.opacity(0.07))
+                        .frame(width: 6)
+                    Rectangle()
+                        .fill(Color.white.opacity(0.24))
+                        .frame(height: 1)
+                    if hasGain {
+                        Capsule()
+                            .fill(barColor)
+                            .frame(width: 6, height: barH)
+                            .offset(y: isPositive ? -barH / 2 : barH / 2)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(height: 54)
+
+            Text(shortFreq)
+                .font(.system(size: 9, weight: .medium).monospacedDigit())
+                .foregroundStyle(labelColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private var equalizerCard: some View {

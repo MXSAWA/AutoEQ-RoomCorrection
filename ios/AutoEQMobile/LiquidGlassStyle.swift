@@ -229,17 +229,11 @@ struct StudioSegmentedControl<Option: Hashable & Identifiable>: View {
                 .padding(.horizontal, 8)
                 .frame(maxWidth: .infinity, minHeight: 34)
                 .background(
-                    Group {
-                        if selected {
-                            LinearGradient(
-                                colors: [tint, tint.opacity(0.78)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        } else {
-                            Color.clear
-                        }
-                    },
+                    LinearGradient(
+                        colors: selected ? [tint, tint.opacity(0.78)] : [.clear, .clear],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
                 .overlay(
