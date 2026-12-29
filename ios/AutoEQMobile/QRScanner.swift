@@ -1,4 +1,4 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -32,7 +32,7 @@ struct QRScanner: UIViewControllerRepresentable {
         func showStatus(_ text: String) { label.text = text; label.isHidden = false }
     }
 
-    final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate {
+    final class Coordinator: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
         let session = AVCaptureSession()
         private let queue = DispatchQueue(label: "qr.scanner.session")
         var onCode: (String) -> Void

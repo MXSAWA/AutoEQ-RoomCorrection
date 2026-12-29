@@ -1,6 +1,6 @@
 # AutoEQ for iPhone · 开发预览
 
-本目录包含面向 iOS 17 及以上版本的 SwiftUI 工程。当前源码尚待 Xcode 编译、模拟器测试和真机验证。GitHub v1.20.0 的 Windows 安装包包含 Safari 测量页，可先在 iPhone 使用。
+本目录包含面向 iOS 17 及以上版本的 SwiftUI 工程。Xcode 16.4 模拟器构建、15 项离线 XCTest 和无签名 iPhone Release 编译已在 macOS CI 通过；真机签名安装、扫码、设备路由和声学测量仍需真机验证。GitHub v1.20.0 的 Windows 安装包包含 Safari 测量页，可先在 iPhone 使用。
 
 ## 构建
 
