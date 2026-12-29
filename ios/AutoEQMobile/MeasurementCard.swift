@@ -170,33 +170,26 @@ struct MeasurementCard: View {
         let pct = verification.beforeDB > 0.1 ? Int(((delta / verification.beforeDB) * 100).rounded()) : 0
         return VStack(alignment: .leading, spacing: 6) {
             ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
                     Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
                         .font(.title3.bold().monospacedDigit())
-                    Text(String(format: "RMS %.2f → %.2f dB", verification.beforeRMS, verification.afterRMS))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(StudioTheme.sky)
-                    Spacer()
+                    Spacer(minLength: 6)
                     if delta >= 0.3 {
-                        Text("改善 \(max(pct, 1))%")
-                            .font(.caption2.bold().monospacedDigit())
-                            .foregroundStyle(StudioTheme.inkOnAccent)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(StudioTheme.accent, in: Capsule())
+                        improvementBadge(pct: max(pct, 1))
                     }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
                         .font(.title3.bold().monospacedDigit())
-                    Text(String(format: "RMS %.2f → %.2f dB", verification.beforeRMS, verification.afterRMS))
-                        .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(StudioTheme.sky)
+                    if delta >= 0.3 {
+                        improvementBadge(pct: max(pct, 1))
+                    }
                 }
             }
-            Text("初测 → 带 EQ 复测 · 共同稳定 \(verification.included.count) 段相对目标误差")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            Text(String(format: "RMS %.2f → %.2f dB · 共同稳定 %d 段相对目标误差",
+                        verification.beforeRMS, verification.afterRMS, verification.included.count))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(StudioTheme.sky)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -205,6 +198,16 @@ struct MeasurementCard: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(StudioTheme.sky.opacity(0.28), lineWidth: 0.8)
         )
+    }
+
+    private func improvementBadge(pct: Int) -> some View {
+        Text("改善 \(pct)%")
+            .font(.caption2.bold().monospacedDigit())
+            .foregroundStyle(StudioTheme.inkOnAccent)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 3)
+            .background(StudioTheme.accent, in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private var bandMetricsGrid: some View {
@@ -434,7 +437,7 @@ struct MeasurementCard: View {
                 }
             }
         }
-        .chartXScale(domain: log2(31.0) - 0.35 ... log2(16000.0) + 0.35)
+        .chartXScale(domain: log2(31.0) - 0.45 ... log2(16000.0) + 0.85)
         .chartYAxis {
             AxisMarks(position: .trailing) { _ in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
@@ -448,12 +451,13 @@ struct MeasurementCard: View {
             AxisMarks(values: [31.0, 125, 500, 2000, 8000, 16000].map { log2($0) }) { v in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     .foregroundStyle(.white.opacity(0.10))
-                AxisValueLabel {
+                AxisValueLabel(anchor: .top) {
                     if let x = v.as(Double.self) {
                         let hz = Int(pow(2.0, x).rounded())
                         Text(hz >= 1000 ? "\(hz / 1000)k" : "\(hz)")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .fixedSize()
                     }
                 }
             }

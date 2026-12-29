@@ -236,13 +236,14 @@ struct PlayerView: View {
     @ViewBuilder
     private var floatingTabBar: some View {
         let locked = calibration.busy || player.isBlindSessionActive
+        let barTint = Color(red: 0.032, green: 0.072, blue: 0.155).opacity(0.76)
         if #available(iOS 26.0, *) {
             GlassEffectContainer(spacing: 8) {
                 tabBarContent
                     .padding(6)
-                    .glassEffect(.regular.tint(StudioTheme.glassTint), in: Capsule())
+                    .glassEffect(.regular.tint(barTint), in: Capsule())
                     .overlay(
-                        Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.8)
+                        Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8)
                     )
             }
             .padding(.horizontal, 16)
@@ -254,11 +255,11 @@ struct PlayerView: View {
             tabBarContent
                 .padding(6)
                 .background(.ultraThinMaterial, in: Capsule())
-                .background(StudioTheme.glassTint, in: Capsule())
+                .background(barTint, in: Capsule())
                 .overlay(
-                    Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.9)
+                    Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.9)
                 )
-                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                .shadow(color: .black.opacity(0.40), radius: 14, y: 6)
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
                 .padding(.bottom, 6)
@@ -317,18 +318,18 @@ struct PlayerView: View {
 
     private var workflowHeroInfo: (step: String, headline: String, detail: String) {
         if player.verification != nil {
-            return ("校准闭环完成", "带 EQ 复测已通过", "可在「报告」查看残差微调建议，或进入「试听」做双盲验证。")
+            return ("闭环已完成", "带 EQ 复测已通过", "可在「报告」查看残差微调建议，或进入「试听」做双盲验证。")
         }
         if player.report != nil {
-            return ("步骤 2 / 4 · 空间优化", "已获取 \(player.takes.count) 点空间响应",
+            return ("步骤 2 / 4", "已获取 \(player.takes.count) 点空间响应",
                     player.takes.count < 3
                         ? "建议补测左右听音位以抑制局部抵消，或直接前往「调音」与「复测」。"
                         : "三点空间平均已完成，可在主听音位执行带 EQ 复测。")
         }
         if player.output?.isBluetooth == true {
-            return ("步骤 1 / 4 · 主位扫频", "蓝牙音箱已就绪", "将 iPhone 置于主听音位耳朵高度，音量 50%–70%，开始 4 秒对数扫频。")
+            return ("步骤 1 / 4", "蓝牙音箱已就绪", "将 iPhone 置于主听音位耳朵高度，音量 50%–70%，开始 4 秒对数扫频。")
         }
-        return ("蓝牙音箱声学工作台", "对标桌面端全流程校准", "连接外放蓝牙音箱后可进行 1–3 点对数扫频、目标曲线调节、双盲试听与带 EQ 复测。")
+        return ("1–3 点扫频", "声学测量工作台", "连接外放蓝牙音箱后可完成 22 Hz–20 kHz 对数扫频、室内目标曲线调节、双盲试听与带 EQ 闭环复测。")
     }
 
     private var measureTab: some View {
@@ -684,7 +685,7 @@ struct PlayerView: View {
                     }
                 }
             }
-            .chartXScale(domain: log2(31.0) - 0.3 ... log2(16_000.0) + 0.3)
+            .chartXScale(domain: log2(31.0) - 0.45 ... log2(16_000.0) + 0.85)
             .chartYScale(domain: yDomain)
             .chartYAxis {
                 AxisMarks(position: .trailing) { _ in
@@ -699,12 +700,13 @@ struct PlayerView: View {
                 AxisMarks(values: [31.0, 125, 500, 2000, 8000, 16000].map { log2($0) }) { v in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                         .foregroundStyle(.white.opacity(0.10))
-                    AxisValueLabel {
+                    AxisValueLabel(anchor: .top) {
                         if let x = v.as(Double.self) {
                             let hz = Int(pow(2.0, x).rounded())
                             Text(hz >= 1000 ? "\(hz / 1000)k" : "\(hz)")
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                                .fixedSize()
                         }
                     }
                 }
@@ -744,10 +746,16 @@ struct PlayerView: View {
             )
 
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("稳态倾斜斜率（1 kHz 锚点）").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Text(player.targetProfile.slope.detailLabel).font(.caption2).foregroundStyle(StudioTheme.accent)
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        Text("稳态倾斜斜率（1 kHz 锚点）").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(player.targetProfile.slope.detailLabel).font(.caption2).foregroundStyle(StudioTheme.accent)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("稳态倾斜斜率（1 kHz 锚点）").font(.caption).foregroundStyle(.secondary)
+                        Text(player.targetProfile.slope.detailLabel).font(.caption2).foregroundStyle(StudioTheme.accent)
+                    }
                 }
                 StudioSegmentedControl(
                     options: TargetProfile.Slope.allCases,
