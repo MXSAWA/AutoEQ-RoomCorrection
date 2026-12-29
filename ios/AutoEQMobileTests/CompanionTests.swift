@@ -43,6 +43,12 @@ final class CompanionTests: XCTestCase {
         let pending = try await conn.poll()
         XCTAssertNil(pending.approved)
         XCTAssertEqual(pending.actions, [])
+        let reused = Connection(try Invitation(simulatorLoopback: rawURL))
+        defer { reused.close(reason: nil) }
+        await assertThrowsMobileError(.expired, "同一邀请不应再次配对") { _ = try await reused.pair() }
+        await assertThrowsMobileError(.invalidReply, "未授权时不应接受主操作") {
+            try await conn.send("action", ["action": "main"])
+        }
         try await conn.send("permission", ["state": "starting"])
         try await conn.send("ready", ["device": "Simulator", "processing": "Test", "rate": 48000])
         _ = try await waitForStatus(conn, detail: "等待授权与主操作") {
@@ -55,6 +61,7 @@ final class CompanionTests: XCTestCase {
         let totalFrames = 48_000
         let blockFrames = 24_000
         var sampleTime: Int64 = 0
+        var leftID: String?
 
         for (channel, sample) in [("左声道", Float(0.125)), ("右声道", Float(-0.25))] {
             let startStatus = try await waitForStatus(conn, detail: "等待声道\(channel)开始采集") {
@@ -62,6 +69,14 @@ final class CompanionTests: XCTestCase {
             }
             let take = try XCTUnwrap(startStatus.capture, "缺少采集参数")
             try buffer.arm(id: take.id, capacity: totalFrames)
+            if let oldID = leftID {
+                // Desktop answers 409 for a finished job; the client treats that as a no-op.
+                try await conn.send("started", ["id": oldID])
+                try await conn.upload(oldID, pcm: Data([0, 0, 0, 0]))
+                let after = try await conn.poll()
+                XCTAssertEqual(after.capture?.id, take.id, "迟到消息不应改变当前录音")
+                XCTAssertEqual(after.capture?.phase, take.phase, "迟到消息不应改变录音阶段")
+            }
 
             pushBlock(buffer, sample: sample, frames: blockFrames, sampleTime: sampleTime)
             sampleTime += Int64(blockFrames)
@@ -75,6 +90,7 @@ final class CompanionTests: XCTestCase {
             }
             let pcm = try buffer.finish(id: take.id)
             try await conn.upload(take.id, pcm: pcm)
+            if leftID == nil { leftID = take.id }
         }
 
         let finished = try await waitForStatus(conn, detail: "等待测量完成") {
@@ -82,6 +98,21 @@ final class CompanionTests: XCTestCase {
         }
         XCTAssertEqual(finished.curve?.raw, [2.0, 0.0, -1.0], "原始曲线不匹配")
         try await conn.send("disconnect", ["reason": "closed"])
+        await assertThrowsMobileError(.expired, "断开后轮询应过期") { _ = try await conn.poll() }
+    }
+
+    @MainActor
+    private func assertThrowsMobileError(
+        _ expected: MobileError, _ message: String, _ operation: () async throws -> Void
+    ) async {
+        do {
+            try await operation()
+            XCTFail(message)
+        } catch let error as MobileError {
+            XCTAssertTrue(error == expected, message)
+        } catch {
+            XCTFail("\(message)：错误类型不符")
+        }
     }
 
     @MainActor
