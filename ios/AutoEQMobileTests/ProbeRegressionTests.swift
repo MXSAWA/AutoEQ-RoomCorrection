@@ -9,18 +9,51 @@ final class ProbeRegressionTests: XCTestCase {
         max(-3, min(3, -0.8 * log2(SpeakerProbe.bands[i] / 1000)))
     }
 
-    // 合成 1.3 秒静音、4 秒多音和 1 秒静音，模拟各频段的电平偏差。
+    // 按十段对数频率线性插值目标响度（dB）。
+    private func interpolatedDB(at hz: Double, _ dB: [Double]) -> Double {
+        let bands = SpeakerProbe.bands
+        if hz <= bands[0] { return dB[0] }
+        if hz >= bands[bands.count - 1] { return dB[bands.count - 1] }
+        for i in 0..<(bands.count - 1) {
+            if hz >= bands[i] && hz <= bands[i + 1] {
+                let u = log2(hz / bands[i]) / log2(bands[i + 1] / bands[i])
+                return dB[i] * (1.0 - u) + dB[i + 1] * u
+            }
+        }
+        return 0
+    }
+
+    // 合成 1.3 秒静音、4 秒 Farina 对数正弦扫频和 1 秒静音，模拟各频段电平偏差与蓝牙时钟频偏。
     private func synth(_ dB: [Double] = Array(repeating: 0, count: 10), skip: Int? = nil,
                        clockPPM: Double = 0) -> [Float] {
-        let r = Double(rate), lead = Int(1.3 * r), n = Int(4 * r), tail = Int(1 * r)
+        let fs = Double(rate)
+        let fsEff = fs * (1.0 - clockPPM / 1_000_000.0)
+        let lead = Int((1.3 * fs).rounded())
+        let n = Int((SpeakerProbe.toneDuration * fsEff).rounded())
+        let tail = Int((1.0 * fs).rounded())
+        let r = Int((SpeakerProbe.ramp * fsEff).rounded())
+        let f0 = SpeakerProbe.sweepF0, f1 = SpeakerProbe.sweepF1
+        let dur = SpeakerProbe.toneDuration
+        let ln = log(f1 / f0)
+        let coeff = 2.0 * Double.pi * f0 * dur / ln
+
         var out = [Float](repeating: 0, count: lead + n + tail)
-        for b in 0..<10 where b != skip {
-            let amp = 0.003 * pow(10, dB[b] / 20)
-            for (j, f) in SpeakerProbe.toneFrequencies(band: b).enumerated() {
-                let w = 2 * Double.pi * f / r * (1 + clockPPM / 1_000_000)
-                let ph = Double(b * 3 + j) * 0.9 + 0.3
-                for i in 0..<n { out[lead + i] += Float(amp * sin(w * Double(i) + ph)) }
+        for k in 0..<n {
+            let t = Double(k) / fsEff
+            let ratio = exp(t * ln / dur)
+            let instHz = f0 * ratio
+            let phase = coeff * (ratio - 1.0)
+            let edge = min(k, n - 1 - k)
+            let rampEnv = edge < r ? 0.5 - 0.5 * cos(.pi * Double(edge) / Double(r)) : 1.0
+            var amp = 0.03 * pow(10.0, interpolatedDB(at: instHz, dB) / 20.0)
+            if let skip {
+                let fc = SpeakerProbe.bands[skip]
+                let thirdOct = pow(2.0, 1.0 / 3.0)
+                if instHz >= fc / thirdOct && instHz <= fc * thirdOct {
+                    amp = 0
+                }
             }
+            out[lead + k] = Float(sin(phase) * rampEnv * amp)
         }
         return out
     }
@@ -41,12 +74,15 @@ final class ProbeRegressionTests: XCTestCase {
         XCTAssertTrue(r.gains.allSatisfy { $0.isFinite && $0 >= -5.0001 && $0 <= 3.0001 }, file: file, line: line)
     }
 
-    func testToneFrequenciesLayout() {
+    func testSweepTrajectoryCoversAllTenBands() {
         XCTAssertEqual(SpeakerProbe.bands.count, 10)
-        for b in 0..<10 {
-            let f = SpeakerProbe.toneFrequencies(band: b)
-            XCTAssertEqual(f.count, 3)
-            XCTAssertTrue(f.allSatisfy { $0 > 0 && $0 < Double(rate) / 2 })
+        var prev = -1.0
+        for hz in SpeakerProbe.bands {
+            let t = SpeakerProbe.sweepTime(for: hz)
+            XCTAssertGreaterThan(t, prev)
+            XCTAssertGreaterThan(t, 0)
+            XCTAssertLessThan(t, SpeakerProbe.toneDuration)
+            prev = t
         }
     }
 
@@ -69,10 +105,10 @@ final class ProbeRegressionTests: XCTestCase {
         let candidate = await run(synth(c))
         let r = try XCTUnwrap(candidate)
         assertFinite(r)
-        XCTAssertEqual(r.relativeDB[2], expected(2) + 8, accuracy: 0.6)
-        XCTAssertEqual(r.relativeDB[7], expected(7) - 6, accuracy: 0.6)
+        XCTAssertEqual(r.relativeDB[2], expected(2) + 8, accuracy: 0.8)
+        XCTAssertEqual(r.relativeDB[7], expected(7) - 6, accuracy: 0.8)
         XCTAssertEqual(r.gains[2], -5, accuracy: 0.1)   // 70% 平滑后受限于 -5 dB
-        XCTAssertEqual(r.gains[7], 3, accuracy: 0.1) // 受限于 +3 dB
+        XCTAssertEqual(r.gains[7], 3, accuracy: 0.1)    // 受限于 +3 dB
     }
 
     func testCannotBoostBottomOrTopBand() async throws {
@@ -93,7 +129,7 @@ final class ProbeRegressionTests: XCTestCase {
 
     func testUnstableInterruptionIsNotTrusted() async {
         var s = synth()
-        let start = Int(2.6 * Double(rate))
+        let start = Int(2.8 * Double(rate))
         for i in start..<(start + Int(0.8 * Double(rate))) { s[i] = 0 }
         let result = await run(s)
         XCTAssertNil(result)
@@ -114,7 +150,7 @@ final class ProbeRegressionTests: XCTestCase {
     }
 
     func testMissingToneGroupIsUntrustedWithZeroGain() async throws {
-        let candidate = await run(synth(skip: 8)) // 缺失 8000 Hz 音组
+        let candidate = await run(synth(skip: 8)) // 缺失 8000 Hz 频段
         let r = try XCTUnwrap(candidate)
         assertFinite(r)
         XCTAssertFalse(r.trusted[8])

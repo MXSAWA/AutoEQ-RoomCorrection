@@ -73,7 +73,7 @@ struct MeasurementCard: View {
                         metaBadge
                     }
                 }
-                Text("每段采样 3 个探测频点，以 500 Hz–2 kHz 均值作 0 dB 相对基准。")
+                Text("22 Hz–20 kHz 对数正弦扫频分析，以 500 Hz–2 kHz 均值作 0 dB 相对基准。")
                     .font(.caption).foregroundStyle(.secondary)
             }
 

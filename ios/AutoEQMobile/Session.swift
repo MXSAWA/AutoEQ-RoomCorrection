@@ -70,9 +70,13 @@ final class Session: ObservableObject {
                 let isNet = cause == .timeout || cause == .unreachable
                 let detail: String
                 if isNet {
-                    detail = "连接电脑 \(server.endpointLabel) 超时。请在电脑配对窗口点「临时放行手机」放行防火墙，并确认 iPhone 已开启「本地网络」权限且未用 VPN 拦截局域网，随后点下方重试。"
+                    let kind = cause == .timeout ? "超时" : "无法连通"
+                    detail = "连接电脑 \(server.endpointLabel) \(kind)。请确认：① 电脑 Windows 防火墙已放行 AutoEQ（点「临时放行手机」或将 Wi-Fi 改为专用网络）；② 手机与电脑连同一 Wi-Fi 且未开启代理/VPN；③ 已允许 AutoEQ「本地网络」权限。"
+                } else if let cause {
+                    detail = cause.localizedDescription
                 } else {
-                    detail = cause?.localizedDescription ?? "连接中断。请检查局域网权限、电脑地址和证书，重新扫码。"
+                    let ns = error as NSError
+                    detail = "连接中断（\(ns.domain) \(ns.code)）。请检查局域网权限、电脑地址和证书，重新扫码。"
                 }
                 disconnect(detail, cause: "interrupted", keepRetryQR: isNet ? qr : nil)
                 networkIssue = isNet

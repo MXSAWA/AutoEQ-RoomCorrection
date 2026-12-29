@@ -220,7 +220,7 @@ struct PlayerView: View {
             }
 
             if calibration.busy {
-                ProgressView("正在采集与分析多频探测信号…").tint(.mint)
+                ProgressView("正在播放 22 Hz–20 kHz 对数扫频并分析…").tint(.mint)
                 Button(role: .destructive) { calibration.cancel() } label: {
                     Text("立即中止测量")
                         .multilineTextAlignment(.center)
@@ -732,7 +732,7 @@ struct PlayerView: View {
     }
 
     private func measureAlertMessage(for req: PendingMeasurement) -> String {
-        let base = "将从「\(req.output.name)」播放约 4 秒多频探测信号。请确认这是外放音箱，摘下耳机，建议音量 50%–70%（不超过 75%）。"
+        let base = "将从「\(req.output.name)」播放约 4 秒对数正弦扫频（与桌面端一致）。请确认这是外放音箱，摘下耳机，建议音量 50%–70%（不超过 75%）。"
         switch req.role {
         case .main:
             return base + "将手机固定在主听音位耳朵高度；测量成功会替换原有测点。"

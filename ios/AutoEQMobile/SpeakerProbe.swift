@@ -1,20 +1,21 @@
+import Accelerate
 import Foundation
 
-/// SpeakerProbe：iPhone 单机测量蓝牙音箱房间响应，离线分析得到 10 段参量 EQ 增益（dB）。
+/// SpeakerProbe：iPhone 蓝牙音箱声学扫频测量，离线分析得到 10 段参量 EQ 增益（dB）。
+/// 扫频信号与桌面端 room_eq/dsp.py 采用同一 Farina 对数正弦扫频公式（22 Hz–20 kHz，4 秒），
+/// 配合三段中频匹配滤波对齐（自动吸收蓝牙 A2DP 延迟与低频底噪）及 Tukey 窗带内功率积分（免疫蓝牙时钟频偏和谐波失真）。
 /// 使用流程：先开始录音，至少 0.6 秒后再播放 `stimulus(rate:)`；播放结束后继续录音至少 0.8 秒。
-/// 然后在后台调用 `analyzeInBackground`，或在非主线程直接调用 `analyze`。
-/// 时序假设：播放开头有 0.3 秒静音，随后是 4 秒稳态多音信号，播放延迟未知（0–0.8 秒）。
+/// 然后在后台调用 `analyzeInBackground`，或在非主线程直接调用 `analyze` / `report`。
 enum SpeakerProbe {
     static let bands: [Double] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-    static let leadSilence = 0.3, toneDuration = 4.0, ramp = 0.08, peakCap: Float = 0.28
+    static let leadSilence = 0.3, toneDuration = 4.0, ramp = 0.05, peakCap: Float = 0.35
+    static let sweepF0 = 22.0, sweepF1 = 20_000.0
+
     struct Report: Sendable, Equatable {
         let relativeDB, targetDB: [Double]
         let trusted: [Bool]
         let gains: [Float]
     }
-
-    /// 每段在中心频率附近采样三个点，减小单个窄谷的影响。
-    private static let ratios: [Double] = [0.88, 1.0, 1.14]
 
     enum ProbeError: LocalizedError {
         case unsupportedRate, insufficientData, clipping, silence, lowSNR, weakReference, unstable, mainThread
@@ -22,45 +23,38 @@ enum SpeakerProbe {
             switch self {
             case .unsupportedRate: return "不支持的采样率，仅支持 44100 Hz 或 48000 Hz。"
             case .insufficientData: return "录音数据不足：请在播放前至少 0.6 秒开始录音，并在播放结束后继续录音至少 0.8 秒。"
-            case .clipping: return "录音出现削波或无效采样，请降低音箱音量后重试。"
-            case .silence: return "未检测到测试音，请检查麦克风权限和蓝牙音箱连接。"
-            case .lowSNR: return "测试音信噪比不足。请将音箱或手机音量调至 50%–70%，并将手机置于距音箱 0.5–1 米处重试。"
+            case .clipping: return "录音出现削波或无效采样，请适当调低音箱音量后重试。"
+            case .silence: return "未检测到扫频信号，请检查麦克风权限和蓝牙音箱连接。"
+            case .lowSNR: return "扫频信噪比不足。请将音箱或手机音量调至 50%–70%，并将手机置于距音箱 0.5–1 米处重试。"
             case .weakReference: return "500 Hz 至 2 kHz 的中频基准不完整。请检查麦克风无遮挡并适当提高音箱音量后重测。"
-            case .unstable: return "测量期间电平起伏较大或受到突发噪声干扰。请保持手机静止与环境安静后重试。"
+            case .unstable: return "扫频期间信号中断或受到突发噪声干扰。请保持手机静止与环境安静后重试。"
             case .mainThread: return "分析不能在主线程运行，请在后台执行。"
             }
         }
     }
 
-    /// 第 i 个频段的探测频率。相邻频段错开约 4.5%，避免低阶谐波落到相邻频段的探测频点上。
-    static func toneFrequencies(band i: Int) -> [Double] {
-        let stagger = i % 2 == 0 ? 1.0 : 1.045
-        return ratios.map { bands[i] * $0 * stagger }
+    /// 扫频轨迹解析时间：瞬时频率 f 相对于扫频起点的秒数。
+    static func sweepTime(for frequency: Double) -> Double {
+        toneDuration * log(frequency / sweepF0) / log(sweepF1 / sweepF0)
     }
 
-    /// 测试信号：0.3 秒静音，加 4 秒稳态多音（共 30 个正弦）。每个音幅度相同，所以每个频段输入功率相等。
-    /// 相位用固定种子的伪随机数生成，使各音互不相关。首尾加 20 ms 升余弦渐变，峰值不超过 0.1 FS。
-    /// 采样率不受支持时返回空数组。
+    /// 与桌面端一致的对数正弦扫频（Farina 方法）：0.3 秒前导静音 + 4.0 秒 22 Hz–20 kHz 对数扫频。
+    /// 首尾 50 ms 升余弦渐变防爆音，峰值上限 0.35 FS（−9.1 dBFS）。采样率不受支持时返回空数组。
     static func stimulus(rate: Int) -> [Float] {
         guard rate == 44100 || rate == 48000 else { return [] }
-        let fs = Double(rate), lead = Int(leadSilence * fs), n = Int(toneDuration * fs), r = Int(ramp * fs)
-        var tone = [Double](repeating: 0, count: n)
-        var seed: UInt64 = 0x5EED_1234_ABCD
-        for i in bands.indices {
-            for f in toneFrequencies(band: i) {
-                seed = seed &* 6364136223846793005 &+ 1442695040888963407   // LCG
-                let phase = Double(seed >> 11) / 9007199254740992 * 2 * .pi
-                let w = 2 * .pi * f / fs
-                for k in 0..<n { tone[k] += sin(w * Double(k) + phase) }
-            }
-        }
-        let peak = tone.reduce(0) { max($0, abs($1)) }
-        let gain = Double(peakCap) * 0.99 / max(peak, 1e-9)                  // 峰值上限 0.1 FS
+        let fs = Double(rate)
+        let lead = Int((leadSilence * fs).rounded())
+        let n = Int((toneDuration * fs).rounded())
+        let r = Int((ramp * fs).rounded())
+        let ln = log(sweepF1 / sweepF0)
+        let coeff = 2.0 * .pi * sweepF0 * toneDuration / ln
         var out = [Float](repeating: 0, count: lead + n)
         for k in 0..<n {
-            let e = min(k, n - 1 - k)
-            let env = e < r ? 0.5 - 0.5 * cos(.pi * Double(e) / Double(r)) : 1.0
-            out[lead + k] = Float(tone[k] * gain * env)
+            let t = Double(k) / fs
+            let phase = coeff * (exp(t * ln / toneDuration) - 1.0)
+            let edge = min(k, n - 1 - k)
+            let env = edge < r ? 0.5 - 0.5 * cos(.pi * Double(edge) / Double(r)) : 1.0
+            out[lead + k] = Float(sin(phase) * env * Double(peakCap))
         }
         return out
     }
@@ -75,79 +69,111 @@ enum SpeakerProbe {
         try report(samples, rate: rate).gains
     }
 
-    /// 同一轮采样给出相对响应、目标与建议，界面无需推算测量结果。
+    /// 同一轮扫频录音给出相对响应、目标与建议，界面无需推算测量结果。
     static func report(_ samples: [Float], rate: Int) throws -> Report {
         guard !Thread.isMainThread else { throw ProbeError.mainThread }
         guard rate == 44100 || rate == 48000 else { throw ProbeError.unsupportedRate }
         let fs = Double(rate)
-        // 最短录音长度：0.6 秒预录 + 0.3 秒前导静音 + 4 秒测试音 + 0.8 秒尾部。
+        // 最短录音长度：0.6 秒预录 + 0.3 秒前导静音 + 4 秒扫频 + 0.8 秒尾部。
         guard Double(samples.count) >= 5.7 * fs else { throw ProbeError.insufficientData }
         guard samples.allSatisfy({ $0.isFinite && abs($0) < 0.98 }) else { throw ProbeError.clipping }
 
-        // 10 ms 帧的 250 Hz 高通 RMS 包络：滤除空调/风扇/桌面振动等低频环境底噪，
-        // 避免真实房间低频隆隆声掩盖中高频测试信号起振（原始样本保持未滤波，用于各频段精确测量）。
-        let filtered = highPass250Hz(samples, fs: fs)
-        let frame = rate / 100
-        let rms = stride(from: 0, through: filtered.count - frame, by: frame).map { sqrt(power(filtered, $0, frame)) }
-        guard let loudest = rms.max(), loudest > 5e-5 else { throw ProbeError.silence }
-        let noise = rms[10..<85].sorted()[37]
-        let thr = max(noise * 2.5, 5e-5)                                      // 比高通后底噪高 8 dB
-        // 起始点：基线之后第一个连续 200 ms 高于阈值的位置（自动吸收蓝牙 A2DP 延迟）。
-        guard let on = (85..<(rms.count - 20)).first(where: { j in rms[j..<j + 20].allSatisfy { $0 > thr } })
-        else { throw ProbeError.lowSNR }
-        let start = Double(on) * 0.01
-        guard (start + toneDuration) * fs <= Double(samples.count) else { throw ProbeError.insufficientData }
+        let rawPeak = samples.reduce(Float(0)) { max($0, abs($1)) }
+        guard rawPeak > 5e-5 else { throw ProbeError.silence }
 
-        // 只分析平台区内部：起始后 0.5–3.5 秒，五个 1 秒窗，步长 0.5 秒。
-        let n = rate, b0 = Int(0.1 * fs)
-        let starts = (0..<5).map { Int((start + 0.5 + 0.5 * Double($0)) * fs) }
-        let levels = starts.map { 10 * log10(power(filtered, $0, n) + 1e-20) }
-        guard levels.max()! - levels.min()! < 4.0 else { throw ProbeError.unstable }
+        // 参考扫频（去掉前导静音）
+        let fullStim = stimulus(rate: rate)
+        let leadSamples = Int((leadSilence * fs).rounded())
+        let refSweep = Array(fullStim[leadSamples...])
 
-        /// 频段平均功率（线性功率）：该频段各探测音 Goertzel 功率的平均值。
-        func bandPower(_ i: Int, _ s: Int, _ length: Int, _ window: [Double]) -> Double {
-            let freqs = toneFrequencies(band: i)
-            let blocks = length / window.count
-            guard blocks > 0 else { return 0 }
-            var sum = 0.0
-            for block in 0..<blocks {
-                for f in freqs {
-                    let a = amplitude(samples, s + block * window.count, window, f, fs)
-                    sum += a * a
+        // 1. 通过三段中频（500 / 1000 / 2000 Hz）短时匹配滤波对齐扫频起点 t0：
+        //    自动吸收未知蓝牙 A2DP 延迟、免疫 < 250 Hz 房间低频底噪、免疫小型音箱低频/高频滚降与 ±400 ppm 时钟漂移。
+        guard let (t0, corrRatio) = alignSweepStart(samples: samples, refSweep: refSweep, fs: fs) else {
+            throw ProbeError.insufficientData
+        }
+        guard corrRatio >= 4.0 else {
+            throw ProbeError.lowSNR
+        }
+        guard (t0 + toneDuration) * fs <= Double(samples.count) + 0.05 * fs else {
+            throw ProbeError.insufficientData
+        }
+
+        // 2. 扫频中段连续性检查（250 Hz–6000 Hz）：检测中途掉帧/静音中断或突发冲击噪声。
+        let hp = highPass250Hz(samples, fs: fs)
+        let segStart = Int(((t0 + sweepTime(for: 250.0)) * fs).rounded())
+        let segEnd = min(hp.count, Int(((t0 + sweepTime(for: 6000.0)) * fs).rounded()))
+        let frameLen = max(1, rate / 10) // 100 ms 帧
+        if segEnd - segStart >= frameLen * 6 {
+            var frameRMS: [Double] = []
+            var pos = segStart
+            while pos + frameLen <= segEnd {
+                frameRMS.append(sqrt(power(hp, pos, frameLen)))
+                pos += frameLen
+            }
+            let sorted = frameRMS.sorted()
+            let medianRMS = sorted[sorted.count / 2]
+            if medianRMS > 1e-6 {
+                var consecutiveDrops = 0
+                for v in frameRMS {
+                    if v < medianRMS * 0.15 {
+                        consecutiveDrops += 1
+                        if consecutiveDrops >= 3 { throw ProbeError.unstable }
+                    } else {
+                        consecutiveDrops = 0
+                    }
+                    if v > medianRMS * 8.0 { throw ProbeError.unstable }
                 }
             }
-            return sum / Double(blocks * freqs.count)
         }
-        var measured = [Double](), lowSNR = [Bool](), shaky = [Bool]()
-        for i in bands.indices {
-            // 手机与蓝牙音箱时钟独立。高频用约 200 个周期的短窗平均功率，
-            // 避免小幅频偏在长窗中相消，误把较强的高频判断为凹谷。
-            let size = min(n, Int(200 * fs / bands[i]))
-            let hw = hann(size)
-            let baseline = Int(0.75 * fs)
-            let bw = size <= baseline ? hw : hann(baseline)
-            let wp = starts.map { bandPower(i, $0, n, hw) }
-            let wdb = wp.map { 10 * log10($0 + 1e-20) }
-            let meanPower = wp.reduce(0, +) / Double(wp.count)
-            let basePower = bandPower(i, b0, baseline, bw)
-            let snrDB = 10 * log10((meanPower + 1e-20) / (basePower + 1e-20))
+
+        // 3. 沿扫频轨迹逐段做平顶 Tukey 窗 FFT 带内功率积分：
+        //    每段积分 [fc / 2^(1/4), fc * 2^(1/4)]，天然排除 2/3 次谐波并免疫蓝牙时钟微偏，
+        //    同时扣除 0.10–0.75 s 静音基线的同频带底噪功率。
+        let nfft = 16_384
+        let win = tukeyWindow(nfft, alpha: 0.25)
+        guard let fftSetup = vDSP_create_fftsetupD(vDSP_Length(14), FFTRadix(kFFTRadix2)) else {
+            throw ProbeError.insufficientData
+        }
+        defer { vDSP_destroy_fftsetupD(fftSetup) }
+
+        let b0 = Int((0.10 * fs).rounded())
+        let b1 = max(b0, Int((0.75 * fs).rounded()) - nfft)
+
+        var measured = [Double]()
+        var lowSNR = [Bool]()
+        measured.reserveCapacity(bands.count)
+        lowSNR.reserveCapacity(bands.count)
+
+        for fc in bands {
+            let tCenter = sweepTime(for: fc)
+            let refCenter = Int((tCenter * fs).rounded())
+            let sigCenter = Int(((t0 + tCenter) * fs).rounded())
+
+            let refP = bandFFTPower(refSweep, start: refCenter - nfft / 2, nfft: nfft,
+                                    log2n: 14, setup: fftSetup, window: win, fs: fs, fc: fc)
+            let sigP = bandFFTPower(samples, start: sigCenter - nfft / 2, nfft: nfft,
+                                    log2n: 14, setup: fftSetup, window: win, fs: fs, fc: fc)
+            let baseP0 = bandFFTPower(samples, start: b0, nfft: nfft,
+                                      log2n: 14, setup: fftSetup, window: win, fs: fs, fc: fc)
+            let baseP1 = bandFFTPower(samples, start: b1, nfft: nfft,
+                                      log2n: 14, setup: fftSetup, window: win, fs: fs, fc: fc)
+            let baseP = 0.5 * (baseP0 + baseP1)
+
+            let snrDB = 10.0 * log10((sigP + 1e-20) / (baseP + 1e-20))
             lowSNR.append(snrDB < 9.0)
-            shaky.append((wdb.max() ?? 0) - (wdb.min() ?? 0) > 4.5)
-            // 扣除基线底噪功率（与桌面端 dsp.py 一致），在 9–15 dB 信噪比下仍保持无偏估计。
-            let excess = max(meanPower - basePower, 1e-20)
-            measured.append(10 * log10(excess))
+            let excess = max(sigP - baseP, 1e-20)
+            measured.append(10.0 * log10(excess / max(refP, 1e-20)))
         }
+
         if mids.contains(where: { lowSNR[$0] }) { throw ProbeError.lowSNR }
-        if mids.contains(where: { shaky[$0] }) { throw ProbeError.unstable }
-        // A muted band can still have spectral leakage above a quiet ADC's
-        // noise floor. Do not try to equalize bands far below midrange.
-        // A missing anchor must not pull its own acceptance threshold down.
+
+        // 防止极低频/极高频滚降段的微弱泄漏被当作有效频响。
         let reference = max(mids.map { measured[$0] }.sorted()[1], measured.sorted()[bands.count / 2])
-        let poor = bands.indices.map { lowSNR[$0] || shaky[$0] || measured[$0] < reference - 35 }
+        let poor = bands.indices.map { lowSNR[$0] || measured[$0] < reference - 35.0 }
         if mids.contains(where: { poor[$0] }) { throw ProbeError.weakReference }
-        // 允许小型蓝牙音箱在极低频/极高频自然滚降（最多跳过 6 段，但须保留完整中频锚点及至少 4 个有效段）。
+        // 允许小型蓝牙音箱在极低频/极高频自然滚降（最多跳过 6 段，保留完整中频锚点及至少 4 个有效段）。
         if poor.filter({ $0 }).count > 6 {
-            throw shaky.filter({ $0 }).count > 6 ? ProbeError.unstable : ProbeError.lowSNR
+            throw ProbeError.lowSNR
         }
 
         return makeReport(measured: measured, poor: poor)
@@ -240,7 +266,165 @@ enum SpeakerProbe {
                              profile: profile)
     }
 
-    /// 二阶 250 Hz 巴特沃斯高通滤波器（仅用于起振包络与平台稳定性检测，不改变原始测量样本）。
+    // MARK: - vDSP FFT & Matched-Filter Sweep Alignment
+
+    private static func alignSweepStart(samples: [Float], refSweep: [Float], fs: Double) -> (Double, Double)? {
+        let nSig = samples.count
+        let chirpLen = Int((0.18 * fs).rounded())
+        let minPow2 = nextPow2(nSig + chirpLen)
+        let log2n = vDSP_Length(round(log2(Double(minPow2))))
+        let half = minPow2 / 2
+        guard let setup = vDSP_create_fftsetupD(log2n, FFTRadix(kFFTRadix2)) else { return nil }
+        defer { vDSP_destroy_fftsetupD(setup) }
+
+        var sigReal = [Double](repeating: 0, count: half)
+        var sigImag = [Double](repeating: 0, count: half)
+        for k in 0..<(nSig / 2) {
+            sigReal[k] = Double(samples[2 * k])
+            sigImag[k] = Double(samples[2 * k + 1])
+        }
+        if nSig % 2 == 1 { sigReal[nSig / 2] = Double(samples[nSig - 1]) }
+
+        sigReal.withUnsafeMutableBufferPointer { rBuf in
+            sigImag.withUnsafeMutableBufferPointer { iBuf in
+                var split = DSPDoubleSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                vDSP_fft_zripD(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+            }
+        }
+
+        let wChirp = hann(chirpLen)
+        var combined = [Double](repeating: 0, count: nSig)
+        let smoothK = max(1, Int((0.004 * fs).rounded()))
+
+        var tplReal = [Double](repeating: 0, count: half)
+        var tplImag = [Double](repeating: 0, count: half)
+        var prodReal = [Double](repeating: 0, count: half)
+        var prodImag = [Double](repeating: 0, count: half)
+
+        for fc in [500.0, 1000.0, 2000.0] {
+            let offset = Int((sweepTime(for: fc) * fs).rounded()) - chirpLen / 2
+            guard offset >= 0, offset + chirpLen <= refSweep.count else { continue }
+            for k in 0..<half { tplReal[k] = 0; tplImag[k] = 0 }
+            for k in 0..<chirpLen {
+                let v = Double(refSweep[offset + k]) * wChirp[k]
+                if k % 2 == 0 { tplReal[k / 2] = v } else { tplImag[k / 2] = v }
+            }
+            tplReal.withUnsafeMutableBufferPointer { rBuf in
+                tplImag.withUnsafeMutableBufferPointer { iBuf in
+                    var split = DSPDoubleSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                    vDSP_fft_zripD(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+                }
+            }
+
+            // 频域共轭相乘：Sig * conj(Tpl)
+            prodReal[0] = sigReal[0] * tplReal[0]
+            prodImag[0] = sigImag[0] * tplImag[0]
+            for k in 1..<half {
+                let ar = sigReal[k], ai = sigImag[k]
+                let br = tplReal[k], bi = tplImag[k]
+                prodReal[k] = ar * br + ai * bi
+                prodImag[k] = ai * br - ar * bi
+            }
+            prodReal.withUnsafeMutableBufferPointer { rBuf in
+                prodImag.withUnsafeMutableBufferPointer { iBuf in
+                    var split = DSPDoubleSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                    vDSP_fft_zripD(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Inverse))
+                }
+            }
+
+            // 取相关幅值并做 4 ms 滑动平均包络，再按已知偏移 offset 对齐回 t0 坐标。
+            var prefix = [Double](repeating: 0, count: nSig + 1)
+            for k in 0..<nSig {
+                let val = (k % 2 == 0) ? prodReal[k / 2] : prodImag[k / 2]
+                prefix[k + 1] = prefix[k] + abs(val)
+            }
+            let validCount = min(nSig - smoothK - offset, nSig)
+            guard validCount > 0 else { continue }
+            var peak = 0.0
+            for j in 0..<validCount {
+                let idx = offset + j
+                let avg = (prefix[idx + smoothK] - prefix[idx]) / Double(smoothK)
+                if avg > peak { peak = avg }
+            }
+            guard peak > 1e-12 else { continue }
+            let invPeak = 1.0 / peak
+            for j in 0..<validCount {
+                let idx = offset + j
+                combined[j] += ((prefix[idx + smoothK] - prefix[idx]) / Double(smoothK)) * invPeak
+            }
+        }
+
+        let loIdx = Int((0.75 * fs).rounded())
+        let hiIdx = min(nSig - Int((toneDuration * fs).rounded()) + Int((0.05 * fs).rounded()),
+                        Int((2.6 * fs).rounded()))
+        guard hiIdx > loIdx else { return nil }
+        var bestIdx = loIdx
+        var bestVal = -1.0
+        var windowVals: [Double] = []
+        windowVals.reserveCapacity((hiIdx - loIdx) / 16 + 1)
+        for i in loIdx..<hiIdx {
+            let v = combined[i]
+            if v > bestVal { bestVal = v; bestIdx = i }
+            if (i - loIdx) % 16 == 0 { windowVals.append(v) }
+        }
+        windowVals.sort()
+        let med = windowVals.isEmpty ? 0.0 : windowVals[windowVals.count / 2]
+        let ratio = bestVal / max(med, 1e-12)
+        return (Double(bestIdx) / fs, ratio)
+    }
+
+    private static func bandFFTPower(_ x: [Float], start: Int, nfft: Int, log2n: vDSP_Length,
+                                     setup: FFTSetupD, window: [Double], fs: Double, fc: Double) -> Double {
+        let half = nfft / 2
+        var real = [Double](repeating: 0, count: half)
+        var imag = [Double](repeating: 0, count: half)
+        let s0 = max(0, start)
+        let s1 = min(x.count, start + nfft)
+        if s1 > s0 {
+            for idx in s0..<s1 {
+                let j = idx - start
+                let v = Double(x[idx]) * window[j]
+                if j % 2 == 0 { real[j / 2] = v } else { imag[j / 2] = v }
+            }
+        }
+        real.withUnsafeMutableBufferPointer { rBuf in
+            imag.withUnsafeMutableBufferPointer { iBuf in
+                var split = DSPDoubleSplitComplex(realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                vDSP_fft_zripD(setup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
+            }
+        }
+        let df = fs / Double(nfft)
+        let quarterOct = pow(2.0, 0.25)
+        let lo = max(1, Int(ceil((fc / quarterOct) / df)))
+        let hi = min(half - 1, Int(floor((fc * quarterOct) / df)))
+        guard hi >= lo else { return 0 }
+        var sum = 0.0
+        for k in lo...hi {
+            sum += 0.25 * (real[k] * real[k] + imag[k] * imag[k])
+        }
+        return sum / Double(nfft * nfft)
+    }
+
+    private static func nextPow2(_ n: Int) -> Int {
+        var p = 1
+        while p < n { p <<= 1 }
+        return p
+    }
+
+    private static func tukeyWindow(_ n: Int, alpha: Double) -> [Double] {
+        var w = [Double](repeating: 1.0, count: n)
+        let edge = Int((alpha * Double(n - 1) / 2.0).rounded())
+        if edge > 0 {
+            for k in 0..<edge {
+                let taper = 0.5 * (1.0 - cos(.pi * Double(k) / Double(edge)))
+                w[k] = taper
+                w[n - 1 - k] = taper
+            }
+        }
+        return w
+    }
+
+    /// 二阶 250 Hz 巴特沃斯高通滤波器（仅用于中段连续性检测，不改变原始测量样本）。
     private static func highPass250Hz(_ x: [Float], fs: Double) -> [Float] {
         let w0 = 2.0 * .pi * 250.0 / fs
         let cosw = cos(w0)
@@ -272,16 +456,5 @@ enum SpeakerProbe {
     /// 周期型 Hann 窗。
     private static func hann(_ n: Int) -> [Double] {
         (0..<n).map { 0.5 - 0.5 * cos(2 * .pi * Double($0) / Double(n)) }
-    }
-
-    /// 加 Hann 窗的 Goertzel：估计频率 f 处正弦的峰值幅度（窗的相干增益为 0.5）。
-    private static func amplitude(_ x: [Float], _ s: Int, _ w: [Double], _ f: Double, _ fs: Double) -> Double {
-        let c = 2 * cos(2 * .pi * f / fs)
-        var s1 = 0.0, s2 = 0.0
-        for k in 0..<w.count {
-            let s0 = Double(x[s + k]) * w[k] + c * s1 - s2
-            s2 = s1; s1 = s0
-        }
-        return sqrt(max(s1 * s1 + s2 * s2 - c * s1 * s2, 0)) * 4 / Double(w.count)
     }
 }

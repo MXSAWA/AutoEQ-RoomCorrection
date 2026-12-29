@@ -74,6 +74,9 @@ final class Connection {
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.allowsCellularAccess = false
+        config.waitsForConnectivity = false
+        // 强制局域网直连，不走 iPhone Wi-Fi HTTP 代理，避免局域网配对被代理拦截超时。
+        config.connectionProxyDictionary = [:]
         config.timeoutIntervalForResource = 30
         let pinned = PinnedEndpoint(invitation)
         endpoint = pinned
