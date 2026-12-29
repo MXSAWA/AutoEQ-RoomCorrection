@@ -56,6 +56,8 @@ struct PresetView: View {
                                         .padding(.vertical, 4)
                                         .background(StudioTheme.accent.opacity(0.14), in: Capsule())
                                 }
+                                .frame(minHeight: 40)
+                                .contentShape(Rectangle())
                             }
                             .disabled(player.output == nil)
                             .swipeActions(allowsFullSwipe: false) {

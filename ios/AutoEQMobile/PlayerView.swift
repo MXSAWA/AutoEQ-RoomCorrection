@@ -83,59 +83,24 @@ struct PlayerView: View {
     }
 
     var body: some View {
-        ZStack {
-            StudioCanvas()
-            ScrollView {
-                VStack(spacing: 14) {
-                    compactOutputDock
-                    switch tab {
-                    case .measure:
-                        measureTab
-                    case .tune:
-                        tuneTab
-                    case .listen:
-                        listenTab
-                    case .report:
-                        reportTab
-                    }
-                    Text("EQ 仅作用于本应用内参考信号与本地音频监听，不修改原文件或其他 App 输出；原声、仅低频与完整模式共用相同前级余量。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 4)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 14)
-            }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            floatingTabBar
-        }
-        .navigationTitle("AutoEQ")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    presets = true
-                } label: {
-                    Image(systemName: "bookmark.fill")
-                }
-                .disabled(calibration.busy || player.isBlindSessionActive)
-                .accessibilityLabel("预设库")
+        TabView(selection: tabSelection) {
+            tabShell(for: .measure) { measureTab }
+                .tabItem { Label(Tab.measure.title, systemImage: Tab.measure.symbol) }
+                .tag(Tab.measure)
 
-                if let onOpenCompanion {
-                    Button {
-                        ambientMeter.stop()
-                        onOpenCompanion()
-                    } label: {
-                        Image(systemName: "qrcode.viewfinder")
-                    }
-                    .disabled(calibration.busy || player.isBlindSessionActive)
-                    .accessibilityLabel("连接电脑伴侣")
-                }
-            }
+            tabShell(for: .tune) { tuneTab }
+                .tabItem { Label(Tab.tune.title, systemImage: Tab.tune.symbol) }
+                .tag(Tab.tune)
+
+            tabShell(for: .listen) { listenTab }
+                .tabItem { Label(Tab.listen.title, systemImage: Tab.listen.symbol) }
+                .tag(Tab.listen)
+
+            tabShell(for: .report) { reportTab }
+                .tabItem { Label(Tab.report.title, systemImage: Tab.report.symbol) }
+                .tag(Tab.report)
         }
+        .tint(StudioTheme.accent)
         .sheet(isPresented: $presets) { PresetView(player: player) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case .success(let url) = result { player.load(url) }
@@ -187,7 +152,63 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - Top Compact Output Dock & Floating Liquid Glass Tab Bar
+    private var tabSelection: Binding<Tab> {
+        Binding(
+            get: { tab },
+            set: { next in
+                guard !calibration.busy && !player.isBlindSessionActive else { return }
+                tab = next
+            }
+        )
+    }
+
+    private func tabShell<Content: View>(for _: Tab, @ViewBuilder content: () -> Content) -> some View {
+        NavigationStack {
+            ZStack {
+                StudioCanvas()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        compactOutputDock
+                        content()
+                        Text("EQ 仅作用于本应用内参考信号与本地音频监听，不修改原文件或其他 App 输出；原声、仅低频与完整模式共用相同前级余量。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
+                }
+            }
+            .navigationTitle("AutoEQ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        presets = true
+                    } label: {
+                        Image(systemName: "bookmark.fill")
+                    }
+                    .disabled(calibration.busy || player.isBlindSessionActive)
+                    .accessibilityLabel("预设库")
+
+                    if let onOpenCompanion {
+                        Button {
+                            ambientMeter.stop()
+                            onOpenCompanion()
+                        } label: {
+                            Image(systemName: "qrcode.viewfinder")
+                        }
+                        .disabled(calibration.busy || player.isBlindSessionActive)
+                        .accessibilityLabel("连接电脑伴侣")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Top Compact Output Dock
 
     private var compactOutputDock: some View {
         let isBT = player.output?.isBluetooth == true
@@ -224,94 +245,13 @@ struct PlayerView: View {
             Spacer(minLength: 4)
 
             OutputPicker()
-                .frame(width: 40, height: 40)
+                .frame(width: 44, height: 44)
                 .disabled(calibration.busy || player.isBlindSessionActive)
                 .accessibilityLabel("选择音频输出")
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .studioGlassCard(cornerRadius: 20, interactive: true)
-    }
-
-    @ViewBuilder
-    private var floatingTabBar: some View {
-        let locked = calibration.busy || player.isBlindSessionActive
-        let barTint = Color(red: 0.032, green: 0.072, blue: 0.155).opacity(0.76)
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: 8) {
-                tabBarContent
-                    .padding(6)
-                    .glassEffect(.regular.tint(barTint), in: Capsule())
-                    .overlay(
-                        Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.8)
-                    )
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 6)
-            .disabled(locked)
-            .opacity(locked ? 0.55 : 1)
-        } else {
-            tabBarContent
-                .padding(6)
-                .background(.ultraThinMaterial, in: Capsule())
-                .background(barTint, in: Capsule())
-                .overlay(
-                    Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.9)
-                )
-                .shadow(color: .black.opacity(0.40), radius: 14, y: 6)
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-                .padding(.bottom, 6)
-                .disabled(locked)
-                .opacity(locked ? 0.55 : 1)
-        }
-    }
-
-    private var tabBarContent: some View {
-        HStack(spacing: 4) {
-            ForEach(Tab.allCases) { item in
-                let selected = tab == item
-                Button {
-                    tab = item
-                } label: {
-                    VStack(spacing: 3) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: item.symbol)
-                                .font(.system(size: 16, weight: selected ? .semibold : .medium))
-                            if item == .report && player.report != nil && !selected {
-                                Circle()
-                                    .fill(StudioTheme.accent)
-                                    .frame(width: 6, height: 6)
-                                    .offset(x: 4, y: -2)
-                            }
-                        }
-                        Text(item.title)
-                            .font(.caption2.weight(selected ? .semibold : .medium))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    .foregroundStyle(selected ? StudioTheme.inkOnAccent : Color.white.opacity(0.76))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 8)
-                    .background(
-                        LinearGradient(
-                            colors: selected
-                                ? [StudioTheme.accent, Color(red: 0.16, green: 0.78, blue: 0.70)]
-                                : [.clear, .clear],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().strokeBorder(selected ? .white.opacity(0.35) : .clear, lineWidth: 0.7)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
+        .studioGlassCard(cornerRadius: 20)
     }
 
     // MARK: - Tab 1: Measure (Studio Workflow Hero + Spatial Capture + Ambient Noise Check)
@@ -901,17 +841,17 @@ struct PlayerView: View {
                     .foregroundStyle(StudioTheme.amber)
             }
 
-            Text("提示：双击任一频段数值可将该段快速归零（0.0 dB）。")
+            Text("拖动滑块实时调节十段增益，原声、仅低频与完整模式共用相同前级余量。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
-            VStack(spacing: 4) {
+            VStack(spacing: 8) {
                 ForEach(player.frequencies.indices, id: \.self) { i in
                     bandRow(i)
                 }
             }
 
-            AdaptiveActionRow(spacing: 8) {
+            AdaptiveActionRow(spacing: 10) {
                 Button { confirmReset = true } label: {
                     Label("重置全部", systemImage: "arrow.counterclockwise")
                 }
@@ -988,21 +928,15 @@ struct PlayerView: View {
                     .foregroundStyle(.secondary)
             }
 
-            AdaptiveActionRow(spacing: 8) {
+            AdaptiveActionRow(spacing: 10) {
                 ForEach(AuditionTrack.allCases) { track in
                     let selected = player.source == .builtin(track)
                     Button {
                         player.selectBuiltIn(track)
                     } label: {
                         Text(track.title)
-                            .font(.caption.weight(selected ? .semibold : .medium))
-                            .foregroundStyle(selected ? StudioTheme.accent : Color.primary)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity, minHeight: 38)
-                            .padding(.horizontal, 8)
-                            .studioGlassPill(active: selected)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(StudioGlassButtonStyle(active: selected))
                     .disabled(player.isBlindSessionActive)
                     .accessibilityAddTraits(selected ? .isSelected : [])
                 }
@@ -1440,15 +1374,9 @@ struct PlayerView: View {
         let freqLabel = Text(freqText)
             .fontWeight(.medium)
             .fixedSize(horizontal: true, vertical: false)
-            .onTapGesture(count: 2) {
-                if activeInMode { player.resetBand(i) }
-            }
         let gainLabel = Text(gainText)
             .foregroundStyle(!available ? StudioTheme.amber : (activeInMode ? StudioTheme.accent : Color.secondary))
             .fixedSize(horizontal: true, vertical: false)
-            .onTapGesture(count: 2) {
-                if activeInMode { player.resetBand(i) }
-            }
         let slider = Slider(value: Binding(get: { player.gains[i] }, set: { player.setBand(i, $0) }),
                             in: -6...6, step: 0.1)
             .tint(activeInMode ? StudioTheme.accent : .secondary)

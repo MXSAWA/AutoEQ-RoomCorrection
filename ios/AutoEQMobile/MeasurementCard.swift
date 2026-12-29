@@ -131,7 +131,7 @@ struct MeasurementCard: View {
 
     private var layerToggleBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 layerChip(title: "实测", color: StudioTheme.accent, active: $showMeasured)
                 layerChip(title: "目标", color: StudioTheme.amber, active: $showTarget)
                 layerChip(title: "预估", color: .white.opacity(0.85), active: $showPredicted)
@@ -139,6 +139,7 @@ struct MeasurementCard: View {
                     layerChip(title: "复测", color: StudioTheme.sky, active: $showVerified)
                 }
             }
+            .padding(.vertical, 2)
         }
     }
 
@@ -146,22 +147,25 @@ struct MeasurementCard: View {
         Button {
             active.wrappedValue.toggle()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Circle()
-                    .fill(active.wrappedValue ? color : Color.white.opacity(0.22))
+                    .fill(active.wrappedValue ? color : Color.white.opacity(0.24))
                     .frame(width: 7, height: 7)
                 Text(title)
-                    .font(.caption2.weight(.semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(active.wrappedValue ? Color.primary : Color.secondary)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(active.wrappedValue ? color.opacity(0.14) : Color.white.opacity(0.05), in: Capsule())
+            .padding(.horizontal, 12)
+            .frame(minHeight: 38)
+            .background(active.wrappedValue ? color.opacity(0.16) : Color.white.opacity(0.06), in: Capsule())
             .overlay(
-                Capsule().strokeBorder(active.wrappedValue ? color.opacity(0.45) : .white.opacity(0.10), lineWidth: 0.7)
+                Capsule()
+                    .strokeBorder(active.wrappedValue ? color.opacity(0.50) : .white.opacity(0.12), lineWidth: 0.8)
+                    .allowsHitTesting(false)
             )
+            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(StudioInstantTapButtonStyle())
         .accessibilityAddTraits(active.wrappedValue ? .isSelected : [])
     }
 

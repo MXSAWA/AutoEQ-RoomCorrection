@@ -5,12 +5,12 @@ import AVFoundation
 struct AutoEQMobileApp: App {
     var body: some Scene {
         WindowGroup {
-            NavigationStack {
+            Group {
                 #if DEBUG && targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--preview-player") {
                     BluetoothStudioRoot(initialTab: .tune)
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-report") {
-                    PreviewReportView()
+                    NavigationStack { PreviewReportView() }
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-large") {
                     BluetoothStudioRoot(initialTab: .tune).environment(\.dynamicTypeSize, .accessibility1)
                 } else {
@@ -178,7 +178,7 @@ private struct DesktopCompanionSheet: View {
         .padding(16)
         .studioGlassCard()
 
-        Text("提示：若局域网扫码连接超时，请在 Windows AutoEQ「连接手机」窗口内使用临时放行或确认 Windows 防火墙允许 AutoEQ 入站。")
+        Text("提示：Windows 防火墙默认拦截未放行的局域网入站连接（尤其在公用 Wi-Fi 下）。请先在 Windows AutoEQ「连接手机」窗口点「临时放行手机」，或在可信家庭专用网络中为 AutoEQ.exe 开启入站放行。")
             .font(.caption)
             .foregroundStyle(.secondary)
             .padding(.horizontal, 4)
@@ -327,9 +327,12 @@ struct PrimaryActionButtonStyle: ButtonStyle {
                 in: Capsule()
             )
             .overlay(
-                Capsule().strokeBorder(.white.opacity(isEnabled ? 0.38 : 0.08), lineWidth: 0.8)
+                Capsule()
+                    .strokeBorder(.white.opacity(isEnabled ? 0.38 : 0.08), lineWidth: 0.8)
+                    .allowsHitTesting(false)
             )
-            .opacity(configuration.isPressed ? 0.86 : 1)
+            .contentShape(Capsule())
+            .opacity(configuration.isPressed ? 0.78 : 1)
     }
 }
 
