@@ -1,6 +1,7 @@
 //  LocalLink.m  (AutoEQ) -- see LocalLink.h for the security model and provenance (MIT-0).
 
 #import "LocalLink.h"
+#import <TargetConditionals.h>
 #import <Security/Security.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
@@ -95,9 +96,46 @@ static BOOL IoFull(int fd, uint8_t *buf, size_t n, BOOL isWrite, uint64_t deadli
 }
 
 static NSURL *_Nullable CredURL(void) {
+#if TARGET_OS_OSX && defined(AUTOEQ_LINK_TEST)
+    const char *envDir = getenv("AUTOEQ_LINK_TEST_DIR");
+    if (envDir && envDir[0] == '/') {
+        struct stat st;
+        if (lstat(envDir, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid()) {
+            NSString *dir = [[NSFileManager defaultManager]
+                stringWithFileSystemRepresentation:envDir length:strlen(envDir)];
+            if (dir.length > 0) {
+                return [[NSURL fileURLWithPath:dir isDirectory:YES]
+                    URLByAppendingPathComponent:@MDP_LINK_CRED_FILE];
+            }
+        }
+        return nil;
+    }
+    static NSURL *fallbackURL = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *tpl = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:@"autoeq-link-test.XXXXXX"];
+        char *buf = strdup(tpl.fileSystemRepresentation);
+        if (buf) {
+            char *made = mkdtemp(buf);
+            if (made) {
+                chmod(made, 0700);
+                NSString *dir = [[NSFileManager defaultManager]
+                    stringWithFileSystemRepresentation:made length:strlen(made)];
+                if (dir.length > 0) {
+                    fallbackURL = [[NSURL fileURLWithPath:dir isDirectory:YES]
+                        URLByAppendingPathComponent:@MDP_LINK_CRED_FILE];
+                }
+            }
+            free(buf);
+        }
+    });
+    return fallbackURL;
+#else
     NSURL *base = [[NSFileManager defaultManager]
         containerURLForSecurityApplicationGroupIdentifier:@MDP_LINK_APP_GROUP];
     return base ? [base URLByAppendingPathComponent:@MDP_LINK_CRED_FILE] : nil;
+#endif
 }
 
 /// Reads the 64-byte credential file directly into a caller-supplied buffer (read-only, no symlink).
@@ -473,8 +511,13 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     }
     NSMutableData *data = [NSMutableData dataWithBytes:cred length:sizeof(cred)];
     NSError *err = nil;
+#if TARGET_OS_OSX && defined(AUTOEQ_LINK_TEST)
+    NSDataWritingOptions writeOpts = NSDataWritingAtomic;
+#else
+    NSDataWritingOptions writeOpts = NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication;
+#endif
     BOOL wrote = [data writeToURL:u
-                          options:NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication
+                          options:writeOpts
                             error:&err];
     SecureZero(data.mutableBytes, data.length);
     if (!wrote) {
@@ -484,6 +527,9 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
         close(fd);
         return NO;
     }
+#if TARGET_OS_OSX && defined(AUTOEQ_LINK_TEST)
+    chmod(u.fileSystemRepresentation, 0600);
+#endif
     [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
     memcpy(_cred, cred, sizeof(cred));
     SecureZero(cred, sizeof(cred));

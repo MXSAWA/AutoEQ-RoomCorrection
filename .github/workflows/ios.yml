@@ -84,3 +84,20 @@ jobs:
           retention-days: 14
           # Missing images fail a green run but only warn when tests already failed.
           if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+
+  media-output:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test, build, verify, and package iOS 27 media output IPA
+        run: bash ios/MediaOutput/build-device.sh
+      - name: Upload iOS 27 media output unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoEQ-iOS27-unsigned-ipa
+          path: ${{ runner.temp }}/AutoEQ-iOS27-unsigned.ipa
+          retention-days: 14
+          if-no-files-found: error
