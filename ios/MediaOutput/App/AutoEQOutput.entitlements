@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Deliberately NO com.apple.developer.media-device-extension here: it belongs to the
+	     extension only (the key on the main app can make AVAudioSession playback fail). -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.mxsawa.AutoEQMobile</string>
+	</array>
+</dict>
+</plist>
