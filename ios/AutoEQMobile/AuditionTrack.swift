@@ -1,7 +1,7 @@
 import AVFoundation
 import Foundation
 
-/// 内置免版权试音片段，测完即可零门槛做原声 / 校正 A/B 对比。
+/// 内置确定性参考信号，用于无损对比原声、仅低频校正与完整方案。
 enum AuditionTrack: String, CaseIterable, Identifiable, Sendable {
     case bass
     case chords
@@ -15,17 +15,17 @@ enum AuditionTrack: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .bass: "低音贝斯"
-        case .chords: "人声和弦"
-        case .pink: "粉红噪声"
+        case .bass: "低频贝斯脉冲"
+        case .chords: "中高频和弦"
+        case .pink: "宽带粉红噪声"
         }
     }
 
     var subtitle: String {
         switch self {
-        case .bass: "55–180 Hz 贝斯与鼓点 · 听低频收紧与驻波"
-        case .chords: "260 Hz–6 kHz 泛音和弦 · 听人声清晰度与明暗"
-        case .pink: "30 Hz–16 kHz 宽带粉噪 · 听整体音色平衡"
+        case .bass: "55–180 Hz · 检验低频收敛与驻波控制"
+        case .chords: "260 Hz–6 kHz · 检验中频衔接与高频清晰度"
+        case .pink: "30 Hz–16 kHz · 检验全频段音色平衡"
         }
     }
 

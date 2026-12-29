@@ -2,32 +2,105 @@ import AVFoundation
 import Combine
 import UIKit
 
-struct SpeakerTake {
+struct SpeakerTake: Equatable, Sendable {
     let report: SpeakerProbe.Report
     let systemVolume: Float
     let rate: Int
 }
 
-struct Verification {
+struct Verification: Equatable, Sendable {
+    struct BandDelta: Equatable, Sendable {
+        let index: Int
+        let hz: Double
+        let deltaDB: Float
+    }
+
+    struct ResidualProposal: Equatable, Sendable {
+        let gains: [Float]
+        let changedBands: [BandDelta]
+        let currentRMS: Double
+        let predictedRMS: Double
+    }
+
     let reference: SpeakerTake
     let measured: SpeakerTake
     let included: [Int]
+    let targetDB: [Double]
     let beforeDB: Double
     let afterDB: Double
+    let beforeRMS: Double
+    let afterRMS: Double
 
-    init?(reference: SpeakerTake, measured: SpeakerTake) {
+    init?(reference: SpeakerTake, measured: SpeakerTake, targetDB customTarget: [Double]? = nil) {
+        let target = customTarget ?? reference.report.targetDB
         guard reference.rate == measured.rate,
-              abs(reference.systemVolume - measured.systemVolume) < 0.01 else { return nil }
+              abs(reference.systemVolume - measured.systemVolume) < 0.01,
+              target.count == SpeakerProbe.bands.count else { return nil }
         let indices = SpeakerProbe.bands.indices.filter { reference.report.trusted[$0] && measured.report.trusted[$0] }
         guard indices.count >= 6 else { return nil }
-        func error(_ r: SpeakerProbe.Report) -> Double {
-            indices.reduce(0.0) { $0 + abs(r.relativeDB[$1] - r.targetDB[$1]) } / Double(indices.count)
+        func mae(_ r: SpeakerProbe.Report) -> Double {
+            indices.reduce(0.0) { $0 + abs(r.relativeDB[$1] - target[$1]) } / Double(indices.count)
+        }
+        func rms(_ r: SpeakerProbe.Report) -> Double {
+            let sq = indices.reduce(0.0) { acc, i in
+                let d = r.relativeDB[i] - target[i]
+                return acc + d * d
+            }
+            return sqrt(sq / Double(indices.count))
         }
         self.reference = reference
         self.measured = measured
         included = indices
-        beforeDB = error(reference.report)
-        afterDB = error(measured.report)
+        targetDB = target
+        beforeDB = mae(reference.report)
+        afterDB = mae(measured.report)
+        beforeRMS = rms(reference.report)
+        afterRMS = rms(measured.report)
+    }
+
+    /// 依据已验证复测残差提出一次保守微调（对标桌面端 review.residual_filters 安全护栏）。
+    func residualRefinement(currentGains: [Float], sampleRate: Double,
+                            mode: EQPlan.AuditionMode = .full) -> ResidualProposal? {
+        guard mode != .original, included.count >= 6, afterRMS >= 0.8 else { return nil }
+        let curPlan = EQPlan(gains: currentGains, sampleRate: sampleRate)
+        var nextGains = curPlan.gains
+        for i in included where curPlan.bandEnabled(i, mode: mode) {
+            let hz = SpeakerProbe.bands[i]
+            let residual = measured.report.relativeDB[i] - targetDB[i]
+            guard abs(residual) >= 0.6 else { continue }
+            var step = max(-1.5, min(1.5, -0.5 * residual))
+            if hz < 60 || hz > 12_000 { step = min(step, 0) }
+            if residual < -5.0 { step = min(step, 0) }
+            var candidate = Float(((Double(nextGains[i]) + step) * 10).rounded() / 10)
+            candidate = min(3.0, max(-5.0, candidate))
+            if hz < 60 || hz > 12_000 { candidate = min(0, candidate) }
+            nextGains[i] = candidate
+        }
+        let newPlan = EQPlan(gains: nextGains, sampleRate: sampleRate)
+        var changes: [BandDelta] = []
+        for i in SpeakerProbe.bands.indices {
+            let d = nextGains[i] - curPlan.gains[i]
+            if abs(d) >= 0.2 {
+                changes.append(BandDelta(index: i, hz: SpeakerProbe.bands[i], deltaDB: Float((d * 10).rounded() / 10)))
+            }
+        }
+        guard !changes.isEmpty else { return nil }
+        var maxShift = 0.0
+        for hz in SpeakerProbe.bands {
+            let shift = abs(newPlan.responseDB(at: hz, mode: mode) - curPlan.responseDB(at: hz, mode: mode))
+            maxShift = max(maxShift, shift)
+        }
+        guard maxShift <= 2.5 else { return nil }
+        let sq = included.reduce(0.0) { acc, i in
+            let hz = SpeakerProbe.bands[i]
+            let delta = newPlan.responseDB(at: hz, mode: mode) - curPlan.responseDB(at: hz, mode: mode)
+            let err = (measured.report.relativeDB[i] + delta) - targetDB[i]
+            return acc + err * err
+        }
+        let predictedRMS = sqrt(sq / Double(included.count))
+        guard afterRMS - predictedRMS >= 0.15 else { return nil }
+        return ResidualProposal(gains: nextGains, changedBands: changes,
+                                currentRMS: afterRMS, predictedRMS: predictedRMS)
     }
 }
 
@@ -48,8 +121,8 @@ final class SpeakerCalibration: ObservableObject {
     private var played = false
     private var receiving = false
 
-    func start(outputID: String, correction: [Float]? = nil, reference: SpeakerTake? = nil,
-               onResult: @escaping (SpeakerTake) -> Void) {
+    func start(outputID: String, correction: [Float]? = nil, mode: EQPlan.AuditionMode = .full,
+               reference: SpeakerTake? = nil, onResult: @escaping (SpeakerTake) -> Void) {
         guard !busy else { return }
         task?.cancel()
         let id = UUID()
@@ -58,7 +131,7 @@ final class SpeakerCalibration: ObservableObject {
         receiving = false
         busy = true
         message = "正在准备测量…"
-        task = Task { [weak self] in await self?.run(id, outputID, correction, reference, onResult) }
+        task = Task { [weak self] in await self?.run(id, outputID, correction, mode, reference, onResult) }
     }
 
     func cancel() {
@@ -85,8 +158,8 @@ final class SpeakerCalibration: ObservableObject {
         if token == id { played = true }
     }
 
-    private func run(_ id: UUID, _ outputID: String, _ correction: [Float]?, _ reference: SpeakerTake?,
-                     _ onResult: @escaping (SpeakerTake) -> Void) async {
+    private func run(_ id: UUID, _ outputID: String, _ correction: [Float]?, _ mode: EQPlan.AuditionMode,
+                     _ reference: SpeakerTake?, _ onResult: @escaping (SpeakerTake) -> Void) async {
         do {
             guard await AVAudioApplication.requestRecordPermission() else {
                 throw Failure(text: "未获得麦克风权限，请在“设置”中开启")
@@ -125,9 +198,9 @@ final class SpeakerCalibration: ObservableObject {
                 throw Failure(text: "麦克风采样率不受支持（仅支持 44.1/48 kHz）")
             }
             if let reference {
-                guard correction != nil, reference.rate == Int(rate),
+                guard reference.rate == Int(rate),
                       abs(reference.systemVolume - volume) < 0.01 else {
-                    throw Failure(text: "复测需保持相同采样率和音量。请恢复初测音量，或重新测量。")
+                    throw Failure(text: "多点补测与复测须保持相同采样率和系统音量。请恢复主听位音量，或重新测量。")
                 }
             }
             let stimulus = await Task.detached(priority: .userInitiated) {
@@ -147,7 +220,7 @@ final class SpeakerCalibration: ObservableObject {
                 engine.attach(eq)
                 engine.connect(player, to: eq, format: mono)
                 engine.connect(eq, to: engine.mainMixerNode, format: mono)
-                EQPlan(gains: correction, sampleRate: rate).apply(to: eq, enabled: true)
+                EQPlan(gains: correction, sampleRate: rate).apply(to: eq, mode: mode)
             } else {
                 engine.connect(player, to: engine.mainMixerNode, format: mono)
             }

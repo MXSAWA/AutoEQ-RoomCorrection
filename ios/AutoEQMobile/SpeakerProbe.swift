@@ -147,21 +147,89 @@ enum SpeakerProbe {
 
     private static let mids = [4, 5, 6]                                       // 500 Hz、1 kHz、2 kHz 作为锚点
 
+    /// 多点空间平均结果：记录合成频响、参与测点数、各频段空间跨度及局部抵消保护状态。
+    struct SpatialReport: Equatable, Sendable {
+        let report: Report
+        let pointCount: Int
+        let spreadDB: [Double]
+        let nullProtected: [Bool]
+        let profile: TargetProfile
+    }
+
     /// Pure target/gain step of `report`; both arrays must have `bands.count` entries.
-    static func makeReport(measured: [Double], poor: [Bool]) -> Report {
+    static func makeReport(measured: [Double], poor: [Bool],
+                           profile: TargetProfile = .default,
+                           nullProtected: [Bool]? = nil) -> Report {
         precondition(measured.count == bands.count && poor.count == bands.count)
-        // 平缓下降的房间目标曲线：以 1 kHz 为中心，每倍频程 0.8 dB，限制在 ±3 dB。
-        let target = bands.map { min(3, max(-3, -0.8 * log2($0 / 1000))) }
+        let target = profile.targetDB(for: bands)
         let dev = bands.indices.map { measured[$0] - target[$0] }
         let anchor = mids.map { dev[$0] }.reduce(0, +) / Double(mids.count)  // 相对响应，以中频为基准
+        let strength = profile.strength.factor
         let gains: [Float] = bands.indices.map { i in
             guard !poor[i] else { return 0 }
-            var g = min(3, max(-5, 0.7 * (anchor - dev[i])))                  // 只校正 70%，增益限制在 [-5, +3]
+            var g = min(3, max(-5, strength * (anchor - dev[i])))
             if bands[i] < 60 || bands[i] > 12000 { g = min(g, 0) }
+            if nullProtected?.indices.contains(i) == true, nullProtected?[i] == true {
+                g = min(g, 0)
+            }
             return Float((g * 10).rounded() / 10)
         }
         return Report(relativeDB: measured.map { $0 - anchor }, targetDB: target,
                       trusted: poor.map { !$0 }, gains: gains)
+    }
+
+    /// 合并 1–3 个听音位置测量（功率域平均），并在位置方差 > 5 dB 时自动禁止正向提升以防追逐局部抵消。
+    static func combine(takes: [SpeakerTake], profile: TargetProfile = .default) -> SpatialReport? {
+        guard let main = takes.first else { return nil }
+        let validTakes = takes.filter {
+            $0.rate == main.rate && abs($0.systemVolume - main.systemVolume) < 0.01
+        }
+        guard !validTakes.isEmpty else { return nil }
+        if validTakes.count == 1 {
+            let r = validTakes[0].report
+            let poor = r.trusted.map { !$0 }
+            let rebuilt = makeReport(measured: r.relativeDB, poor: poor, profile: profile)
+            return SpatialReport(report: rebuilt,
+                                 pointCount: 1,
+                                 spreadDB: Array(repeating: 0, count: bands.count),
+                                 nullProtected: Array(repeating: false, count: bands.count),
+                                 profile: profile)
+        }
+
+        let required = max(2, validTakes.count - 1)
+        var averaged = [Double](repeating: 0, count: bands.count)
+        var poor = [Bool](repeating: false, count: bands.count)
+        var spreads = [Double](repeating: 0, count: bands.count)
+        var nullProtected = [Bool](repeating: false, count: bands.count)
+
+        for i in bands.indices {
+            let vals = validTakes.compactMap { take -> Double? in
+                guard take.report.trusted.indices.contains(i),
+                      take.report.relativeDB.indices.contains(i),
+                      take.report.trusted[i],
+                      take.report.relativeDB[i].isFinite else { return nil }
+                return take.report.relativeDB[i]
+            }
+            guard vals.count >= required else {
+                poor[i] = true
+                continue
+            }
+            // 声学能量功率域平均，避免单点深谷拉偏整体空间响应。
+            let meanPower = vals.reduce(0.0) { $0 + pow(10.0, $1 / 10.0) } / Double(vals.count)
+            averaged[i] = 10.0 * log10(max(meanPower, 1e-12))
+            let spread = (vals.max() ?? 0) - (vals.min() ?? 0)
+            spreads[i] = spread
+            if spread > 5.0 {
+                nullProtected[i] = true
+            }
+        }
+        guard mids.allSatisfy({ !poor[$0] }) else { return nil }
+        let combined = makeReport(measured: averaged, poor: poor, profile: profile, nullProtected: nullProtected)
+        return SpatialReport(report: combined,
+                             pointCount: validTakes.count,
+                             spreadDB: spreads,
+                             nullProtected: nullProtected,
+                             profile: profile)
     }
 
     /// 均方值，范围为 x[s..<s+n]。

@@ -113,13 +113,13 @@ private struct Studio: View {
             }.buttonStyle(PrimaryActionButtonStyle())
         }.card()
         VStack(alignment: .leading, spacing: 14) {
-            homeHeader(title: "蓝牙音箱", systemImage: "hifispeaker.2.fill")
-            Text("无需电脑，测量蓝牙音箱并生成人话声学诊断与十段 EQ。内置贝斯、和弦与粉噪可直接做 A/B 对比，也支持导出参数给其他播放器。")
+            homeHeader(title: "蓝牙音箱独立校准", systemImage: "hifispeaker.2.fill")
+            Text("无需连接电脑，支持 1–3 点空间测量、室内目标曲线调节、十段参量均衡、参考信号三态监听与三轮盲听校验，并可导出通用 EQ 配置。")
                 .font(.callout)
             NavigationLink {
                 PlayerView()
             } label: {
-                Label("测量与 A/B 试听", systemImage: "slider.horizontal.3")
+                Label("进入蓝牙音箱工作台", systemImage: "slider.horizontal.3")
                     .font(.headline)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
@@ -321,7 +321,8 @@ private struct PreviewReportView: View {
                     .background(.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     MeasurementCard(report: Self.before.report,
                                     verification: Verification(reference: Self.before, measured: Self.after),
-                                    speakerName: "模拟蓝牙音箱")
+                                    speakerName: "桌面参考蓝牙音箱",
+                                    profile: .default)
                 }
                 .padding(16)
             }

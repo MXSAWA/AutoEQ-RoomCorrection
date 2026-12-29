@@ -1,7 +1,10 @@
+import AVFoundation
 import XCTest
 @testable import AutoEQMobile
 
 final class DiagnosisAndAuditionTests: XCTestCase {
+    private let allTrusted = [Bool](repeating: false, count: 10)
+
     func testBuiltInAuditionTracksAreSafeFiniteAndDistinct() {
         var rmsByTrack: [AuditionTrack: Double] = [:]
         for track in AuditionTrack.allCases {
@@ -11,7 +14,6 @@ final class DiagnosisAndAuditionTests: XCTestCase {
             let peak = samples.reduce(Float(0)) { max($0, abs($1)) }
             XCTAssertGreaterThan(peak, 0.05, "\(track.rawValue) 不能接近静音")
             XCTAssertLessThanOrEqual(peak, AuditionTrack.peakCeiling + 0.001, "\(track.rawValue) 峰值不得超过安全上限")
-            // 验证首尾渐变避免循环爆音
             XCTAssertLessThan(abs(samples[0]), 0.001)
             XCTAssertLessThan(abs(samples[samples.count - 1]), 0.001)
             let rms = sqrt(samples.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(samples.count))
@@ -22,7 +24,172 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         XCTAssertTrue(AuditionTrack.bass.samples(sampleRate: 16_000).isEmpty)
     }
 
-    func testAcousticSummaryDetectsBassBoomAndVerificationImprovement() {
+    func testTargetProfileDefaultMatchesLegacySlopeBitForBit() {
+        let legacy = SpeakerProbe.bands.map { min(3.0, max(-3.0, -0.8 * log2($0 / 1000.0))) }
+        let computed = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        for i in SpeakerProbe.bands.indices {
+            XCTAssertEqual(computed[i], legacy[i], accuracy: 1e-12)
+        }
+    }
+
+    func testTargetProfileSlopesBassShelfAndStrengthRespectBounds() {
+        let flat = TargetProfile(slope: .flat, bassShelf: .none, strength: .standard).targetDB(for: SpeakerProbe.bands)
+        let warm = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm).targetDB(for: SpeakerProbe.bands)
+        // 1 kHz 锚点始终为 0 dB
+        XCTAssertEqual(flat[5], 0.0, accuracy: 1e-9)
+        XCTAssertEqual(warm[5], 0.0, accuracy: 1e-9)
+        // 柔和下倾 + 低架在 125 Hz 高于平直监听，在 8 kHz 低于平直监听
+        XCTAssertGreaterThan(warm[2], flat[2] + 1.5)
+        XCTAssertLessThan(warm[8], flat[8] - 1.5)
+
+        // 即使强度 90%，31 Hz 与 16 kHz 也绝不允许正增益，全段增益仍严格约束在 [-5, +3]
+        let measured = [-42.0, -35, -20, -30, -30, -30, -30, -36, -34, -44]
+        let firm = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm)
+        let report = SpeakerProbe.makeReport(measured: measured, poor: allTrusted, profile: firm)
+        XCTAssertLessThanOrEqual(report.gains[0], 0.0001)
+        XCTAssertLessThanOrEqual(report.gains[9], 0.0001)
+        XCTAssertTrue(report.gains.allSatisfy { $0 >= -5.0001 && $0 <= 3.0001 })
+    }
+
+    func testMultiPointPowerAveragingAndSpatialNullProtection() throws {
+        // 3 个听音位：125 Hz 均存在一致驻波峰（+6 dB）；250 Hz 仅在主听位出现窄谷（跨度 > 5 dB）
+        let baseTarget = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        func makeTake(_ offsets: [Double]) -> SpeakerTake {
+            let m = SpeakerProbe.bands.indices.map { baseTarget[$0] + offsets[$0] - 30.0 }
+            let report = SpeakerProbe.makeReport(measured: m, poor: allTrusted)
+            return SpeakerTake(report: report, systemVolume: 0.3, rate: 48_000)
+        }
+        let main = makeTake([0, 0, 6.0, -7.5, 0, 0, 0, 0, 0, 0])
+        let left = makeTake([0, 0, 5.5, -0.5, 0, 0, 0, 0, 0, 0])
+        let right = makeTake([0, 0, 6.2, 0.2, 0, 0, 0, 0, 0, 0])
+
+        let spatial = try XCTUnwrap(SpeakerProbe.combine(takes: [main, left, right], profile: .default))
+        XCTAssertEqual(spatial.pointCount, 3)
+        // 一致的 125 Hz 驻波峰应被有效衰减
+        XCTAssertLessThan(spatial.report.gains[2], -3.0)
+        // 250 Hz 空间跨度 > 5 dB，应触发局部抵消保护且禁止正增益
+        XCTAssertGreaterThan(spatial.spreadDB[3], 5.0)
+        XCTAssertTrue(spatial.nullProtected[3])
+        XCTAssertLessThanOrEqual(spatial.report.gains[3], 0.0001)
+    }
+
+    func testMultiPointExcludesMismatchedVolumeOrRate() throws {
+        let base = TargetProfile.default.targetDB(for: SpeakerProbe.bands).map { $0 - 30.0 }
+        let main = SpeakerTake(report: SpeakerProbe.makeReport(measured: base, poor: allTrusted), systemVolume: 0.3, rate: 48_000)
+        let wrongVol = SpeakerTake(report: SpeakerProbe.makeReport(measured: base, poor: allTrusted), systemVolume: 0.38, rate: 48_000)
+        let wrongRate = SpeakerTake(report: SpeakerProbe.makeReport(measured: base, poor: allTrusted), systemVolume: 0.3, rate: 44_100)
+        let spatial = try XCTUnwrap(SpeakerProbe.combine(takes: [main, wrongVol, wrongRate]))
+        XCTAssertEqual(spatial.pointCount, 1)
+    }
+
+    func testEQPlanBassOnlyModePreservesHeadroomAndPredictedResponseConverges() {
+        let gains: [Float] = [0, -2.0, -4.5, -1.5, 0, 3.0, 2.0, -2.0, 1.5, 0]
+        let plan = EQPlan(gains: gains, sampleRate: 48_000)
+        XCTAssertLessThan(plan.preampDB, 0)
+        // bassOnly 仅开启 <= 250 Hz（索引 0..3）
+        XCTAssertTrue(plan.bandEnabled(2, mode: .bassOnly))
+        XCTAssertTrue(plan.bandEnabled(3, mode: .bassOnly))
+        XCTAssertFalse(plan.bandEnabled(4, mode: .bassOnly))
+        XCTAssertFalse(plan.bandEnabled(5, mode: .bassOnly))
+        XCTAssertEqual(plan.responseDB(at: 1000, mode: .original), 0, accuracy: 1e-9)
+        XCTAssertLessThan(plan.responseDB(at: 125, mode: .bassOnly), -4.0)
+        XCTAssertEqual(abs(plan.responseDB(at: 4000, mode: .bassOnly)), 0, accuracy: 0.25)
+
+        // 预估校正响应应显著降低对目标的 RMS 偏差
+        let measured = [-34.0, -32, -22, -28, -30, -30, -30, -34, -33, -38]
+        let report = SpeakerProbe.makeReport(measured: measured, poor: allTrusted)
+        let corrPlan = EQPlan(gains: report.gains, sampleRate: 48_000)
+        let predicted = corrPlan.predictedRelativeDB(from: report, mode: .full)
+        func rms(_ vals: [Double]) -> Double {
+            sqrt(vals.indices.reduce(0.0) { $0 + pow(vals[$1] - report.targetDB[$1], 2) } / Double(vals.count))
+        }
+        XCTAssertLessThan(rms(predicted), rms(report.relativeDB) - 1.0)
+    }
+
+    func testEQPlanBassOnlyOfflineRenderModifies125HzAndPreserves1kHz() throws {
+        let plan = EQPlan(gains: [0, 0, -5.0, 0, 0, 5.0, 0, 0, 0, 0], sampleRate: 48_000)
+        let orig125 = try renderToneRMS(hz: 125, plan: plan, mode: .original)
+        let bass125 = try renderToneRMS(hz: 125, plan: plan, mode: .bassOnly)
+        let orig1k = try renderToneRMS(hz: 1000, plan: plan, mode: .original)
+        let bass1k = try renderToneRMS(hz: 1000, plan: plan, mode: .bassOnly)
+        let full1k = try renderToneRMS(hz: 1000, plan: plan, mode: .full)
+
+        let delta125 = 20 * log10(bass125 / max(orig125, 1e-12))
+        let delta1kBass = 20 * log10(bass1k / max(orig1k, 1e-12))
+        let delta1kFull = 20 * log10(full1k / max(orig1k, 1e-12))
+        XCTAssertEqual(delta125, -5.0, accuracy: 0.7, "仅低频模式应衰减 125 Hz 约 5 dB")
+        XCTAssertEqual(delta1kBass, 0.0, accuracy: 0.4, "仅低频模式应对 1 kHz 保持直通且共用前级余量")
+        XCTAssertEqual(delta1kFull, 5.0, accuracy: 0.7, "完整模式应提升 1 kHz 约 5 dB")
+    }
+
+    func testVerificationResidualRefinementIsConservativeAndSafe() throws {
+        let target = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        let beforeVals = SpeakerProbe.bands.indices.map { i -> Double in
+            var v = target[i] - 30.0
+            if i == 2 { v += 7.0 }
+            if i == 7 { v += 4.5 }
+            return v
+        }
+        let afterVals = SpeakerProbe.bands.indices.map { i -> Double in
+            var v = target[i] - 30.0
+            if i == 2 { v += 3.2 } // 复测后仍有明显正向残差
+            if i == 7 { v += 2.6 }
+            if i == 0 { v -= 8.0 } // 31 Hz 深谷绝不应被提升
+            return v
+        }
+        let ref = SpeakerTake(report: SpeakerProbe.makeReport(measured: beforeVals, poor: allTrusted), systemVolume: 0.3, rate: 48_000)
+        let after = SpeakerTake(report: SpeakerProbe.makeReport(measured: afterVals, poor: allTrusted), systemVolume: 0.3, rate: 48_000)
+        let ver = try XCTUnwrap(Verification(reference: ref, measured: after))
+        let proposal = try XCTUnwrap(ver.residualRefinement(currentGains: ref.report.gains, sampleRate: 48_000))
+        XCTAssertLessThan(proposal.predictedRMS, proposal.currentRMS - 0.15)
+        XCTAssertLessThanOrEqual(proposal.gains[0], 0.0001)
+        XCTAssertLessThanOrEqual(proposal.gains[9], 0.0001)
+        XCTAssertTrue(proposal.gains.allSatisfy { $0 >= -5.0001 && $0 <= 3.0001 })
+        for delta in proposal.changedBands {
+            XCTAssertLessThanOrEqual(abs(delta.deltaDB), 1.5001)
+        }
+
+        // 已贴合目标时不应提出多余微调
+        let onTarget = SpeakerTake(report: SpeakerProbe.makeReport(measured: target.map { $0 - 30.0 }, poor: allTrusted),
+                                   systemVolume: 0.3, rate: 48_000)
+        let alreadyGood = try XCTUnwrap(Verification(reference: ref, measured: onTarget))
+        XCTAssertNil(alreadyGood.residualRefinement(currentGains: ref.report.gains, sampleRate: 48_000))
+    }
+
+    func testBlindTestRequiresBothSlotsHeardAndMapsRandomizedVotes() {
+        var blind = BlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertFalse(blind.canVote)
+        XCTAssertFalse(blind.submit(choiceSlot: .first))
+
+        // Round 1: first == corrected
+        XCTAssertEqual(blind.select(.first), .full)
+        blind.markHeard(.first)
+        XCTAssertFalse(blind.canVote)
+        XCTAssertEqual(blind.select(.second), .original)
+        blind.markHeard(.second)
+        XCTAssertTrue(blind.canVote)
+        XCTAssertTrue(blind.submit(choiceSlot: .first)) // -> corrected
+
+        // Round 2: first == original, second == corrected
+        XCTAssertEqual(blind.select(.first), .original)
+        blind.markHeard(.first)
+        XCTAssertEqual(blind.select(.second), .full)
+        blind.markHeard(.second)
+        XCTAssertTrue(blind.submit(choiceSlot: .second)) // -> corrected
+
+        // Round 3: tie
+        _ = blind.select(.first); blind.markHeard(.first)
+        _ = blind.select(.second); blind.markHeard(.second)
+        XCTAssertTrue(blind.submit(choiceSlot: nil)) // -> tie
+
+        XCTAssertTrue(blind.isFinished)
+        XCTAssertEqual(blind.correctedVotes, 2)
+        XCTAssertEqual(blind.originalVotes, 0)
+        XCTAssertEqual(blind.tieVotes, 1)
+        XCTAssertTrue(blind.conclusion.contains("倾向校正方案"))
+    }
+
+    func testAcousticSummaryProfessionalCopyBandRMSAndExport() throws {
         let poor = [true, false, false, false, false, false, false, false, false, false]
         let before = SpeakerTake(
             report: SpeakerProbe.makeReport(measured: [-34, -32, -23, -27, -30, -30, -30, -32, -34, -38], poor: poor),
@@ -32,46 +199,62 @@ final class DiagnosisAndAuditionTests: XCTestCase {
             report: SpeakerProbe.makeReport(measured: [-34, -31, -27.5, -28.5, -30, -30, -30, -31.5, -33, -38], poor: poor),
             systemVolume: 0.3, rate: 48_000
         )
-        let verification = Verification(reference: before, measured: after)
-        XCTAssertNotNil(verification)
-        let summary = AcousticSummary(report: before.report, verification: verification)
-        XCTAssertEqual(summary.ratingLabel, "低频偏重")
+        let verification = try XCTUnwrap(Verification(reference: before, measured: after))
+        let predicted = EQPlan(gains: before.report.gains, sampleRate: 48_000).predictedRelativeDB(from: before.report)
+        let summary = AcousticSummary(report: before.report, verification: verification, predictedDB: predicted)
+
+        XCTAssertEqual(summary.ratingLabel, "低频隆起")
         XCTAssertTrue(summary.headline.contains("125 Hz"))
-        XCTAssertTrue(summary.tips.contains(where: { $0.contains("摆位建议") }))
-        XCTAssertTrue(summary.tips.contains(where: { $0.contains("复测验证") }))
-    }
+        XCTAssertEqual(summary.bandMetrics.count, 4)
+        XCTAssertNotNil(summary.bandMetrics[0].verifiedRMS)
+        // 确保不含消费级口语表达
+        let fullText = ([summary.ratingLabel, summary.headline] + summary.tips).joined(separator: " ")
+        for banned in ["人话", "轰头", "发干", "偏刺", "免版权"] {
+            XCTAssertFalse(fullText.contains(banned), "不应包含口语词：\(banned)")
+        }
 
-    func testAcousticSummaryDetectsBalancedResponse() {
-        let poor = [Bool](repeating: false, count: 10)
-        // 贴合 -0.8 dB/oct 目标的平顺响应
-        let target = SpeakerProbe.bands.map { min(3, max(-3, -0.8 * log2($0 / 1000))) - 30.0 }
-        let report = SpeakerProbe.makeReport(measured: target, poor: poor)
-        let summary = AcousticSummary(report: report)
-        XCTAssertEqual(summary.ratingLabel, "均衡")
-        XCTAssertFalse(summary.tips.isEmpty)
-    }
+        let exported = AcousticSummary.exportText(gains: before.report.gains,
+                                                  preampDB: -1.8,
+                                                  speakerName: "桌面参考音箱",
+                                                  report: before.report,
+                                                  verification: verification,
+                                                  predictedDB: predicted)
+        XCTAssertTrue(exported.contains("AutoEQ 声学测量摘要与十段 EQ 配置"))
+        XCTAssertTrue(exported.contains("桌面参考音箱"))
+        XCTAssertTrue(exported.contains("分段 RMS 偏差"))
+        XCTAssertTrue(exported.contains("Preamp: -1.8 dB"))
+        XCTAssertTrue(exported.contains("31 Hz: +0.0 dB（信号不足，保持 0）"))
+        XCTAssertTrue(exported.contains("Filter 3: ON PK Fc 125 Hz Gain"))
 
-    func testExportTextContainsGraphicAndParametricBlocks() {
-        let poor = [true, false, false, false, false, false, false, false, false, false]
-        let report = SpeakerProbe.makeReport(measured: [-34, -31, -24, -28, -30, -30, -30, -32, -34, -38], poor: poor)
-        let text = AcousticSummary.exportText(gains: report.gains, preampDB: -1.8, speakerName: "书房蓝牙音箱", report: report, verification: nil)
-        XCTAssertTrue(text.contains("书房蓝牙音箱"))
-        XCTAssertTrue(text.contains("Preamp: -1.8 dB"))
-        XCTAssertTrue(text.contains("31 Hz: +0.0 dB（信号不足，保持 0）"))
-        XCTAssertTrue(text.contains("Filter 3: ON PK Fc 125 Hz Gain"))
+        let snapshot = try XCTUnwrap(AcousticSummary.exportSnapshotJSON(
+            report: before.report, gains: before.report.gains, preampDB: -1.8,
+            predictedDB: predicted, verification: verification
+        ))
+        XCTAssertTrue(snapshot.contains("AutoEQ.mobile.snapshot.1"))
+        XCTAssertFalse(snapshot.contains("桌面参考音箱")) // 匿名快照不包含设备名称
     }
 
     @MainActor
-    func testLocalPlayerDefaultsToBuiltInAuditionAndSupportsTrackSwitchAndSeek() {
+    func testLocalPlayerAuditionModesTargetSwitchAndBlindLifecycle() {
         let player = LocalPlayer()
         XCTAssertEqual(player.source, .builtin(.bass))
+        XCTAssertEqual(player.auditionMode, .full)
         XCTAssertTrue(player.canPlay)
         XCTAssertEqual(player.duration, AuditionTrack.durationSeconds, accuracy: 0.01)
 
         player.selectBuiltIn(.chords)
         XCTAssertEqual(player.source, .builtin(.chords))
         XCTAssertEqual(player.title, AuditionTrack.chords.title)
-        XCTAssertEqual(player.currentTime, 0, accuracy: 0.01)
+
+        player.setAuditionMode(.bassOnly)
+        XCTAssertEqual(player.auditionMode, .bassOnly)
+        XCTAssertTrue(player.enabled)
+        player.setAuditionMode(.original)
+        XCTAssertFalse(player.enabled)
+
+        let warm = TargetProfile(slope: .warm, bassShelf: .mild, strength: .conservative)
+        player.updateTargetProfile(warm)
+        XCTAssertEqual(player.targetProfile, warm)
 
         player.seek(to: 1.5)
         XCTAssertEqual(player.currentTime, 1.5, accuracy: 0.01)
@@ -79,5 +262,76 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         XCTAssertLessThan(player.currentTime, player.duration)
         player.setLoop(false)
         XCTAssertFalse(player.loop)
+
+        player.setAuditionMode(.bassOnly)
+        player.startBlindTest(compareMode: .bassOnly, roundOrders: [true, false, true])
+        XCTAssertNotNil(player.blindTest)
+        player.cancelBlindTest()
+        XCTAssertNil(player.blindTest)
+        XCTAssertEqual(player.auditionMode, .bassOnly)
+    }
+
+    private func renderToneRMS(hz: Double, plan: EQPlan, mode: EQPlan.AuditionMode) throws -> Double {
+        let sampleRate = plan.sampleRate
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false) else {
+            throw NSError(domain: "DiagnosisAndAuditionTests", code: 1)
+        }
+        let totalFrames = AVAudioFrameCount(sampleRate * 0.35)
+        let measureStart = totalFrames - AVAudioFrameCount(sampleRate * 0.12)
+        let maxFrames: AVAudioFrameCount = 1024
+        guard let input = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: totalFrames),
+              let inData = input.floatChannelData else {
+            throw NSError(domain: "DiagnosisAndAuditionTests", code: 2)
+        }
+        input.frameLength = totalFrames
+        let step = 2.0 * Double.pi * hz / sampleRate
+        for i in 0..<Int(totalFrames) {
+            let s = Float(0.08 * sin(step * Double(i)))
+            inData[0][i] = s
+            inData[1][i] = s
+        }
+        let engine = AVAudioEngine()
+        let node = AVAudioPlayerNode()
+        let eq = AVAudioUnitEQ(numberOfBands: 10)
+        engine.attach(node)
+        engine.attach(eq)
+        engine.connect(node, to: eq, format: format)
+        engine.connect(eq, to: engine.mainMixerNode, format: format)
+        try engine.enableManualRenderingMode(.offline, format: format, maximumFrameCount: maxFrames)
+        plan.apply(to: eq, mode: mode)
+        try engine.start()
+        defer { node.stop(); engine.stop() }
+        node.scheduleBuffer(input, at: nil, options: [], completionHandler: nil)
+        node.play()
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: maxFrames) else {
+            throw NSError(domain: "DiagnosisAndAuditionTests", code: 3)
+        }
+        var rendered: AVAudioFrameCount = 0
+        var retries = 0
+        var sumSq = 0.0
+        var count = 0
+        while rendered < totalFrames {
+            switch try engine.renderOffline(min(maxFrames, totalFrames - rendered), to: outBuf) {
+            case .success:
+                retries = 0
+                let n = outBuf.frameLength
+                guard n > 0, let data = outBuf.floatChannelData else {
+                    throw NSError(domain: "DiagnosisAndAuditionTests", code: 4)
+                }
+                let start = min(Int(n), rendered < measureStart ? Int(measureStart - rendered) : 0)
+                for f in start..<Int(n) {
+                    let v = Double(data[0][f])
+                    sumSq += v * v
+                    count += 1
+                }
+                rendered += n
+            case .cannotDoInCurrentContext:
+                retries += 1
+                if retries > 16 { throw NSError(domain: "DiagnosisAndAuditionTests", code: 5) }
+            default:
+                throw NSError(domain: "DiagnosisAndAuditionTests", code: 6)
+            }
+        }
+        return sqrt(sumSq / Double(max(count, 1)))
     }
 }

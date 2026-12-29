@@ -1,12 +1,26 @@
 import Foundation
 
-/// 把十段测量数据转成人话声学诊断与可复制/分享的通用 EQ 处方。
+/// 将十段频响测量数据转化为声学量化指标、分段 RMS 摘要与可归档的通用 EQ 配置。
 struct AcousticSummary: Equatable, Sendable {
+    struct BandMetric: Equatable, Identifiable, Sendable {
+        let id: String
+        let title: String
+        let range: String
+        let originalRMS: Double?
+        let predictedRMS: Double?
+        let verifiedRMS: Double?
+    }
+
     let ratingLabel: String
     let headline: String
     let tips: [String]
+    let bandMetrics: [BandMetric]
+    let lowPeakExcessDB: Double?
 
-    init(report: SpeakerProbe.Report, verification: Verification? = nil) {
+    init(report: SpeakerProbe.Report,
+         verification: Verification? = nil,
+         predictedDB: [Double]? = nil,
+         spatial: SpeakerProbe.SpatialReport? = nil) {
         let bands = SpeakerProbe.bands
         let count = min(bands.count, report.relativeDB.count, report.targetDB.count, report.trusted.count, report.gains.count)
         let valid = (0..<count).filter { report.trusted[$0] }
@@ -16,69 +30,108 @@ struct AcousticSummary: Equatable, Sendable {
             hz >= 1000 ? "\(Int(hz / 1000)) kHz" : "\(Int(hz)) Hz"
         }
 
+        func rms(of values: [Double], over indices: [Int]) -> Double? {
+            guard !indices.isEmpty else { return nil }
+            let sq = indices.reduce(0.0) { acc, i in
+                guard values.indices.contains(i), report.targetDB.indices.contains(i) else { return acc }
+                let d = values[i] - report.targetDB[i]
+                return acc + d * d
+            }
+            return sqrt(sq / Double(indices.count))
+        }
+
         let lowIndices = valid.filter { bands[$0] <= 250 }
         let midIndices = valid.filter { bands[$0] >= 500 && bands[$0] <= 2000 }
         let highIndices = valid.filter { bands[$0] >= 4000 }
+
+        let verifiedSet = Set(verification?.included ?? [])
+        let verifiedValues = verification?.measured.report.relativeDB
+
+        let segments: [(id: String, title: String, range: String, indices: [Int])] = [
+            ("all", "全段", "31–16k", valid),
+            ("low", "低频", "31–250", lowIndices),
+            ("mid", "中频", "500–2k", midIndices),
+            ("high", "高频", "4k–16k", highIndices),
+        ]
+        self.bandMetrics = segments.map { seg in
+            let vIdx = seg.indices.filter { verifiedSet.contains($0) }
+            return BandMetric(
+                id: seg.id,
+                title: seg.title,
+                range: seg.range,
+                originalRMS: rms(of: report.relativeDB, over: seg.indices),
+                predictedRMS: predictedDB.flatMap { rms(of: $0, over: seg.indices) },
+                verifiedRMS: verifiedValues.flatMap { rms(of: $0, over: vIdx) }
+            )
+        }
 
         let lowPeak = lowIndices.max(by: { deviations[$0] < deviations[$1] })
         let lowDip = lowIndices.filter { bands[$0] >= 60 }.min(by: { deviations[$0] < deviations[$1] })
         let highPeak = highIndices.max(by: { deviations[$0] < deviations[$1] })
         let highDip = highIndices.filter { bands[$0] <= 8000 }.min(by: { deviations[$0] < deviations[$1] })
         let midWorst = midIndices.max(by: { abs(deviations[$0]) < abs(deviations[$1]) })
-
         let meanAbs = valid.isEmpty ? 0.0 : valid.reduce(0.0) { $0 + abs(deviations[$1]) } / Double(valid.count)
+        self.lowPeakExcessDB = lowPeak.map { max(0.0, deviations[$0]) }
 
-        var rating = "均衡"
-        var title = "整体频响较均衡，仅需轻微润色。"
+        var rating = "响应均衡"
+        var title = "整体频响贴合当前目标曲线，仅需小幅微调。"
 
         if let i = lowPeak, deviations[i] >= 3.0 {
-            rating = "低频偏重"
-            title = String(format: "低频偏重（%@ 偏高 %+.1f dB），容易发闷或轰头。", hzLabel(bands[i]), deviations[i])
+            rating = "低频隆起"
+            title = String(format: "低频能量偏高（%@ 超出目标 %+.1f dB），存在边界增益或室内驻波特征。", hzLabel(bands[i]), deviations[i])
         } else if let i = highPeak, deviations[i] >= 3.0 {
-            rating = "高频偏亮"
-            title = String(format: "高频偏亮（%@ 偏高 %+.1f dB），久听容易偏刺。", hzLabel(bands[i]), deviations[i])
+            rating = "高频偏强"
+            title = String(format: "高频响应偏强（%@ 超出目标 %+.1f dB），高频能量相对目标曲线偏亮。", hzLabel(bands[i]), deviations[i])
         } else if let i = lowDip, deviations[i] <= -3.5 {
-            rating = "低频偏薄"
-            title = String(format: "低频偏薄（%@ 偏低 %.1f dB），听感容易发干。", hzLabel(bands[i]), abs(deviations[i]))
+            rating = "低频滚降"
+            title = String(format: "低频响应偏弱（%@ 低于目标 %.1f dB），可能受箱体低频下潜或位置抵消影响。", hzLabel(bands[i]), abs(deviations[i]))
         } else if let i = highDip, deviations[i] <= -3.5 {
-            rating = "高频偏暗"
-            title = String(format: "高频偏暗（%@ 偏低 %.1f dB），细节与通透感偏弱。", hzLabel(bands[i]), abs(deviations[i]))
+            rating = "高频衰减"
+            title = String(format: "高频响应衰减（%@ 低于目标 %.1f dB），高频延伸或离轴衰减较明显。", hzLabel(bands[i]), abs(deviations[i]))
         } else if let i = midWorst, abs(deviations[i]) >= 3.0 {
-            rating = "中频起伏"
-            let trend = deviations[i] > 0 ? "偏凸" : "偏薄"
-            title = String(format: "中频人声%@（%@ %+.1f dB），已自动压平起伏。", trend, hzLabel(bands[i]), deviations[i])
+            rating = "中频失衡"
+            title = String(format: "中频响应起伏（%@ 偏离目标 %+.1f dB），已按目标斜率进行平滑补偿。", hzLabel(bands[i]), deviations[i])
         } else if meanAbs > 1.8, let worst = valid.max(by: { abs(deviations[$0]) < abs(deviations[$1]) }) {
-            rating = "轻度偏差"
-            title = String(format: "存在局部频响起伏（%@ %+.1f dB），已生成针对性 EQ。", hzLabel(bands[worst]), deviations[worst])
+            rating = "局部偏差"
+            title = String(format: "存在局部频响偏差（最大位于 %@，%+.1f dB），已生成针对性十段补偿。", hzLabel(bands[worst]), deviations[worst])
         }
 
         var notes: [String] = []
         if let i = lowPeak, deviations[i] >= 3.5 {
-            notes.append("摆位建议：将音箱适当远离后墙或墙角 10–20 cm，有助于减弱低频驻波。")
+            notes.append("摆位核查：将音箱远离后墙或墙角 10–20 cm 后复测，有助于降低边界低频隆起。")
         }
-        if let i = highPeak, deviations[i] >= 3.0 {
-            notes.append("调音方向：已自动衰减偏亮频段，可在下方直接试听人声齿音是否更柔和。")
-        } else if let i = lowDip, deviations[i] <= -3.5 {
-            notes.append("调音方向：受小音箱物理下潜限制，已克制提升幅度（≤ +3 dB）以防失真。")
+        if let spatial, spatial.pointCount > 1 {
+            let protected = (0..<count).filter { spatial.nullProtected.indices.contains($0) && spatial.nullProtected[$0] }
+            if !protected.isEmpty {
+                let list = protected.map { hzLabel(bands[$0]) }.joined(separator: "、")
+                notes.append("多点空间保护：\(list) 测点间跨度超过 5 dB，已限制正向提升以避免过度补偿局部抵消。")
+            }
+        }
+        if let i = lowDip, deviations[i] <= -3.5 {
+            notes.append("增益约束：受扬声器物理下潜限制，正向补偿已约束在 +3.0 dB 以内且不提升 31 Hz。")
+        } else if let i = highPeak, deviations[i] >= 3.0 {
+            notes.append("监听建议：可切至「监听与盲听」使用中高频和弦与宽带粉噪，在原声与校正间核对高频衰减。")
         }
 
         if let verification {
             let delta = verification.beforeDB - verification.afterDB
             if delta >= 0.3 {
                 let pct = verification.beforeDB > 0.1 ? Int(((delta / verification.beforeDB) * 100).rounded()) : 0
-                notes.append(String(format: "复测验证：平均目标偏差由 %.1f dB 降至 %.1f dB（改善约 %d%%）。",
-                                    verification.beforeDB, verification.afterDB, max(pct, 1)))
+                notes.append(String(format: "复测校验：共同稳定 %d 段平均偏差由 %.1f 降至 %.1f dB（改善约 %d%%，RMS %.2f → %.2f dB）。",
+                                    verification.included.count, verification.beforeDB, verification.afterDB,
+                                    max(pct, 1), verification.beforeRMS, verification.afterRMS))
             } else if delta > -0.2 {
-                notes.append(String(format: "复测验证：偏差变化较小（%.1f → %.1f dB），请核对摆位和音量是否与初测一致。",
-                                    verification.beforeDB, verification.afterDB))
+                notes.append(String(format: "复测校验：偏差变化较小（%.1f → %.1f dB，RMS %.2f → %.2f dB），请核对摆位与系统音量是否与初测一致。",
+                                    verification.beforeDB, verification.afterDB,
+                                    verification.beforeRMS, verification.afterRMS))
             } else {
-                notes.append(String(format: "复测提醒：偏差未下降（%.1f → %.1f dB），建议保持位置不变重测或还原原声对比。",
+                notes.append(String(format: "复测提示：实测偏差未下降（%.1f → %.1f dB），建议保持位置不变重测或在盲听中核对原声。",
                                     verification.beforeDB, verification.afterDB))
             }
         }
 
         if notes.isEmpty {
-            notes.append("建议点「低音贝斯」或「人声和弦」，在原声与校正间切换听感确认。")
+            notes.append("建议前往「监听与盲听」使用参考信号或熟悉曲目，在原声、仅低频与完整方案间对比确认。")
         }
 
         self.ratingLabel = rating
@@ -86,31 +139,55 @@ struct AcousticSummary: Equatable, Sendable {
         self.tips = Array(notes.prefix(3))
     }
 
-    /// 导出可粘贴至音箱 App、Wavelet、Poweramp 或 Equalizer APO 的通用十段 EQ 处方。
-    static func exportText(gains: [Float], preampDB: Float, speakerName: String? = nil,
-                           report: SpeakerProbe.Report? = nil, verification: Verification? = nil) -> String {
+    /// 导出可归档及可导入音箱 App / Equalizer APO 的声学摘要与十段 EQ 配置。
+    static func exportText(gains: [Float],
+                           preampDB: Float,
+                           speakerName: String? = nil,
+                           report: SpeakerProbe.Report? = nil,
+                           verification: Verification? = nil,
+                           predictedDB: [Double]? = nil,
+                           spatial: SpeakerProbe.SpatialReport? = nil,
+                           profile: TargetProfile = .default) -> String {
         let bands = SpeakerProbe.bands
         let safeGains: [Float] = bands.indices.map { i in
             guard gains.indices.contains(i), gains[i].isFinite else { return 0 }
             return min(6, max(-6, gains[i]))
         }
         let safePreamp = preampDB.isFinite ? min(0, preampDB) : 0
-        let targetName = (speakerName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "当前音箱"
+        let targetName = (speakerName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "当前输出设备"
 
         var lines: [String] = []
-        lines.append("AutoEQ 音箱声学体检与十段 EQ 参数")
-        lines.append("设备：\(targetName)")
+        lines.append("AutoEQ 声学测量摘要与十段 EQ 配置")
+        lines.append("输出设备：\(targetName)")
+        lines.append("目标曲线：\(profile.slope.detailLabel) · 低频低架 \(profile.bassShelf.shortLabel) · 强度 \(profile.strength.shortLabel)")
+        if let spatial {
+            lines.append("空间测点：\(spatial.pointCount) 点\(spatial.pointCount > 1 ? "（功率域平均 + 局部抵消保护）" : "（主听音位）")")
+        }
         if let report {
-            let summary = AcousticSummary(report: report, verification: verification)
-            lines.append("诊断：[\(summary.ratingLabel)] \(summary.headline)")
+            let summary = AcousticSummary(report: report, verification: verification, predictedDB: predictedDB, spatial: spatial)
+            lines.append("声学结论：[\(summary.ratingLabel)] \(summary.headline)")
+            let rmsLine = summary.bandMetrics.compactMap { m -> String? in
+                guard let orig = m.originalRMS else { return nil }
+                if let ver = m.verifiedRMS {
+                    return String(format: "%@ %.2f→%.2f dB", m.title, orig, ver)
+                } else if let pred = m.predictedRMS {
+                    return String(format: "%@ %.2f→%.2f dB(预估)", m.title, orig, pred)
+                }
+                return String(format: "%@ %.2f dB", m.title, orig)
+            }.joined(separator: " · ")
+            if !rmsLine.isEmpty {
+                lines.append("分段 RMS 偏差：\(rmsLine)")
+            }
             if let verification {
-                lines.append(String(format: "复测：%.1f → %.1f dB（共同稳定 %d 段平均绝对偏差）",
-                                    verification.beforeDB, verification.afterDB, verification.included.count))
+                lines.append(String(format: "复测校验：MAE %.1f → %.1f dB · RMS %.2f → %.2f dB（共同稳定 %d 段）",
+                                    verification.beforeDB, verification.afterDB,
+                                    verification.beforeRMS, verification.afterRMS,
+                                    verification.included.count))
             }
         }
-        lines.append(String(format: "建议前级衰减 (Preamp)：%.1f dB", safePreamp))
+        lines.append(String(format: "前级衰减余量 (Preamp)：%.1f dB", safePreamp))
         lines.append("")
-        lines.append("【十段图示 EQ（可直接抄入音箱 App / 车载 / 播放器）】")
+        lines.append("【十段图示 EQ（适用于音箱控制 App / 车载 / 便携播放器）】")
         for i in bands.indices {
             let label = bands[i] >= 1000 ? "\(Int(bands[i] / 1000)) kHz" : "\(Int(bands[i])) Hz"
             let skipped = report.map { i < $0.trusted.count && !$0.trusted[i] } ?? false
@@ -118,14 +195,58 @@ struct AcousticSummary: Equatable, Sendable {
             lines.append(String(format: "%@: %+.1f dB%@", label, safeGains[i], suffix))
         }
         lines.append("")
-        lines.append("【Equalizer APO / 参量 EQ 参考】")
+        lines.append("【Equalizer APO / 参量 EQ 格式】")
         lines.append(String(format: "Preamp: %.1f dB", safePreamp))
         for i in bands.indices where abs(safeGains[i]) >= 0.05 {
             lines.append(String(format: "Filter %d: ON PK Fc %d Hz Gain %+.1f dB Q 1.41",
                                 i + 1, Int(bands[i]), safeGains[i]))
         }
         lines.append("")
-        lines.append("注：iPhone 内置麦克风未经单独标定，结果用于相对音色参考。")
+        lines.append("说明：iPhone 内置麦克风未经单独标定，结果仅反映相对频响趋势，不含绝对声压级或声道延时。")
         return lines.joined(separator: "\n")
+    }
+
+    /// 导出可移植的匿名曲线快照 JSON（对标桌面端 archive：不含原始录音与设备标识）。
+    static func exportSnapshotJSON(report: SpeakerProbe.Report,
+                                   gains: [Float],
+                                   preampDB: Float,
+                                   profile: TargetProfile = .default,
+                                   pointCount: Int = 1,
+                                   predictedDB: [Double]? = nil,
+                                   verification: Verification? = nil) -> String? {
+        struct Payload: Encodable {
+            let format: String
+            let bandsHz: [Double]
+            let pointCount: Int
+            let targetSlopeDBPerOct: Double
+            let bassShelfDB: Double
+            let strength: Double
+            let preampDB: Float
+            let relativeDB: [Double]
+            let targetDB: [Double]
+            let trusted: [Bool]
+            let gainsDB: [Float]
+            let predictedDB: [Double]?
+            let verifiedDB: [Double]?
+        }
+        let payload = Payload(
+            format: "AutoEQ.mobile.snapshot.1",
+            bandsHz: SpeakerProbe.bands,
+            pointCount: max(1, pointCount),
+            targetSlopeDBPerOct: profile.slope.dbPerOctave,
+            bassShelfDB: profile.bassShelf.db,
+            strength: profile.strength.factor,
+            preampDB: preampDB.isFinite ? min(0, preampDB) : 0,
+            relativeDB: report.relativeDB.map { ($0 * 100).rounded() / 100 },
+            targetDB: report.targetDB.map { ($0 * 100).rounded() / 100 },
+            trusted: report.trusted,
+            gainsDB: gains.prefix(SpeakerProbe.bands.count).map { $0.isFinite ? min(6, max(-6, $0)) : 0 },
+            predictedDB: predictedDB?.map { ($0 * 100).rounded() / 100 },
+            verifiedDB: verification?.measured.report.relativeDB.map { ($0 * 100).rounded() / 100 }
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(payload) else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }
