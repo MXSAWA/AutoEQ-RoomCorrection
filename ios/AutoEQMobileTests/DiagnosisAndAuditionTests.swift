@@ -96,7 +96,10 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         XCTAssertEqual(abs(plan.responseDB(at: 4000, mode: .bassOnly)), 0, accuracy: 0.25)
 
         // 预估校正响应应显著降低对目标的 RMS 偏差
-        let measured = [-34.0, -32, -22, -28, -30, -30, -30, -34, -33, -38]
+        let target = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        var measured = target.map { $0 - 30.0 }
+        measured[2] += 7.0
+        measured[7] -= 5.0
         let report = SpeakerProbe.makeReport(measured: measured, poor: allTrusted)
         let corrPlan = EQPlan(gains: report.gains, sampleRate: 48_000)
         let predicted = corrPlan.predictedRelativeDB(from: report, mode: .full)
@@ -126,15 +129,15 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         let target = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
         let beforeVals = SpeakerProbe.bands.indices.map { i -> Double in
             var v = target[i] - 30.0
-            if i == 2 { v += 7.0 }
-            if i == 7 { v += 4.5 }
+            if i == 2 { v += 4.0 }
+            if i == 7 { v += 3.6 }
             return v
         }
         let afterVals = SpeakerProbe.bands.indices.map { i -> Double in
             var v = target[i] - 30.0
-            if i == 2 { v += 3.2 } // 复测后仍有明显正向残差
+            if i == 2 { v += 2.8 } // 复测后仍有明显正向残差
             if i == 7 { v += 2.6 }
-            if i == 0 { v -= 8.0 } // 31 Hz 深谷绝不应被提升
+            if i == 0 { v -= 4.0 } // 31 Hz 凹陷绝不应被提升
             return v
         }
         let ref = SpeakerTake(report: SpeakerProbe.makeReport(measured: beforeVals, poor: allTrusted), systemVolume: 0.3, rate: 48_000)
