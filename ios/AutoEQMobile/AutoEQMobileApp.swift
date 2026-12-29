@@ -74,7 +74,9 @@ private struct Studio: View {
                     scanning = false
                     session.message = error
                 }
-                Button("取消扫码") { scanning = false }.buttonStyle(.borderedProminent).padding()
+                Button("取消扫码") { scanning = false }
+                    .buttonStyle(PrimaryActionButtonStyle(fullWidth: false))
+                    .padding()
             }
         }
         .alert(confirmation == "apply" ? "申请应用到电脑？" : "准备播放测试音？",
@@ -99,20 +101,41 @@ private struct Studio: View {
 
     @ViewBuilder private var home: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Image(systemName: "waveform.circle.fill").font(.system(size: 60)).foregroundStyle(.mint)
-            Text("测量电脑音箱").font(.title.bold())
-            Text("电脑与 iPhone 接入同一可信局域网。在 Windows 版 AutoEQ 1.20 或更高版本中点「连接手机」。")
+            homeHeader(title: "测量电脑音箱", systemImage: "waveform.circle.fill")
+            Text("电脑与 iPhone 接入同一可信局域网，在 Windows AutoEQ 1.20+ 中点「连接手机」后扫码。")
+                .font(.callout)
             Button { scanning = true } label: {
-                Label("扫描电脑二维码", systemImage: "qrcode.viewfinder").frame(maxWidth: .infinity)
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+                Label("扫描电脑二维码", systemImage: "qrcode.viewfinder")
+            }.buttonStyle(PrimaryActionButtonStyle())
         }.card()
-        VStack(alignment: .leading, spacing: 12) {
-            Label("蓝牙音箱", systemImage: "hifispeaker.2.fill").font(.title2.bold())
-            Text("不连接电脑，使用 iPhone 麦克风测量蓝牙音箱，对本机导入的音乐应用十段 EQ。")
-            NavigationLink("测量与本地播放") { PlayerView() }
-                .buttonStyle(.bordered).controlSize(.large)
+        VStack(alignment: .leading, spacing: 14) {
+            homeHeader(title: "蓝牙音箱", systemImage: "hifispeaker.2.fill")
+            Text("不连接电脑，使用 iPhone 麦克风测量蓝牙音箱并调节十段 EQ。独立 EQ 只对本页导入的本地文件生效。")
+                .font(.callout)
+            NavigationLink {
+                PlayerView()
+            } label: {
+                Label("测量与本地播放", systemImage: "slider.horizontal.3")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
         }.card()
         Text("手机麦克风未单独标定，频响用于相对比较。").font(.footnote).foregroundStyle(.secondary)
+    }
+
+    private func homeHeader(title: String, systemImage: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.title2)
+                .foregroundStyle(.mint)
+                .padding(8)
+                .background(.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .accessibilityHidden(true)
+            Text(title).font(.title3.bold())
+        }
     }
 
     private var pairing: some View {
@@ -121,7 +144,8 @@ private struct Studio: View {
             Text(session.number).font(.largeTitle.monospacedDigit().bold()).tracking(5).foregroundStyle(.mint)
             if session.phase == .paired {
                 Text("仅在配对码一致时启用。测量时，单声道录音会传至这台电脑。")
-                Button("启用 iPhone 麦克风") { session.enable() }.buttonStyle(.borderedProminent)
+                Button("启用 iPhone 麦克风") { session.enable() }
+                    .buttonStyle(PrimaryActionButtonStyle())
             } else if session.phase == .starting {
                 ProgressView("正在检查输入…")
             } else {
@@ -132,10 +156,16 @@ private struct Studio: View {
 
     private var meter: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("内置麦克风")
-                Spacer()
-                Text(String(format: "%.1f kHz", Double(session.rate) / 1000))
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Text("内置麦克风")
+                    Spacer()
+                    Text(String(format: "%.1f kHz", Double(session.rate) / 1000))
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("内置麦克风")
+                    Text(String(format: "%.1f kHz", Double(session.rate) / 1000))
+                }
             }.font(.caption).foregroundStyle(.secondary)
             Text(String(format: "%.1f dBFS", session.peak)).font(.title.monospacedDigit().bold())
             ProgressView(value: max(0, min(60, session.peak + 60)), total: 60)
@@ -162,7 +192,7 @@ private struct Studio: View {
                 if let curve = live?.curve { FrequencyChart(curve: curve) }
                 else { Text("完成主听位测量后可查看频响。") }
                 command("tune")
-                HStack { command("a"); command("b"); command("stop") }
+                AdaptiveActionRow { command("a"); command("b"); command("stop") }
                 command("apply")
                 command("verify")
             } else {
@@ -170,13 +200,14 @@ private struct Studio: View {
                 if session.points == 0 {
                     Text("将 iPhone 固定在耳朵高度，保持麦克风无遮挡。首次扫频自动检查电平。")
                 } else {
-                    Button("查看频响并调音") { showResults = true }.buttonStyle(.borderedProminent)
+                    Button("查看频响并调音") { showResults = true }
+                        .buttonStyle(PrimaryActionButtonStyle())
                     if session.points < 3 {
                         Text(session.points == 1 ? "可选补测。面向音箱向左平移 15–20 cm。" : "从左侧回到中心，再向右平移 15–20 cm。")
                         command(session.points == 1 ? "left" : "right")
                     }
                 }
-                HStack { command("main"); command("level") }
+                AdaptiveActionRow { command("main"); command("level") }
                 Text(live?.level ?? "").font(.caption)
             }
         }
@@ -194,8 +225,46 @@ private struct Studio: View {
             else { session.perform(key) }
         } label: {
             Text(key == "main" && session.points > 0 ? "重测主听位" : labels[key] ?? key)
-                .frame(maxWidth: .infinity, minHeight: 34)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 36)
         }.buttonStyle(.bordered).disabled(!session.available(key))
+    }
+}
+
+struct PrimaryActionButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    var fullWidth = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.headline)
+            .multilineTextAlignment(.center)
+            .foregroundStyle(isEnabled ? Color(red: 0.02, green: 0.07, blue: 0.12) : Color.secondary)
+            .padding(.vertical, 12)
+            .padding(.horizontal, 16)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 48)
+            .background(
+                (isEnabled ? Color.mint : Color.white.opacity(0.12))
+                    .opacity(configuration.isPressed ? 0.8 : 1),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+    }
+}
+
+struct AdaptiveActionRow<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    var spacing: CGFloat = 10
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(spacing: spacing, content: content)
+        } else {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: spacing, content: content)
+                VStack(spacing: spacing, content: content)
+            }
+        }
     }
 }
 

@@ -6,6 +6,7 @@ struct PlayerView: View {
     @StateObject private var player = LocalPlayer()
     @StateObject private var calibration = SpeakerCalibration()
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var importing = false
     @State private var presets = false
     @State private var verify = false
@@ -35,7 +36,7 @@ struct PlayerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button("预设", systemImage: "bookmark") { presets = true }
+                Button("预设") { presets = true }
                     .disabled(calibration.busy)
             }
         }
@@ -104,8 +105,11 @@ struct PlayerView: View {
             }
             if calibration.busy {
                 ProgressView().tint(.mint)
-                Button("立即停止测量", role: .destructive) { calibration.cancel() }
-                    .buttonStyle(.bordered)
+                Button(role: .destructive) { calibration.cancel() } label: {
+                    Text("立即停止测量")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }.buttonStyle(.bordered)
             } else if player.output?.isBluetooth == true {
                 Text("将手机放在耳朵高度，保持麦克风无遮挡。蓝牙耳机也可能被识别为 A2DP，请只测外放音箱。")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -113,12 +117,15 @@ struct PlayerView: View {
                     Text("初测音量 \(Int((measurement.systemVolume * 100).rounded()))% · \(measurement.rate) Hz")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("带当前 EQ 复测") { requestTest(verifying: true) }
-                        .buttonStyle(.borderedProminent).disabled(!player.enabled)
-                    Button("重新测量原声") { requestTest(verifying: false) }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(PrimaryActionButtonStyle()).disabled(!player.enabled)
+                    Button { requestTest(verifying: false) } label: {
+                        Text("重新测量原声")
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }.buttonStyle(.bordered)
                 } else {
                     Button("测量蓝牙音箱") { requestTest(verifying: false) }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(PrimaryActionButtonStyle())
                 }
             } else {
                 Text("选择蓝牙音箱（A2DP）后可测量。也可直接导入音频，手动调节十段 EQ。")
@@ -130,12 +137,20 @@ struct PlayerView: View {
     private var playback: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(player.title.isEmpty ? "本地音频" : player.title)
-                .font(.headline).lineLimit(2)
+                .font(.headline).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             Text(player.message).font(.footnote).foregroundStyle(.secondary)
-            HStack {
-                Button("导入音频", systemImage: "folder") { importing = true }
-                Button(player.isPlaying ? "停止" : "播放", systemImage: player.isPlaying ? "stop.fill" : "play.fill") {
+            AdaptiveActionRow {
+                Button { importing = true } label: {
+                    Label("导入音频", systemImage: "folder")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                Button {
                     player.isPlaying ? player.stop() : player.play()
+                } label: {
+                    Label(player.isPlaying ? "停止" : "播放", systemImage: player.isPlaying ? "stop.fill" : "play.fill")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
                 }.disabled(player.title.isEmpty)
             }.buttonStyle(.bordered)
         }.panel().disabled(calibration.busy)
@@ -151,28 +166,84 @@ struct PlayerView: View {
                 Text("当前文件的采样率较低，已停用 16 kHz。").font(.caption).foregroundStyle(.orange)
             }
             ForEach(player.frequencies.indices, id: \.self) { i in
-                let f = player.frequencies[i]
-                let active = i != 9 || player.topBandAvailable
-                HStack {
-                    Text(f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))")
-                        .frame(width: 36, alignment: .leading)
-                    Slider(value: Binding(get: { player.gains[i] }, set: { player.setBand(i, $0) }),
-                           in: -6...6, step: 0.1)
-                        .accessibilityLabel("\(Int(f)) Hz")
-                        .accessibilityValue(String(format: "%.1f dB", player.gains[i]))
-                    Text(active ? String(format: "%+.1f dB", player.gains[i]) : "停用")
-                        .frame(width: 68, alignment: .trailing).foregroundStyle(.mint)
-                }.font(.caption.monospacedDigit()).disabled(!player.enabled || !active)
+                bandRow(i)
             }
-            HStack {
-                Button("重置") { confirmReset = true }
-                Spacer()
+            AdaptiveActionRow {
+                Button { confirmReset = true } label: {
+                    Text("重置")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
                 if player.report != nil {
-                    Button("恢复测量建议") { player.restoreSuggestion() }
-                        .disabled(player.gains == player.report?.gains && player.enabled)
+                    Button { player.restoreSuggestion() } label: {
+                        Text("恢复测量建议")
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                    }
+                    .disabled(player.gains == player.report?.gains && player.enabled)
                 }
             }.buttonStyle(.bordered)
         }.panel().disabled(calibration.busy)
+    }
+
+    private func bandRow(_ i: Int) -> some View {
+        let f = player.frequencies[i]
+        let active = i != 9 || player.topBandAvailable
+        let freqText = f >= 1000 ? "\(Int(f / 1000)) kHz" : "\(Int(f)) Hz"
+        let gainText = active ? String(format: "%+.1f dB", player.gains[i]) : "停用"
+        let freqLabel = Text(freqText).fixedSize(horizontal: true, vertical: false)
+        let gainLabel = Text(gainText)
+            .foregroundStyle(active ? Color.mint : Color.orange)
+            .fixedSize(horizontal: true, vertical: false)
+        let slider = Slider(value: Binding(get: { player.gains[i] }, set: { player.setBand(i, $0) }),
+                            in: -6...6, step: 0.1)
+            .frame(minHeight: 44)
+            .accessibilityLabel(freqText)
+            .accessibilityValue(gainText)
+
+        let twoLine = VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                freqLabel
+                Spacer()
+                gainLabel
+            }
+            .accessibilityHidden(true)
+            slider
+        }
+        let threeLine = VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
+                freqLabel
+                gainLabel
+            }
+            .accessibilityHidden(true)
+            slider
+        }
+
+        return Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                ViewThatFits(in: .horizontal) {
+                    twoLine
+                    threeLine
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        freqLabel
+                            .frame(minWidth: 50, alignment: .leading)
+                            .accessibilityHidden(true)
+                        slider
+                            .frame(minWidth: 140)
+                        gainLabel
+                            .frame(minWidth: 62, alignment: .trailing)
+                            .accessibilityHidden(true)
+                    }
+                    twoLine
+                    threeLine
+                }
+            }
+        }
+        .font(.caption.monospacedDigit())
+        .disabled(!player.enabled || !active)
     }
 }
 

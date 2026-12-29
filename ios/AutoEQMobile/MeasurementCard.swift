@@ -39,14 +39,16 @@ struct MeasurementCard: View {
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("频响图")
                 .accessibilityValue(summary)
-            HStack(spacing: 16) {
-                Label("实测", systemImage: "circle.fill").foregroundStyle(.mint)
-                Label("目标", systemImage: "diamond.fill").foregroundStyle(.orange)
-                if verification != nil {
-                    Label("复测", systemImage: "square.fill").foregroundStyle(.cyan)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) {
+                    legendItems
+                    Spacer()
+                    Text("dB").foregroundStyle(.secondary)
                 }
-                Spacer()
-                Text("dB").foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    legendItems
+                    Text("dB").foregroundStyle(.secondary)
+                }
             }.font(.caption)
             if let verification {
                 let count = verification.included.count
@@ -100,8 +102,25 @@ struct MeasurementCard: View {
         }
     }
 
+    @ViewBuilder private var legendItems: some View {
+        Label("实测", systemImage: "circle.fill").foregroundStyle(.mint)
+        Label("目标", systemImage: "diamond.fill").foregroundStyle(.orange)
+        if verification != nil {
+            Label("复测", systemImage: "square.fill").foregroundStyle(.cyan)
+        }
+    }
+
     private var grid: some View {
-        Grid(alignment: .trailing, horizontalSpacing: 9, verticalSpacing: 8) {
+        ViewThatFits(in: .horizontal) {
+            tableGrid.frame(maxWidth: .infinity)
+            ScrollView(.horizontal, showsIndicators: true) {
+                tableGrid.fixedSize(horizontal: true, vertical: false)
+            }
+        }
+    }
+
+    private var tableGrid: some View {
+        Grid(alignment: .trailing, horizontalSpacing: 12, verticalSpacing: 8) {
             GridRow {
                 Text("频率").gridColumnAlignment(.leading)
                 Text("初测")
@@ -122,7 +141,6 @@ struct MeasurementCard: View {
                 .accessibilityElement(children: .combine)
             }
         }
-        .frame(maxWidth: .infinity)
-        .minimumScaleFactor(0.75)
+        .lineLimit(1)
     }
 }
