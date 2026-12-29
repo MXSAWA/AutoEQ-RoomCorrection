@@ -6,7 +6,7 @@ import Foundation
 /// 时序假设：播放开头有 0.3 秒静音，随后是 4 秒稳态多音信号，播放延迟未知（0–0.8 秒）。
 enum SpeakerProbe {
     static let bands: [Double] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
-    static let leadSilence = 0.3, toneDuration = 4.0, ramp = 0.02, peakCap: Float = 0.1
+    static let leadSilence = 0.3, toneDuration = 4.0, ramp = 0.08, peakCap: Float = 0.28
     struct Report: Sendable, Equatable {
         let relativeDB, targetDB: [Double]
         let trusted: [Bool]
@@ -24,9 +24,9 @@ enum SpeakerProbe {
             case .insufficientData: return "录音数据不足：请在播放前至少 0.6 秒开始录音，并在播放结束后继续录音至少 0.8 秒。"
             case .clipping: return "录音出现削波或无效采样，请降低音箱音量后重试。"
             case .silence: return "未检测到测试音，请检查麦克风权限和蓝牙音箱连接。"
-            case .lowSNR: return "信噪比过低，请在安静环境中适当调高音箱音量后重试。"
-            case .weakReference: return "500 Hz 至 2 kHz 的中频基准不完整。请检查麦克风遮挡和音箱输出后重测。"
-            case .unstable: return "测量结果不稳定，请保持手机和音箱静止，并避免环境噪声。"
+            case .lowSNR: return "测试音信噪比不足。请将音箱或手机音量调至 50%–70%，并将手机置于距音箱 0.5–1 米处重试。"
+            case .weakReference: return "500 Hz 至 2 kHz 的中频基准不完整。请检查麦克风无遮挡并适当提高音箱音量后重测。"
+            case .unstable: return "测量期间电平起伏较大或受到突发噪声干扰。请保持手机静止与环境安静后重试。"
             case .mainThread: return "分析不能在主线程运行，请在后台执行。"
             }
         }
@@ -84,14 +84,15 @@ enum SpeakerProbe {
         guard Double(samples.count) >= 5.7 * fs else { throw ProbeError.insufficientData }
         guard samples.allSatisfy({ $0.isFinite && abs($0) < 0.98 }) else { throw ProbeError.clipping }
 
-        // 10 ms 帧的 RMS 包络。0.9 秒之前一定是静音（预录 ≥0.6 秒 + 前导静音 0.3 秒，延迟 ≥0），
-        // 所以取 0.1–0.85 秒作为基线（噪声底）。
+        // 10 ms 帧的 250 Hz 高通 RMS 包络：滤除空调/风扇/桌面振动等低频环境底噪，
+        // 避免真实房间低频隆隆声掩盖中高频测试信号起振（原始样本保持未滤波，用于各频段精确测量）。
+        let filtered = highPass250Hz(samples, fs: fs)
         let frame = rate / 100
-        let rms = stride(from: 0, through: samples.count - frame, by: frame).map { sqrt(power(samples, $0, frame)) }
-        guard let loudest = rms.max(), loudest > 1e-4 else { throw ProbeError.silence }
+        let rms = stride(from: 0, through: filtered.count - frame, by: frame).map { sqrt(power(filtered, $0, frame)) }
+        guard let loudest = rms.max(), loudest > 5e-5 else { throw ProbeError.silence }
         let noise = rms[10..<85].sorted()[37]
-        let thr = max(noise * 4, 1e-4)                                        // 比噪声底高 12 dB
-        // 起始点：基线之后第一个连续 200 ms 高于阈值的位置（自动吸收未知延迟）。
+        let thr = max(noise * 2.5, 5e-5)                                      // 比高通后底噪高 8 dB
+        // 起始点：基线之后第一个连续 200 ms 高于阈值的位置（自动吸收蓝牙 A2DP 延迟）。
         guard let on = (85..<(rms.count - 20)).first(where: { j in rms[j..<j + 20].allSatisfy { $0 > thr } })
         else { throw ProbeError.lowSNR }
         let start = Double(on) * 0.01
@@ -100,13 +101,14 @@ enum SpeakerProbe {
         // 只分析平台区内部：起始后 0.5–3.5 秒，五个 1 秒窗，步长 0.5 秒。
         let n = rate, b0 = Int(0.1 * fs)
         let starts = (0..<5).map { Int((start + 0.5 + 0.5 * Double($0)) * fs) }
-        let levels = starts.map { 10 * log10(power(samples, $0, n) + 1e-20) }
-        guard levels.max()! - levels.min()! < 3 else { throw ProbeError.unstable }
+        let levels = starts.map { 10 * log10(power(filtered, $0, n) + 1e-20) }
+        guard levels.max()! - levels.min()! < 4.0 else { throw ProbeError.unstable }
 
-        /// 频段电平（dB）：该频段各探测音 Goertzel 功率的平均值。
-        func bandDB(_ i: Int, _ s: Int, _ length: Int, _ window: [Double]) -> Double {
+        /// 频段平均功率（线性功率）：该频段各探测音 Goertzel 功率的平均值。
+        func bandPower(_ i: Int, _ s: Int, _ length: Int, _ window: [Double]) -> Double {
             let freqs = toneFrequencies(band: i)
             let blocks = length / window.count
+            guard blocks > 0 else { return 0 }
             var sum = 0.0
             for block in 0..<blocks {
                 for f in freqs {
@@ -114,7 +116,7 @@ enum SpeakerProbe {
                     sum += a * a
                 }
             }
-            return 10 * log10(sum / Double(blocks * freqs.count) + 1e-20)
+            return sum / Double(blocks * freqs.count)
         }
         var measured = [Double](), lowSNR = [Bool](), shaky = [Bool]()
         for i in bands.indices {
@@ -124,11 +126,16 @@ enum SpeakerProbe {
             let hw = hann(size)
             let baseline = Int(0.75 * fs)
             let bw = size <= baseline ? hw : hann(baseline)
-            let w = starts.map { bandDB(i, $0, n, hw) }
-            let mean = w.reduce(0, +) / Double(w.count)
-            lowSNR.append(mean - bandDB(i, b0, baseline, bw) < 15)
-            shaky.append(w.max()! - w.min()! > 3)
-            measured.append(mean)
+            let wp = starts.map { bandPower(i, $0, n, hw) }
+            let wdb = wp.map { 10 * log10($0 + 1e-20) }
+            let meanPower = wp.reduce(0, +) / Double(wp.count)
+            let basePower = bandPower(i, b0, baseline, bw)
+            let snrDB = 10 * log10((meanPower + 1e-20) / (basePower + 1e-20))
+            lowSNR.append(snrDB < 9.0)
+            shaky.append((wdb.max() ?? 0) - (wdb.min() ?? 0) > 4.5)
+            // 扣除基线底噪功率（与桌面端 dsp.py 一致），在 9–15 dB 信噪比下仍保持无偏估计。
+            let excess = max(meanPower - basePower, 1e-20)
+            measured.append(10 * log10(excess))
         }
         if mids.contains(where: { lowSNR[$0] }) { throw ProbeError.lowSNR }
         if mids.contains(where: { shaky[$0] }) { throw ProbeError.unstable }
@@ -138,8 +145,9 @@ enum SpeakerProbe {
         let reference = max(mids.map { measured[$0] }.sorted()[1], measured.sorted()[bands.count / 2])
         let poor = bands.indices.map { lowSNR[$0] || shaky[$0] || measured[$0] < reference - 35 }
         if mids.contains(where: { poor[$0] }) { throw ProbeError.weakReference }
-        if poor.filter({ $0 }).count > 4 {
-            throw shaky.filter({ $0 }).count > 4 ? ProbeError.unstable : ProbeError.lowSNR
+        // 允许小型蓝牙音箱在极低频/极高频自然滚降（最多跳过 6 段，但须保留完整中频锚点及至少 4 个有效段）。
+        if poor.filter({ $0 }).count > 6 {
+            throw shaky.filter({ $0 }).count > 6 ? ProbeError.unstable : ProbeError.lowSNR
         }
 
         return makeReport(measured: measured, poor: poor)
@@ -230,6 +238,28 @@ enum SpeakerProbe {
                              spreadDB: spreads,
                              nullProtected: nullProtected,
                              profile: profile)
+    }
+
+    /// 二阶 250 Hz 巴特沃斯高通滤波器（仅用于起振包络与平台稳定性检测，不改变原始测量样本）。
+    private static func highPass250Hz(_ x: [Float], fs: Double) -> [Float] {
+        let w0 = 2.0 * .pi * 250.0 / fs
+        let cosw = cos(w0)
+        let alpha = sin(w0) / sqrt(2.0)
+        let a0 = 1.0 + alpha
+        let b0 = (1.0 + cosw) / (2.0 * a0)
+        let b1 = -(1.0 + cosw) / a0
+        let b2 = b0
+        let a1 = (-2.0 * cosw) / a0
+        let a2 = (1.0 - alpha) / a0
+        var out = [Float](repeating: 0, count: x.count)
+        var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+        for i in x.indices {
+            let xi = Double(x[i])
+            let yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x2 = x1; x1 = xi; y2 = y1; y1 = yi
+            out[i] = Float(yi)
+        }
+        return out
     }
 
     /// 均方值，范围为 x[s..<s+n]。

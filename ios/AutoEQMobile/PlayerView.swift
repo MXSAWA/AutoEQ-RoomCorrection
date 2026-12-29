@@ -732,7 +732,7 @@ struct PlayerView: View {
     }
 
     private func measureAlertMessage(for req: PendingMeasurement) -> String {
-        let base = "将从「\(req.output.name)」播放约 4 秒多频探测信号。请确认这是外放音箱，摘下耳机，系统音量不超过 40%。"
+        let base = "将从「\(req.output.name)」播放约 4 秒多频探测信号。请确认这是外放音箱，摘下耳机，建议音量 50%–70%（不超过 75%）。"
         switch req.role {
         case .main:
             return base + "将手机固定在主听音位耳朵高度；测量成功会替换原有测点。"

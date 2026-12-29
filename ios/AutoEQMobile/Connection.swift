@@ -61,6 +61,11 @@ final class Connection {
     private let network: URLSession
     private let endpoint: PinnedEndpoint
 
+    var endpointLabel: String {
+        if let host = base.host, let port = base.port { return "\(host):\(port)" }
+        return base.host ?? "电脑"
+    }
+
     init(_ invitation: Invitation) {
         base = invitation.baseURL
         token = invitation.token
@@ -69,7 +74,7 @@ final class Connection {
         config.urlCredentialStorage = nil
         config.urlCache = nil
         config.allowsCellularAccess = false
-        config.timeoutIntervalForResource = 26
+        config.timeoutIntervalForResource = 30
         let pinned = PinnedEndpoint(invitation)
         endpoint = pinned
         network = URLSession(configuration: config, delegate: pinned, delegateQueue: nil)
@@ -79,7 +84,7 @@ final class Connection {
                                        audio: Data? = nil) async throws -> T {
         var req = URLRequest(url: base.appendingPathComponent(path))
         req.httpMethod = "POST"
-        req.timeoutInterval = audio == nil ? (path == "pair" ? 18 : 4) : 25
+        req.timeoutInterval = audio == nil ? (path == "pair" ? 22 : 5) : 25
         req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         if let audio {
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")

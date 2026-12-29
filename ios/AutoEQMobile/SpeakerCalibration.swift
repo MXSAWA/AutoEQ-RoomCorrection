@@ -110,6 +110,8 @@ final class SpeakerCalibration: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var message = ""
 
+    static let maxSystemVolume: Float = 0.75
+
     private struct Failure: Error { let text: String }
     private let capture = CaptureBuffer()
     private var engine: AVAudioEngine?
@@ -183,8 +185,8 @@ final class SpeakerCalibration: ObservableObject {
             }
             try checkOutput(session, expected: outputID)
             let volume = session.outputVolume
-            guard volume > 0, volume <= 0.4 else {
-                throw Failure(text: "请先将系统音量设为非零且不超过 40%，从低音量开始。")
+            guard volume > 0, volume <= Self.maxSystemVolume else {
+                throw Failure(text: "请先将手机音量调至 20%–75% 的正常听音范围（勿静音或满音量）。")
             }
             let engine = AVAudioEngine()
             let player = AVAudioPlayerNode()
@@ -208,7 +210,7 @@ final class SpeakerCalibration: ObservableObject {
             }.value
             try check(id)
             guard UIApplication.shared.applicationState == .active else { throw CancellationError() }
-            guard !stimulus.isEmpty, stimulus.allSatisfy({ abs($0) <= 0.1 }),
+            guard !stimulus.isEmpty, stimulus.allSatisfy({ abs($0) <= SpeakerProbe.peakCap + 0.001 }),
                   let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false),
                   let buffer = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: AVAudioFrameCount(stimulus.count)),
                   let dst = buffer.floatChannelData?[0] else { throw Failure(text: "无法生成测试信号") }
@@ -251,8 +253,8 @@ final class SpeakerCalibration: ObservableObject {
             try await Task.sleep(for: .milliseconds(800))
             try check(id)
             try checkOutput(session, expected: outputID)
-            guard abs(session.outputVolume - volume) < 0.01, session.outputVolume <= 0.4 else {
-                throw Failure(text: "请在较低的非零音量下重新测量。")
+            guard abs(session.outputVolume - volume) < 0.01, session.outputVolume <= Self.maxSystemVolume else {
+                throw Failure(text: "检测到音量变化或过高，请保持 20%–75% 稳定音量重新测量。")
             }
             let baseline = capture.snapshot
             guard baseline.frames >= Int(0.6 * rate), baseline.peak > 1e-7 else {
@@ -282,7 +284,7 @@ final class SpeakerCalibration: ObservableObject {
                 guard live.peak < 0.98 else {
                     throw Failure(text: "麦克风录音过载，已停止测试音。请调低音箱音量。")
                 }
-                guard abs(session.outputVolume - volume) < 0.01, session.outputVolume <= 0.4 else {
+                guard abs(session.outputVolume - volume) < 0.01, session.outputVolume <= Self.maxSystemVolume else {
                     throw Failure(text: "检测到音量变化，已停止。请保持相同音量重新测量。")
                 }
             }

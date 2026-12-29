@@ -13,6 +13,7 @@ final class Session: ObservableObject {
     @Published private(set) var countdown = 0
     @Published var message = ""
     @Published private(set) var networkIssue = false
+    @Published private(set) var lastRetryQR: String?
     private var connection: Connection?
     private let mic = MeasurementMic()
     private var loop: Task<Void, Never>?
@@ -38,6 +39,7 @@ final class Session: ObservableObject {
     func pair(_ qr: String) {
         guard phase == .idle else { return }
         networkIssue = false
+        lastRetryQR = nil
         let server: Connection
         do { server = Connection(try Invitation(qr)) }
         catch { message = error.localizedDescription; return }
@@ -49,6 +51,7 @@ final class Session: ObservableObject {
             do {
                 let code = try await server.pair()
                 guard connection === server else { return }
+                lastRetryQR = nil
                 number = code
                 phase = .paired
                 while !Task.isCancelled {
@@ -63,14 +66,23 @@ final class Session: ObservableObject {
                 }
             } catch {
                 guard connection === server else { return }
-                let detail = (error as? MobileError)?.localizedDescription ??
-                    "连接中断。请检查局域网权限、电脑地址和证书，重新扫码。"
-                disconnect(detail, cause: "interrupted")
-                if let cause = error as? MobileError {
-                    networkIssue = cause == .timeout || cause == .unreachable
+                let cause = error as? MobileError
+                let isNet = cause == .timeout || cause == .unreachable
+                let detail: String
+                if isNet {
+                    detail = "连接电脑 \(server.endpointLabel) 超时。请在电脑配对窗口点「临时放行手机」放行防火墙，并确认 iPhone 已开启「本地网络」权限且未用 VPN 拦截局域网，随后点下方重试。"
+                } else {
+                    detail = cause?.localizedDescription ?? "连接中断。请检查局域网权限、电脑地址和证书，重新扫码。"
                 }
+                disconnect(detail, cause: "interrupted", keepRetryQR: isNet ? qr : nil)
+                networkIssue = isNet
             }
         }
+    }
+
+    func retryLastPair() {
+        guard phase == .idle, let qr = lastRetryQR else { return }
+        pair(qr)
     }
 
     func enable() {
@@ -181,7 +193,7 @@ final class Session: ObservableObject {
         }
     }
 
-    func disconnect(_ detail: String = "", cause: String = "closed") {
+    func disconnect(_ detail: String = "", cause: String = "closed", keepRetryQR: String? = nil) {
         let server = connection
         connection = nil
         loop?.cancel()
@@ -201,6 +213,7 @@ final class Session: ObservableObject {
         sent = nil
         sending = false
         status = nil
+        lastRetryQR = keepRetryQR
         message = detail
     }
 }

@@ -126,7 +126,7 @@ final class SpeakerProbeTests: XCTestCase {
     private func checkRate(_ rate: Int) async {
         let stim = SpeakerProbe.stimulus(rate: rate)
         XCTAssertEqual(stim.count, rate * 43 / 10)
-        XCTAssertLessThanOrEqual(stim.map { abs($0) }.max() ?? 1, 0.10001)
+        XCTAssertLessThanOrEqual(stim.map { abs($0) }.max() ?? 1, SpeakerProbe.peakCap + 0.0001)
         let signal = makeSignal(rate: rate)
         do {
             let bands = try await SpeakerProbe.analyzeInBackground(signal, rate: rate)

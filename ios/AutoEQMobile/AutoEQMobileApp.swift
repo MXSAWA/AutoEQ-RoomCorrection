@@ -46,7 +46,18 @@ private struct Studio: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if !session.message.isEmpty {
                         Text(session.message).font(.callout).foregroundStyle(.orange)
-                        PermissionShortcut(networkIssue: session.networkIssue)
+                        AdaptiveActionRow {
+                            if session.phase == .idle && session.lastRetryQR != nil {
+                                Button {
+                                    session.retryLastPair()
+                                } label: {
+                                    Label("重试当前连接", systemImage: "arrow.clockwise")
+                                        .foregroundStyle(Color(red: 0.02, green: 0.07, blue: 0.12))
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            PermissionShortcut(networkIssue: session.networkIssue)
+                        }
                     }
                     switch session.phase {
                     case .idle: home

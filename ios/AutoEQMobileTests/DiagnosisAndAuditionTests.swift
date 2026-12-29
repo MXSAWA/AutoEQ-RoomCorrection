@@ -274,6 +274,46 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         XCTAssertEqual(player.auditionMode, .bassOnly)
     }
 
+    func testSpeakerProbeSucceedsUnderRoomLowFrequencyRumbleAndCompactSpeakerRolloff() async throws {
+        // 模拟真实房间：强低频空调/风扇底噪（50/80 Hz 达 -32 dBFS，高于测试信号总宽带电平）
+        // 且小型蓝牙音箱在 31 Hz、63 Hz 与 16 kHz 完全滚降，125 Hz 存在 +5 dB 驻波峰。
+        let rate = 48_000
+        let fs = Double(rate)
+        let lead = Int(1.2 * fs), n = Int(4.0 * fs), tail = Int(1.0 * fs)
+        let total = lead + n + tail
+        var samples = [Float](repeating: 0, count: total)
+        var seed: UInt64 = 0x1234_5678_9ABC_DEF0
+        for k in 0..<total {
+            let t = Double(k) / fs
+            // 低频室内底噪（比信号高出数倍宽带幅度）
+            let rumble = 0.025 * sin(2 * .pi * 50.0 * t) + 0.015 * sin(2 * .pi * 82.0 * t)
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            let white = (Double(seed >> 11) / 9007199254740992.0 * 2.0 - 1.0) * 0.0005
+            samples[k] = Float(rumble + white)
+        }
+        let target = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        let skippedBands: Set<Int> = [0, 1, 9] // 31 Hz、63 Hz、16 kHz 滚降
+        for b in 0..<10 where !skippedBands.contains(b) {
+            let extra = (b == 2) ? 5.0 : 0.0
+            let amp = 0.003 * pow(10.0, (target[b] + extra) / 20.0)
+            for (j, f) in SpeakerProbe.toneFrequencies(band: b).enumerated() {
+                let w = 2.0 * .pi * f / fs
+                let ph = Double(b * 3 + j) * 0.7 + 0.2
+                for i in 0..<n {
+                    samples[lead + i] += Float(amp * sin(w * Double(i) + ph))
+                }
+            }
+        }
+        let report = try await Task.detached { try SpeakerProbe.report(samples, rate: rate) }.value
+        XCTAssertTrue(report.trusted[2])
+        XCTAssertTrue(report.trusted[5])
+        XCTAssertFalse(report.trusted[0])
+        XCTAssertFalse(report.trusted[1])
+        XCTAssertFalse(report.trusted[9])
+        XCTAssertEqual(report.relativeDB[2], target[2] + 5.0, accuracy: 1.2)
+        XCTAssertLessThan(report.gains[2], -2.5)
+    }
+
     private func renderToneRMS(hz: Double, plan: EQPlan, mode: EQPlan.AuditionMode) throws -> Double {
         let sampleRate = plan.sampleRate
         guard let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false) else {
