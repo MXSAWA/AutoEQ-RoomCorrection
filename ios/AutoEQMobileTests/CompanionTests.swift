@@ -29,7 +29,9 @@ final class CompanionTests: XCTestCase {
                 _ = try await badConn.pair()
                 XCTFail("证书指纹不匹配时配对应失败")
                 return
-            } catch {}
+            } catch MobileError.untrustedComputer {
+                // Other failures, including an expired fixture, must fail the test.
+            }
         }
 
         let conn = Connection(try Invitation(simulatorLoopback: rawURL))

@@ -125,6 +125,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     func reset() {
+        if isPlaying { stop() }
         measurement = nil
         verification = nil
         measuredOutput = nil
@@ -161,6 +162,7 @@ final class LocalPlayer: ObservableObject {
         guard let file = audioFile else { message = "请先选择本地音频文件"; return }
         stopInternal()
         do {
+            let expected = output
             let s = AVAudioSession.sharedInstance()
             try s.setCategory(.playback, mode: .default)
             try s.setActive(true)
@@ -169,6 +171,11 @@ final class LocalPlayer: ObservableObject {
             guard let output else {
                 stop()
                 message = "请先选择一个音频输出设备。"
+                return
+            }
+            if let expected, expected.isBluetooth, output.id != expected.id {
+                stop()
+                message = "蓝牙输出已切换，未开始播放。请核对当前设备后重试。"
                 return
             }
             playingOutput = output.id

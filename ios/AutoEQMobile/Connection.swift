@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import Security
+import os
 
 struct FrequencyCurve: Codable, Equatable {
     let hz, raw, target, eq, verified: [Double]
@@ -26,6 +27,8 @@ struct EmptyReply: Decodable {}
 // for exactly this local address. Never install a CA or follow redirects.
 private final class PinnedEndpoint: NSObject, URLSessionTaskDelegate {
     let invitation: Invitation
+    private let rejected = OSAllocatedUnfairLock(initialState: false)
+    var rejectedCertificate: Bool { rejected.withLock { $0 } }
     init(_ invitation: Invitation) { self.invitation = invitation }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
@@ -37,7 +40,11 @@ private final class PinnedEndpoint: NSObject, URLSessionTaskDelegate {
               let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
               let leaf = chain.first,
               Data(SHA256.hash(data: SecCertificateCopyData(leaf) as Data)) == invitation.fingerprint
-        else { completionHandler(.cancelAuthenticationChallenge, nil); return }
+        else {
+            rejected.withLock { $0 = true }
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
         completionHandler(.useCredential, URLCredential(trust: trust))
     }
 
@@ -52,6 +59,7 @@ final class Connection {
     private let base: URL
     private var token: String
     private let network: URLSession
+    private let endpoint: PinnedEndpoint
 
     init(_ invitation: Invitation) {
         base = invitation.baseURL
@@ -62,7 +70,9 @@ final class Connection {
         config.urlCache = nil
         config.allowsCellularAccess = false
         config.timeoutIntervalForResource = 26
-        network = URLSession(configuration: config, delegate: PinnedEndpoint(invitation), delegateQueue: nil)
+        let pinned = PinnedEndpoint(invitation)
+        endpoint = pinned
+        network = URLSession(configuration: config, delegate: pinned, delegateQueue: nil)
     }
 
     private func request<T: Decodable>(_ path: String, json: [String: Any] = [:],
@@ -78,7 +88,22 @@ final class Connection {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONSerialization.data(withJSONObject: json)
         }
-        let (data, reply) = try await network.data(for: req)
+        let data: Data
+        let reply: URLResponse
+        do {
+            (data, reply) = try await network.data(for: req)
+        } catch {
+            if endpoint.rejectedCertificate { throw MobileError.untrustedComputer }
+            if let urlError = error as? URLError {
+                switch urlError.code {
+                case .timedOut: throw MobileError.timeout
+                case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .networkConnectionLost:
+                    throw MobileError.unreachable
+                default: break
+                }
+            }
+            throw error
+        }
         guard let http = reply as? HTTPURLResponse else { throw MobileError.invalidReply }
         if http.statusCode == 401 { throw MobileError.expired }
         // The desktop cancels the job before the next poll can reach us.

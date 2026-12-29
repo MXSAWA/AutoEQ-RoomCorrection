@@ -45,15 +45,21 @@ struct EQPlan {
     func apply(to eq: AVAudioUnitEQ, enabled: Bool) {
         precondition(eq.bands.count == Self.centers.count)
         // Preserve the same trim during bypass to avoid a sudden level jump.
-        eq.globalGain = preampDB
+        // Apply extra attenuation before a boost and release it after a cut.
+        // Avoid touching unrelated filters while the user drags one slider.
+        if preampDB < eq.globalGain { eq.globalGain = preampDB }
         for i in Self.centers.indices {
             let band = eq.bands[i]
-            band.bypass = !enabled || !active[i]
-            guard active[i] else { continue }
-            band.filterType = .parametric
-            band.frequency = Self.centers[i]
-            band.bandwidth = 1
-            band.gain = gains[i]
+            guard active[i] else {
+                if !band.bypass { band.bypass = true }
+                continue
+            }
+            if band.filterType != .parametric { band.filterType = .parametric }
+            if band.frequency != Self.centers[i] { band.frequency = Self.centers[i] }
+            if band.bandwidth != 1 { band.bandwidth = 1 }
+            if band.gain != gains[i] { band.gain = gains[i] }
+            if band.bypass == enabled { band.bypass = !enabled }
         }
+        if eq.globalGain != preampDB { eq.globalGain = preampDB }
     }
 }

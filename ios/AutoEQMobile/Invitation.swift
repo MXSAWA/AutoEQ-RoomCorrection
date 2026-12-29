@@ -1,11 +1,14 @@
 import Foundation
 
 enum MobileError: LocalizedError {
-    case invalidCode, invalidReply, expired, missingSamples
+    case invalidCode, invalidReply, expired, missingSamples, untrustedComputer, unreachable, timeout
     var errorDescription: String? {
         switch self {
         case .invalidCode: "请扫描 AutoEQ 1.20 或更高版本生成的局域网二维码。"
         case .invalidReply: "电脑返回的数据无效，请重新配对。"
+        case .untrustedComputer: "电脑证书与二维码不匹配，已拒绝连接。请核对电脑并扫描当前二维码。"
+        case .unreachable: "无法连接电脑。请检查 AutoEQ 的本地网络权限、两端的 Wi-Fi 和电脑防火墙。"
+        case .timeout: "电脑连接超时。请确认电脑的「连接手机」窗口仍然打开，再检查防火墙和本地网络权限。"
         case .expired: "配对已过期，请在电脑上重新生成二维码。"
         case .missingSamples: "录音中断或丢帧，请重新测量。"
         }

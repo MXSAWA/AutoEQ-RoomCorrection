@@ -55,7 +55,7 @@ struct PlayerView: View {
         .alert("重置均衡器？", isPresented: $confirmReset) {
             Button("重置", role: .destructive) { player.reset() }
             Button("取消", role: .cancel) {}
-        } message: { Text("清空本页测量结果并恢复 0 dB。已保存的预设不受影响。") }
+        } message: { Text("停止播放，清空本页测量结果并恢复 0 dB。已保存的预设不受影响。") }
         .onAppear { player.prepare() }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
@@ -100,6 +100,7 @@ struct PlayerView: View {
             }
             if !calibration.message.isEmpty {
                 Text(calibration.message).font(.callout)
+                if !calibration.busy { PermissionShortcut() }
             }
             if calibration.busy {
                 ProgressView().tint(.mint)

@@ -12,6 +12,7 @@ final class Session: ObservableObject {
     @Published private(set) var rate = 0
     @Published private(set) var countdown = 0
     @Published var message = ""
+    @Published private(set) var networkIssue = false
     private var connection: Connection?
     private let mic = MeasurementMic()
     private var loop: Task<Void, Never>?
@@ -36,6 +37,7 @@ final class Session: ObservableObject {
 
     func pair(_ qr: String) {
         guard phase == .idle else { return }
+        networkIssue = false
         let server: Connection
         do { server = Connection(try Invitation(qr)) }
         catch { message = error.localizedDescription; return }
@@ -64,6 +66,9 @@ final class Session: ObservableObject {
                 let detail = (error as? MobileError)?.localizedDescription ??
                     "连接中断。请检查局域网权限、电脑地址和证书，重新扫码。"
                 disconnect(detail, cause: "interrupted")
+                if let cause = error as? MobileError {
+                    networkIssue = cause == .timeout || cause == .unreachable
+                }
             }
         }
     }

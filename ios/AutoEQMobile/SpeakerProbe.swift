@@ -17,7 +17,7 @@ enum SpeakerProbe {
     private static let ratios: [Double] = [0.88, 1.0, 1.14]
 
     enum ProbeError: LocalizedError {
-        case unsupportedRate, insufficientData, clipping, silence, lowSNR, unstable, mainThread
+        case unsupportedRate, insufficientData, clipping, silence, lowSNR, weakReference, unstable, mainThread
         var errorDescription: String? {
             switch self {
             case .unsupportedRate: return "不支持的采样率，仅支持 44100 Hz 或 48000 Hz。"
@@ -25,6 +25,7 @@ enum SpeakerProbe {
             case .clipping: return "录音出现削波或无效采样，请降低音箱音量后重试。"
             case .silence: return "未检测到测试音，请检查麦克风权限和蓝牙音箱连接。"
             case .lowSNR: return "信噪比过低，请在安静环境中适当调高音箱音量后重试。"
+            case .weakReference: return "500 Hz 至 2 kHz 的中频基准不完整。请检查麦克风遮挡和音箱输出后重测。"
             case .unstable: return "测量结果不稳定，请保持手机和音箱静止，并避免环境噪声。"
             case .mainThread: return "分析不能在主线程运行，请在后台执行。"
             }
@@ -134,8 +135,10 @@ enum SpeakerProbe {
         if mids.contains(where: { shaky[$0] }) { throw ProbeError.unstable }
         // A muted band can still have spectral leakage above a quiet ADC's
         // noise floor. Do not try to equalize bands far below midrange.
-        let midLevel = mids.map { measured[$0] }.reduce(0, +) / Double(mids.count)
-        let poor = bands.indices.map { lowSNR[$0] || shaky[$0] || measured[$0] < midLevel - 35 }
+        // A missing anchor must not pull its own acceptance threshold down.
+        let reference = max(mids.map { measured[$0] }.sorted()[1], measured.sorted()[bands.count / 2])
+        let poor = bands.indices.map { lowSNR[$0] || shaky[$0] || measured[$0] < reference - 35 }
+        if mids.contains(where: { poor[$0] }) { throw ProbeError.weakReference }
         if poor.filter({ $0 }).count > 4 {
             throw shaky.filter({ $0 }).count > 4 ? ProbeError.unstable : ProbeError.lowSNR
         }

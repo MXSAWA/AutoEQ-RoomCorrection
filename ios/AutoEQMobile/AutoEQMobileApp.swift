@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 @main
 struct AutoEQMobileApp: App {
@@ -41,6 +42,7 @@ private struct Studio: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if !session.message.isEmpty {
                         Text(session.message).font(.callout).foregroundStyle(.orange)
+                        PermissionShortcut(networkIssue: session.networkIssue)
                     }
                     switch session.phase {
                     case .idle: home
@@ -201,5 +203,20 @@ private extension View {
     func card() -> some View {
         padding().frame(maxWidth: .infinity, alignment: .leading)
             .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+    }
+}
+
+struct PermissionShortcut: View {
+    var networkIssue = false
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        if networkIssue || AVCaptureDevice.authorizationStatus(for: .video) == .denied ||
+            AVAudioApplication.shared.recordPermission == .denied {
+            Button("查看 AutoEQ 权限", systemImage: "gearshape") {
+                if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
+            }
+            .buttonStyle(.bordered)
+        }
     }
 }

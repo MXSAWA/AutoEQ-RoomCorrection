@@ -10,13 +10,14 @@ final class ProbeRegressionTests: XCTestCase {
     }
 
     // 合成 1.3 秒静音、4 秒多音和 1 秒静音，模拟各频段的电平偏差。
-    private func synth(_ dB: [Double] = Array(repeating: 0, count: 10), skip: Int? = nil) -> [Float] {
+    private func synth(_ dB: [Double] = Array(repeating: 0, count: 10), skip: Int? = nil,
+                       clockPPM: Double = 0) -> [Float] {
         let r = Double(rate), lead = Int(1.3 * r), n = Int(4 * r), tail = Int(1 * r)
         var out = [Float](repeating: 0, count: lead + n + tail)
         for b in 0..<10 where b != skip {
             let amp = 0.003 * pow(10, dB[b] / 20)
             for (j, f) in SpeakerProbe.toneFrequencies(band: b).enumerated() {
-                let w = 2 * Double.pi * f / r
+                let w = 2 * Double.pi * f / r * (1 + clockPPM / 1_000_000)
                 let ph = Double(b * 3 + j) * 0.9 + 0.3
                 for i in 0..<n { out[lead + i] += Float(amp * sin(w * Double(i) + ph)) }
             }
@@ -96,6 +97,20 @@ final class ProbeRegressionTests: XCTestCase {
         for i in start..<(start + Int(0.8 * Double(rate))) { s[i] = 0 }
         let result = await run(s)
         XCTAssertNil(result)
+    }
+
+    func testMissingMidrangeCannotSkewTheOtherBands() async {
+        let result = await run(synth(skip: 5))
+        XCTAssertNil(result, "缺少 1 kHz 基准时不能给出整体增益")
+    }
+
+    func testIndependentBluetoothClock() async throws {
+        let target = (0..<10).map { expected($0) }
+        let candidate = await run(synth(target, clockPPM: 400))
+        let result = try XCTUnwrap(candidate)
+        XCTAssertEqual(result.relativeDB[8], target[8], accuracy: 0.5)
+        XCTAssertEqual(result.relativeDB[9], target[9], accuracy: 0.5)
+        XCTAssertTrue(result.trusted.allSatisfy { $0 })
     }
 
     func testMissingToneGroupIsUntrustedWithZeroGain() async throws {
