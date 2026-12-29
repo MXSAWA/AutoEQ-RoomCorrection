@@ -1,107 +1,193 @@
 import SwiftUI
+import AVKit
 import UniformTypeIdentifiers
 
 struct PlayerView: View {
     @StateObject private var player = LocalPlayer()
+    @StateObject private var calibration = SpeakerCalibration()
     @Environment(\.scenePhase) private var scenePhase
     @State private var importing = false
-    @StateObject private var calibration = SpeakerCalibration()
-    @State private var confirmSpeaker = false
-
-    private let navy = Color(red: 0.04, green: 0.09, blue: 0.17)
-    private let panel = Color(red: 0.08, green: 0.15, blue: 0.26)
-    private let mint = Color(red: 0.36, green: 0.92, blue: 0.75)
+    @State private var presets = false
+    @State private var verify = false
+    @State private var confirmedOutput: LocalPlayer.Output?
+    @State private var confirmReset = false
 
     var body: some View {
         ZStack {
-            LinearGradient(colors: [navy, Color(red: 0.02, green: 0.05, blue: 0.10)], startPoint: .top, endPoint: .bottom)
-                .ignoresSafeArea()
+            LinearGradient(colors: [Color(red: 0.04, green: 0.12, blue: 0.21),
+                                    Color(red: 0.02, green: 0.05, blue: 0.10)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
             ScrollView {
                 VStack(spacing: 14) {
-                    Text("本地播放").font(.largeTitle.bold()).foregroundColor(mint)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("蓝牙音箱自动调音", systemImage: "hifispeaker.2.fill").font(.headline)
-                        Text("连接音箱后，在控制中心选中它。把手机放在主听位，保持麦克风无遮挡。仅作单点音色调整。")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        if !calibration.message.isEmpty {
-                            Text(calibration.message).font(.callout)
-                        }
-                        if calibration.busy {
-                            Button("停止测量", role: .destructive) { calibration.cancel() }
-                        } else {
-                            Button("测量蓝牙音箱") { confirmSpeaker = true }
-                        }
-                    }.padding().frame(maxWidth: .infinity, alignment: .leading)
-                        .background(panel, in: RoundedRectangle(cornerRadius: 16))
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(player.title.isEmpty ? "尚未选择音频" : player.title)
-                            .font(.headline).foregroundColor(.white).lineLimit(1)
-                        if !player.message.isEmpty {
-                            Text(player.message).font(.footnote).foregroundColor(.white.opacity(0.7))
-                        }
-                        HStack(spacing: 10) {
-                            Button { importing = true } label: { Label("导入音频", systemImage: "folder") }
-                            Button { player.isPlaying ? player.stop() : player.play() } label: {
-                                Label(player.isPlaying ? "停止" : "播放", systemImage: player.isPlaying ? "stop.fill" : "play.fill")
-                            }
-                        }
-                        .buttonStyle(.borderedProminent).tint(mint).foregroundColor(navy)
-                        .disabled(calibration.busy)
+                    speaker
+                    playback
+                    if let report = player.report {
+                        MeasurementCard(report: report, verification: player.verification)
                     }
-                    .padding().frame(maxWidth: .infinity, alignment: .leading)
-                    .background(panel, in: RoundedRectangle(cornerRadius: 16))
-
-                    VStack(spacing: 8) {
-                        HStack {
-                            Toggle("启用均衡器", isOn: Binding(get: { player.enabled }, set: { player.setEnabled($0) }))
-                            Button("重置") { player.reset() }.foregroundColor(mint)
-                        }
-                        .foregroundColor(.white).tint(mint)
-                        ForEach(Array(player.frequencies.enumerated()), id: \.offset) { i, f in
-                            HStack {
-                                Text(f >= 1000 ? String(format: "%gk", f / 1000) : String(format: "%g", f))
-                                    .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.8))
-                                    .frame(width: 40, alignment: .leading)
-                                Slider(value: Binding(get: { i < player.gains.count ? player.gains[i] : 0 },
-                                                      set: { player.setBand(i, $0) }), in: -6...6, step: 0.5)
-                                    .tint(mint)
-                                Text(String(format: "%+.1f dB", i < player.gains.count ? player.gains[i] : 0))
-                                    .font(.caption.monospacedDigit()).foregroundColor(mint)
-                                    .frame(width: 62, alignment: .trailing)
-                            }
-                        }
-                        .disabled(!player.enabled)
-                    }
-                    .disabled(calibration.busy)
-                    .padding().background(panel, in: RoundedRectangle(cornerRadius: 16))
-
-                    Text("均衡器仅对本页面播放的音频生效。提升频段时会预留音量余量，切回原声前请注意音量。")
-                        .font(.footnote).foregroundColor(.white.opacity(0.6)).multilineTextAlignment(.leading)
+                    equalizer
+                    Text("EQ 只处理此处播放的文件。比较原声与校正时保留相同的预衰减，不修改原文件或其他 App 的音频。")
+                        .font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding()
+                }.padding()
             }
         }
-        .preferredColorScheme(.dark)
+        .navigationTitle("音箱与本地播放")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button("预设", systemImage: "bookmark") { presets = true }
+                    .disabled(calibration.busy)
+            }
+        }
+        .sheet(isPresented: $presets) { PresetView(player: player) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case .success(let url) = result { player.load(url) }
         }
-        .alert("确认使用外放蓝牙音箱？", isPresented: $confirmSpeaker) {
+        .alert(verify ? "带当前 EQ 复测？" : "确认使用外放蓝牙音箱？", isPresented: Binding(
+            get: { confirmedOutput != nil }, set: { if !$0 { confirmedOutput = nil } }
+        ), presenting: confirmedOutput) { output in
             Button("取消", role: .cancel) {}
-            Button("播放测试音") {
-                player.stop()
-                calibration.start { gains in
-                    for (i, db) in gains.enumerated() { player.setBand(i, db) }
-                    player.setEnabled(true)
-                }
-            }
-        } message: {
-            Text("不要佩戴耳机。请确认系统输出为外放音箱，先将音量调低。测试音约 4 秒，测量成功会替换本页十段 EQ。手机麦克风未经标定。")
+            Button("播放测试音") { measure(output) }
+        } message: { output in
+            Text("将从「\(output.name)」播放约 4 秒测试音。请确认这是外放音箱，摘下耳机，先调低音量。" +
+                 (verify ? "保持原位置、朝向和音量，复测不会替换 EQ。" : "测量成功会替换当前参数。手机麦克风未经单独标定。"))
         }
+        .alert("重置均衡器？", isPresented: $confirmReset) {
+            Button("重置", role: .destructive) { player.reset() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("清空本页测量结果并恢复 0 dB。已保存的预设不受影响。") }
+        .onAppear { player.prepare() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { calibration.cancel(); player.close() }
+            if phase == .background {
+                confirmedOutput = nil
+                calibration.cancel()
+                player.stop()
+            } else if phase == .active && !calibration.busy {
+                player.prepare()
+            }
         }
         .onDisappear { calibration.cancel(); player.close() }
+    }
+
+    private func requestTest(verifying: Bool) {
+        player.refreshOutput()
+        guard let output = player.output, output.isBluetooth else { return }
+        verify = verifying
+        confirmedOutput = output
+    }
+
+    private func measure(_ output: LocalPlayer.Output) {
+        let checking = verify
+        if checking && (!player.enabled || player.measurement == nil) { return }
+        player.stop()
+        calibration.start(outputID: output.id, correction: checking ? player.gains : nil,
+                          reference: checking ? player.measurement : nil) { result in
+            player.apply(result, outputID: output.id, verifying: checking)
+        }
+    }
+
+    private var speaker: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("当前输出").font(.caption).foregroundStyle(.secondary)
+                    Label(player.output?.name ?? "请选择输出", systemImage: "hifispeaker.2.fill")
+                        .font(.headline)
+                }
+                Spacer()
+                OutputPicker().frame(width: 44, height: 44).disabled(calibration.busy)
+                    .accessibilityLabel("选择音频输出")
+            }
+            if !calibration.message.isEmpty {
+                Text(calibration.message).font(.callout)
+            }
+            if calibration.busy {
+                ProgressView().tint(.mint)
+                Button("立即停止测量", role: .destructive) { calibration.cancel() }
+                    .buttonStyle(.bordered)
+            } else if player.output?.isBluetooth == true {
+                Text("将手机放在耳朵高度，保持麦克风无遮挡。蓝牙耳机也可能被识别为 A2DP，请只测外放音箱。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if let measurement = player.measurement {
+                    Text("初测音量 \(Int((measurement.systemVolume * 100).rounded()))% · \(measurement.rate) Hz")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("带当前 EQ 复测") { requestTest(verifying: true) }
+                        .buttonStyle(.borderedProminent).disabled(!player.enabled)
+                    Button("重新测量原声") { requestTest(verifying: false) }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button("测量蓝牙音箱") { requestTest(verifying: false) }
+                        .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Text("选择蓝牙音箱（A2DP）后可测量。也可直接导入音频，手动调节十段 EQ。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }.panel()
+    }
+
+    private var playback: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(player.title.isEmpty ? "本地音频" : player.title)
+                .font(.headline).lineLimit(2)
+            Text(player.message).font(.footnote).foregroundStyle(.secondary)
+            HStack {
+                Button("导入音频", systemImage: "folder") { importing = true }
+                Button(player.isPlaying ? "停止" : "播放", systemImage: player.isPlaying ? "stop.fill" : "play.fill") {
+                    player.isPlaying ? player.stop() : player.play()
+                }.disabled(player.title.isEmpty)
+            }.buttonStyle(.bordered)
+        }.panel().disabled(calibration.busy)
+    }
+
+    private var equalizer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("启用十段 EQ", isOn: Binding(get: { player.enabled }, set: player.setEnabled))
+                .font(.headline)
+            Text(String(format: "原声与校正共用预衰减  %.1f dB", player.preampDB))
+                .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+            if !player.topBandAvailable {
+                Text("当前文件的采样率较低，已停用 16 kHz。").font(.caption).foregroundStyle(.orange)
+            }
+            ForEach(player.frequencies.indices, id: \.self) { i in
+                let f = player.frequencies[i]
+                let active = i != 9 || player.topBandAvailable
+                HStack {
+                    Text(f >= 1000 ? "\(Int(f / 1000))k" : "\(Int(f))")
+                        .frame(width: 36, alignment: .leading)
+                    Slider(value: Binding(get: { player.gains[i] }, set: { player.setBand(i, $0) }),
+                           in: -6...6, step: 0.1)
+                        .accessibilityLabel("\(Int(f)) Hz")
+                        .accessibilityValue(String(format: "%.1f dB", player.gains[i]))
+                    Text(active ? String(format: "%+.1f dB", player.gains[i]) : "停用")
+                        .frame(width: 68, alignment: .trailing).foregroundStyle(.mint)
+                }.font(.caption.monospacedDigit()).disabled(!player.enabled || !active)
+            }
+            HStack {
+                Button("重置") { confirmReset = true }
+                Spacer()
+                if player.report != nil {
+                    Button("恢复测量建议") { player.restoreSuggestion() }
+                        .disabled(player.gains == player.report?.gains && player.enabled)
+                }
+            }.buttonStyle(.bordered)
+        }.panel().disabled(calibration.busy)
+    }
+}
+
+private struct OutputPicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let view = AVRoutePickerView()
+        view.tintColor = .systemMint
+        view.activeTintColor = .systemMint
+        return view
+    }
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+private extension View {
+    func panel() -> some View {
+        padding().frame(maxWidth: .infinity, alignment: .leading)
+            .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20))
     }
 }

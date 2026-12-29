@@ -4,13 +4,97 @@ import Foundation
 
 @MainActor
 final class LocalPlayer: ObservableObject {
-    let frequencies: [Float] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+    let frequencies = EQPlan.centers
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var title: String = ""
     @Published private(set) var message: String = "请选择本地音频文件"
     @Published private(set) var enabled: Bool = true
     @Published private(set) var gains: [Float] = Array(repeating: 0, count: 10)
+    @Published private(set) var preampDB: Float = 0
+    @Published private(set) var output: Output?
+    @Published private(set) var measurement: SpeakerTake?
+    @Published private(set) var verification: Verification?
+    var report: SpeakerProbe.Report? { measurement?.report }
+    private var measuredOutput: String?
+    private var playingOutput: String?
+    private var playbackActive = false
     private let engine = AVAudioEngine()
+
+    struct Output: Equatable {
+        let id, name: String
+        let isBluetooth: Bool
+    }
+
+    private static func currentOutput() -> Output? {
+        let route = AVAudioSession.sharedInstance().currentRoute
+        guard route.outputs.count == 1, let port = route.outputs.first else { return nil }
+        return Output(id: port.uid, name: port.portName, isBluetooth: port.portType == .bluetoothA2DP)
+    }
+
+    func refreshOutput() {
+        let next = Self.currentOutput()
+        if isPlaying, let playingOutput, next?.id != playingOutput {
+            stop()
+            message = "输出设备已切换，已停止播放。"
+        }
+        output = next
+        if let measuredOutput, next?.id != measuredOutput {
+            reset()
+            message = "输出设备已切换，已清除前一台音箱的校正。"
+        }
+    }
+
+    func prepare() {
+        if !isPlaying {
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+        }
+        refreshOutput()
+    }
+
+    func apply(_ result: SpeakerTake, outputID: String, verifying: Bool) {
+        refreshOutput()
+        guard output?.id == outputID, output?.isBluetooth == true else {
+            message = "输出设备已变更，未应用测量结果。"
+            return
+        }
+        if verifying {
+            guard let measurement, measuredOutput == outputID else {
+                message = "初测结果已失效，请重新测量。"
+                return
+            }
+            verification = Verification(reference: measurement, measured: result)
+            message = verification == nil ? "两次测量可比较的数据不足，请重新测量。" : "已完成带 EQ 复测，保留当前调音参数。"
+            return
+        }
+        measurement = result
+        verification = nil
+        measuredOutput = outputID
+        gains = result.report.gains
+        enabled = true
+        applyEQ()
+        message = "已载入音箱测量结果"
+    }
+
+    func loadPreset(_ preset: PresetStore.Preset) {
+        refreshOutput()
+        guard let output else { message = "请先选择输出设备。"; return }
+        measuredOutput = output.id
+        measurement = nil
+        verification = nil
+        gains = preset.gains
+        enabled = true
+        applyEQ()
+        message = "已应用预设「\(preset.name)」"
+    }
+
+    func restoreSuggestion() {
+        guard let report else { return }
+        verification = nil
+        gains = report.gains
+        enabled = true
+        applyEQ()
+    }
+
     private let player = AVAudioPlayerNode()
     private let eq = AVAudioUnitEQ(numberOfBands: 10)
     private var audioFile: AVAudioFile?
@@ -20,13 +104,10 @@ final class LocalPlayer: ObservableObject {
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
 
     init() {
-        for (i, f) in frequencies.enumerated() {
-            let b = eq.bands[i]
-            b.filterType = .parametric; b.frequency = f; b.bandwidth = 1.0; b.gain = 0; b.bypass = false
-        }
         engine.attach(player)
         engine.attach(eq)
         observeSession()
+        refreshOutput()
     }
 
     deinit {
@@ -37,19 +118,23 @@ final class LocalPlayer: ObservableObject {
     func setEnabled(_ value: Bool) { enabled = value; applyEQ() }
 
     func setBand(_ i: Int, _ db: Float) {
-        guard gains.indices.contains(i) else { return }
+        guard gains.indices.contains(i), db.isFinite else { return }
+        verification = nil
         gains[i] = min(6, max(-6, db))
         applyEQ()
     }
 
     func reset() {
+        measurement = nil
+        verification = nil
+        measuredOutput = nil
         gains = Array(repeating: 0, count: 10)
         applyEQ()
         message = "已重置均衡器"
     }
 
     func load(_ url: URL) {
-        stopInternal()
+        stop()
         releaseFile()
         let access = url.startAccessingSecurityScopedResource()
         do {
@@ -62,6 +147,7 @@ final class LocalPlayer: ObservableObject {
                 return
             }
             scopedURL = url; hasScope = access; audioFile = file
+            applyEQ()
             title = url.lastPathComponent
             message = "已加载音频"
         } catch {
@@ -78,44 +164,53 @@ final class LocalPlayer: ObservableObject {
             let s = AVAudioSession.sharedInstance()
             try s.setCategory(.playback, mode: .default)
             try s.setActive(true)
-            if !engine.isRunning { connectGraph(format: file.processingFormat); try engine.start() }
+            playbackActive = true
+            refreshOutput()
+            guard let output else {
+                stop()
+                message = "请先选择一个音频输出设备。"
+                return
+            }
+            playingOutput = output.id
+            connectGraph(format: file.processingFormat)
+            try engine.start()
             gen &+= 1; let id = gen
             player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, self.gen == id else { return }
-                    self.isPlaying = false; self.message = "播放完成"
+                    self.stop(); self.message = "播放完成"
                 }
             }
             player.play(); isPlaying = true; message = "正在播放"
         } catch {
-            isPlaying = false; message = "播放失败"
+            stop(); message = "播放失败，请检查文件和输出设备。"
         }
     }
 
     func stop() {
         stopInternal()
         engine.stop()
+        playingOutput = nil
+        if playbackActive {
+            playbackActive = false
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
         message = "已停止"
     }
 
     func close() {
-        stopInternal()
-        if engine.isRunning { engine.stop() }
-        releaseFile(); title = ""
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        stop()
+        releaseFile()
+        title = ""
         message = "已关闭"
     }
 
+    var topBandAvailable: Bool { (audioFile?.processingFormat.sampleRate ?? 48_000) * 0.49 > 16_000 }
+
     private func applyEQ() {
-        // Adjacent parametric bands overlap. Allow extra headroom for boosts
-        // and restore unity gain when the EQ is disabled.
-        let peak = max(0, gains.max() ?? 0)
-        eq.globalGain = enabled && peak > 0 ? -(peak * 1.5 + 1) : 0
-        let limit = Float(audioFile?.processingFormat.sampleRate ?? 48000) * 0.49
-        for i in frequencies.indices {
-            eq.bands[i].gain = gains[i]
-            eq.bands[i].bypass = !enabled || frequencies[i] >= limit
-        }
+        let plan = EQPlan(gains: gains, sampleRate: audioFile?.processingFormat.sampleRate ?? 48000)
+        preampDB = plan.preampDB
+        plan.apply(to: eq, enabled: enabled)
     }
 
     private func connectGraph(format: AVAudioFormat) {
@@ -141,16 +236,11 @@ final class LocalPlayer: ObservableObject {
                   AVAudioSession.InterruptionType(rawValue: r) == .began else { return }
             Task { @MainActor in
                 guard let self, self.isPlaying else { return }
-                self.stopInternal(); self.message = "播放已中断"
+                self.stop(); self.message = "播放已中断"
             }
         })
-        tokens.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
-            guard let r = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  AVAudioSession.RouteChangeReason(rawValue: r) == .oldDeviceUnavailable else { return }
-            Task { @MainActor in
-                guard let self, self.isPlaying else { return }
-                self.stopInternal(); self.message = "音频输出已断开"
-            }
+        tokens.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.refreshOutput() }
         })
     }
 }

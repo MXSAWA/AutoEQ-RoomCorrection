@@ -58,6 +58,24 @@ final class CaptureBufferTests: XCTestCase {
         XCTAssertEqual(Array(d), [0, 0, 0, 0x3f, 0, 0, 0x80, 0xbf])
     }
 
+    func testInputCheckIsScopedToCurrentRecording() throws {
+        let b = CaptureBuffer()
+        try b.arm(id: "a", capacity: 4)
+        push(b, [0.0, -0.32], at: 9)
+        push(b, [0.05], at: 11)
+        XCTAssertEqual(b.snapshot.frames, 3)
+        XCTAssertEqual(b.snapshot.peak, 0.32)
+        _ = try b.finish(id: "a")
+        XCTAssertEqual(b.snapshot.frames, 0)
+        XCTAssertEqual(b.snapshot.peak, 0)
+        try b.arm(id: "b", capacity: 4)
+        push(b, [0.0, 0.0], at: 0)
+        XCTAssertEqual(b.snapshot.peak, 0)
+        push(b, [.nan], at: 2)
+        XCTAssertEqual(b.snapshot.frames, 0)
+        XCTAssertThrowsError(try b.finish(id: "b"))
+    }
+
     func testGapFails() throws {
         let b = CaptureBuffer()
         var events: [CaptureBuffer.Event] = []

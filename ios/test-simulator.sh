@@ -43,9 +43,17 @@ if [[ -z "$device" ]]; then
     xcrun simctl list devices available >&2 || true
     exit 1
 fi
-xcodebuild -project AutoEQMobile.xcodeproj -scheme AutoEQMobile -configuration Debug \
-    -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$PWD/DerivedData" \
-    -parallel-testing-enabled NO test
+options=(-project AutoEQMobile.xcodeproj -scheme AutoEQMobile -configuration Debug
+    -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$PWD/DerivedData"
+    -parallel-testing-enabled NO)
+if [[ "${1:-}" == --prepare ]]; then
+    # Boot and finish the cold build before issuing a five-minute invitation.
+    xcrun simctl bootstatus "$device" -b
+    xcodebuild "${options[@]}" build-for-testing
+    exit 0
+fi
+xcodebuild "${options[@]}" -test-timeouts-enabled YES \
+    -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test
 
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     mkdir -p "$RUNNER_TEMP/iphone-screens"
@@ -54,4 +62,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     xcrun simctl launch --terminate-running-process "$device" com.mxsawa.AutoEQMobile
     sleep 4
     xcrun simctl io "$device" screenshot "$RUNNER_TEMP/iphone-screens/Home.png"
+    xcrun simctl launch --terminate-running-process "$device" com.mxsawa.AutoEQMobile --preview-player
+    sleep 3
+    xcrun simctl io "$device" screenshot "$RUNNER_TEMP/iphone-screens/Player.png"
 fi

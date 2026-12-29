@@ -5,6 +5,7 @@ The fixture is a test-bundle resource only. Never expose the listener to the LAN
 """
 
 from concurrent.futures import ThreadPoolExecutor
+import argparse
 import json
 from pathlib import Path
 from queue import Queue
@@ -29,14 +30,14 @@ def exercise(server: MobileServer, actions: Queue, stopping: threading.Event):
     server.update({"approved": True, "output": "Test speakers", "actions": ["main"], "points": 0})
     if actions.get(timeout=10) != "main":
         raise ValueError("Unexpected action from the simulator.")
-    for channel, expected in (("L", .125), ("R", -.25)):
+    for channel, expected in (("左声道", .125), ("右声道", -.25)):
         server.update({"approved": True, "measuring": True, "actions": ["cancel"],
                        "channel": channel, "point": "主听位"})
         # Exercise the handshake and binary payload. No physical audio is played.
         samples = server.capture(1, lambda: time.sleep(.1), stopping)
         np.testing.assert_array_equal(samples, np.full(48000, expected, dtype=np.float32))
-        print(f"Verified {channel}: 48,000 Float32 samples from Swift", flush=True)
-    server.update({"approved": True, "measuring": False, "points": 1, "progress": 100,
+        print(f"Verified {channel}: 48,000 Float32 samples from client", flush=True)
+    server.update({"approved": True, "measuring": False, "points": 1, "progress": 0, "actions": ["tune"],
                    "curve": {"hz": [100, 1000, 10000], "raw": [2, 0, -1],
                              "target": [2, 0, -2], "eq": [], "verified": []}})
     deadline = time.monotonic() + 6
@@ -52,6 +53,11 @@ def main():
     original = fixture.read_bytes()
     if json.loads(original) != {}:
         raise ValueError("Expected an empty Loopback.json before running integration tests.")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prepared", action="store_true", help="Simulator already booted and tests compiled")
+    launcher = ["bash", str(Path(__file__).with_name("test-simulator.sh"))]
+    if not parser.parse_args().prepared:
+        subprocess.run([*launcher, "--prepare"], check=True, timeout=660)
     host = "127.0.0.1"
     context, fingerprint = create_context(host)
     actions = Queue()
@@ -60,10 +66,10 @@ def main():
     with ThreadPoolExecutor(max_workers=1) as pool:
         try:
             url = server.start() + "." + fingerprint.replace(":", "")
-            server.update({"approved": False, "actions": [], "points": 0})
+            server.update({"actions": [], "progress": 0, "curve": None, "output": "Test speakers"})
             fixture.write_text(json.dumps({"url": url, "number": server.pair_number}), encoding="utf8")
             result = pool.submit(exercise, server, actions, stopping)
-            build = subprocess.run(["bash", str(Path(__file__).with_name("test-simulator.sh"))])
+            build = subprocess.run(launcher, timeout=600)
             if result.done():
                 result.result()
             build.check_returncode()

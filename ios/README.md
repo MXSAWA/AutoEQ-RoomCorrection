@@ -1,12 +1,25 @@
-# AutoEQ for iPhone · 开发预览
+# AutoEQ for iPhone · 0.2.0 开发预览
 
-本目录包含面向 iOS 17 及以上版本的 SwiftUI 工程。Xcode 16.4 模拟器构建、15 项离线 XCTest 和无签名 iPhone Release 编译已在 macOS CI 通过；真机签名安装、扫码、设备路由和声学测量仍需真机验证。GitHub v1.20.0 的 Windows 安装包包含 Safari 测量页，可先在 iPhone 使用。
+本目录包含面向 iOS 17 及以上版本的 SwiftUI 工程。原生版支持两种用法。
+
+- 给电脑音箱调音时，iPhone 负责录音、遥控和查看曲线。电脑负责播放扫频、计算和应用 EQ。
+- 给蓝牙音箱调音时，iPhone 独立测量、生成十段 EQ，并在应用内播放导入的音频。其他 App 的输出不受影响。
+
+尚未签名分发。扫码、真实设备路由和房间声学效果仍需真机验证。只想用 iPhone 给电脑音箱测量时，可直接使用 [Windows 1.20.0](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/tag/v1.20.0) 自带的 Safari 测量页，不需要安装原生 App。
 
 ## 构建
 
-在装有 iOS SDK 和 iPhone 模拟器的 Mac 上，用 Xcode 16 或更高版本打开 `AutoEQMobile.xcodeproj`。选择共享方案 `AutoEQMobile`。模拟器可验证界面及单元测试，扫码、设备路由和声学测量需要真机。安装到自己的 iPhone 时，在 Signing & Capabilities 选择自己的 Team 和可用的 Bundle Identifier，使用开发签名。不要提交签名文件。
+推荐 Xcode 26 或更高版本。在 Mac 打开 `AutoEQMobile.xcodeproj`，选择共享方案 `AutoEQMobile`。模拟器可检查界面、协议和离线信号处理，不会确认真实收音或外放路径。
 
-在仓库根目录执行 `bash ios/test-simulator.sh` 可选择已安装的 iPhone 模拟器并运行 XCTest。也可在 Xcode 按 Command-U。
+- 免费自测可在 Xcode 的 Signing & Capabilities 选择自己的 Personal Team，设置可用的 Bundle Identifier，连接 iPhone 并运行。免费预置描述文件有效期为 7 天。详见 [Apple 开发者账户说明](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)。
+- 通过 TestFlight 测试，需要 Apple Developer Program 有效会员或有权限的开发团队。在 App Store Connect 创建匹配 App ID 的应用记录，选择对应团队签名，使用 Product → Archive 和 Distribute App 上传，处理完成后再分配给内部测试组。请参阅 [构建要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a/) 与 [添加内部测试员](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)。
+- GitHub Actions 仅生成未签名的 IPA 和模拟器截图。未签名 IPA 无法直接安装或上传 TestFlight。请勿将私钥、证书、描述文件或账号凭据提交到仓库。
+
+## 自动化测试
+
+- Xcode 按 Command-U 或在仓库根目录执行 `bash ios/test-simulator.sh` 运行本地测试。没有配套服务时，联调测试会跳过。
+- 在 Mac 的独立 Python 3.13 环境安装 NumPy 和 cryptography，从完整仓库根目录执行 `python3 -m ios.test_companion`。脚本先启动模拟器，再在本机回环地址开启项目的 HTTPS 服务，使用一次性测试邀请核对证书指纹、配对码、测量操作、双声道分次上传和曲线回传。它使用合成采样，不读取真实麦克风，也不播放测试音。
+- `AutoEQMobileTests/Loopback.json` 在仓库中应始终为空对象。测试脚本退出时恢复原文件。测试资源不包含在设备应用中。
 
 ## 测量电脑音箱
 
@@ -18,10 +31,12 @@
 
 ## 独立测量蓝牙音箱
 
-- 在控制中心选中要测量的外放蓝牙音箱。先调低音量，不要佩戴耳机。A2DP 也可能是耳机，使用者需要确认实际外放设备。
-- 进入「测量与本地播放」并确认测试音。仅在系统实际提供内置麦克风和 A2DP 输出时继续。音量检查是额外限制，不能代替对现场声压的判断。
-- 使用约四秒的多频测试音估算十个频段的相对响应。检查底噪、削波和稳定性后，根据轻微下倾的目标生成十段 EQ。增益限制为 −5 到 +3 dB，最低和最高频段不提升。手机麦克风未经独立校准，此功能是单点音色调整，不做左右声道延时校正。
-- 测量会替换本页的 EQ。导入可解码的本地音频，点击播放，可手动调整或关闭 EQ。当前参数只在本次页面会话内有效。切换输出后请重置再测。不会修改原文件或其他 App 的播放，也不向蓝牙音箱写入设置。
+1. 进入「测量与本地播放」，通过输出按钮或控制中心选择外放蓝牙音箱。先调低音量，不要佩戴耳机。A2DP 也可能是耳机，请核对设备名和实际发声位置。音量百分比不能说明实际声压。
+2. 把手机固定在耳朵高度，保持麦克风无遮挡。确认播放后，应用会检查内置麦克风、A2DP 输出、系统音量与采样连续性，再播放约 4 秒的多频测试音。测量期间切换设备、调音量或离开前台会中止本次采集。
+3. 每段测 3 个频点，显示相对中频的实测值和下倾目标。自动 EQ 补偿偏差的 70%，限制在 −5 到 +3 dB，31 Hz 和 16 kHz 不提升。信号不足或不稳定的频段保持 0 dB。未经单独标定的手机麦克风只能用于相对比较。当前为单点音色调整，不计算左右延时。
+4. 保持位置、方向和初测音量，点「带当前 EQ 复测」。应用会通过相同的均衡器设置再播放一次测试音。比较两次共同有效的频段与目标之间的平均绝对偏差。数值下降代表更接近目标，听感仍需用熟悉的音乐确认。更改调音参数后需重新复测。
+5. 导入本地音频。原声与校正共用预衰减，减少开关 EQ 时的音量突变。32 kHz 文件停用 16 kHz 频段。EQ 只处理应用内的文件，不改原文件，不向音箱写入参数。
+6. 可手动调节十段增益，或恢复测量建议。点右上角书签保存当前十段参数，下次打开后手动载入。预设仅保存在本机，最多 24 个。切换输出时，当前测量和预设会退出，已经保存的预设保留。
 
 ## 真机检查
 

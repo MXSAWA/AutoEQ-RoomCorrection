@@ -2,6 +2,35 @@ import AVFoundation
 import Combine
 import UIKit
 
+struct SpeakerTake {
+    let report: SpeakerProbe.Report
+    let systemVolume: Float
+    let rate: Int
+}
+
+struct Verification {
+    let reference: SpeakerTake
+    let measured: SpeakerTake
+    let included: [Int]
+    let beforeDB: Double
+    let afterDB: Double
+
+    init?(reference: SpeakerTake, measured: SpeakerTake) {
+        guard reference.rate == measured.rate,
+              abs(reference.systemVolume - measured.systemVolume) < 0.01 else { return nil }
+        let indices = SpeakerProbe.bands.indices.filter { reference.report.trusted[$0] && measured.report.trusted[$0] }
+        guard indices.count >= 6 else { return nil }
+        func error(_ r: SpeakerProbe.Report) -> Double {
+            indices.reduce(0.0) { $0 + abs(r.relativeDB[$1] - r.targetDB[$1]) } / Double(indices.count)
+        }
+        self.reference = reference
+        self.measured = measured
+        included = indices
+        beforeDB = error(reference.report)
+        afterDB = error(measured.report)
+    }
+}
+
 /// 只能在用户明确看到并确认测试音提示后调用 start。
 @MainActor
 final class SpeakerCalibration: ObservableObject {
@@ -19,7 +48,8 @@ final class SpeakerCalibration: ObservableObject {
     private var played = false
     private var receiving = false
 
-    func start(onResult: @escaping ([Float]) -> Void) {
+    func start(outputID: String, correction: [Float]? = nil, reference: SpeakerTake? = nil,
+               onResult: @escaping (SpeakerTake) -> Void) {
         guard !busy else { return }
         task?.cancel()
         let id = UUID()
@@ -28,7 +58,7 @@ final class SpeakerCalibration: ObservableObject {
         receiving = false
         busy = true
         message = "正在准备测量…"
-        task = Task { [weak self] in await self?.run(id, onResult) }
+        task = Task { [weak self] in await self?.run(id, outputID, correction, reference, onResult) }
     }
 
     func cancel() {
@@ -55,7 +85,8 @@ final class SpeakerCalibration: ObservableObject {
         if token == id { played = true }
     }
 
-    private func run(_ id: UUID, _ onResult: @escaping ([Float]) -> Void) async {
+    private func run(_ id: UUID, _ outputID: String, _ correction: [Float]?, _ reference: SpeakerTake?,
+                     _ onResult: @escaping (SpeakerTake) -> Void) async {
         do {
             guard await AVAudioApplication.requestRecordPermission() else {
                 throw Failure(text: "未获得麦克风权限，请在“设置”中开启")
@@ -68,9 +99,19 @@ final class SpeakerCalibration: ObservableObject {
                let mic = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
                 try session.setPreferredInput(mic)
             }
-            if let problem = Self.routeProblem(session) { throw Failure(text: problem) }
-            guard session.outputVolume <= 0.4 else {
-                throw Failure(text: "系统音量过高，请先手动调低到 40% 以下（本功能不会自动调节音量）")
+            // Permission UI and input routing can settle on different turns.
+            // Silence until the original A2DP device and the built-in mic agree.
+            for _ in 0..<25 {
+                if UIApplication.shared.applicationState == .active,
+                   Self.routeProblem(session) == nil,
+                   session.currentRoute.outputs.first?.uid == outputID { break }
+                try await Task.sleep(for: .milliseconds(60))
+                try check(id)
+            }
+            try checkOutput(session, expected: outputID)
+            let volume = session.outputVolume
+            guard volume > 0, volume <= 0.4 else {
+                throw Failure(text: "请先将系统音量设为非零且不超过 40%，从低音量开始。")
             }
             let engine = AVAudioEngine()
             let player = AVAudioPlayerNode()
@@ -82,6 +123,12 @@ final class SpeakerCalibration: ObservableObject {
             guard inFormat.channelCount > 0, !inFormat.isInterleaved, inFormat.commonFormat == .pcmFormatFloat32,
                   rate == 44_100 || rate == 48_000 else {
                 throw Failure(text: "麦克风采样率不受支持（仅支持 44.1/48 kHz）")
+            }
+            if let reference {
+                guard correction != nil, reference.rate == Int(rate),
+                      abs(reference.systemVolume - volume) < 0.01 else {
+                    throw Failure(text: "复测需保持相同采样率和音量。请恢复初测音量，或重新测量。")
+                }
             }
             let stimulus = await Task.detached(priority: .userInitiated) {
                 SpeakerProbe.stimulus(rate: Int(rate))
@@ -95,7 +142,15 @@ final class SpeakerCalibration: ObservableObject {
             stimulus.withUnsafeBufferPointer { dst.update(from: $0.baseAddress!, count: stimulus.count) }
             buffer.frameLength = AVAudioFrameCount(stimulus.count)
             engine.attach(player)
-            engine.connect(player, to: engine.mainMixerNode, format: mono)
+            if let correction {
+                let eq = AVAudioUnitEQ(numberOfBands: EQPlan.centers.count)
+                engine.attach(eq)
+                engine.connect(player, to: eq, format: mono)
+                engine.connect(eq, to: engine.mainMixerNode, format: mono)
+                EQPlan(gains: correction, sampleRate: rate).apply(to: eq, enabled: true)
+            } else {
+                engine.connect(player, to: engine.mainMixerNode, format: mono)
+            }
             capture.onEvent = { [weak self] event in
                 Task { @MainActor in
                     guard let self, self.token == id else { return }
@@ -119,13 +174,22 @@ final class SpeakerCalibration: ObservableObject {
                 try await Task.sleep(for: .milliseconds(30))
                 try check(id)
             }
-            message = "正在录制环境底噪…"
+            message = "正在检查麦克风和环境底噪…"
             try await Task.sleep(for: .milliseconds(800))
             try check(id)
-            if let problem = Self.routeProblem(session) { throw Failure(text: problem) }
-            guard session.outputVolume > 0, session.outputVolume <= 0.4 else {
+            try checkOutput(session, expected: outputID)
+            guard abs(session.outputVolume - volume) < 0.01, session.outputVolume <= 0.4 else {
                 throw Failure(text: "请在较低的非零音量下重新测量。")
             }
+            let baseline = capture.snapshot
+            guard baseline.frames >= Int(0.6 * rate), baseline.peak > 1e-7 else {
+                throw Failure(text: "没有收到有效的麦克风信号，未播放测试音。")
+            }
+            guard baseline.peak < 0.98 else {
+                throw Failure(text: "环境录音已过载，未播放测试音。请在安静时重试。")
+            }
+            var lastFrame = baseline.frames
+            var lastInput = ContinuousClock.now
             player.scheduleBuffer(buffer, at: nil, options: [], completionCallbackType: .dataPlayedBack,
                                   completionHandler: { @Sendable [weak self] _ in
                                       Task { @MainActor in self?.markPlayed(id) }
@@ -136,6 +200,18 @@ final class SpeakerCalibration: ObservableObject {
                 guard ContinuousClock.now < deadline else { throw Failure(text: "测量超时，已中止") }
                 try await Task.sleep(for: .milliseconds(50))
                 try check(id)
+                try checkOutput(session, expected: outputID)
+                let live = capture.snapshot
+                if live.frames > lastFrame { lastFrame = live.frames; lastInput = .now }
+                guard lastInput.duration(to: .now) < .milliseconds(700) else {
+                    throw Failure(text: "未继续收到麦克风信号，已停止播放测试音。")
+                }
+                guard live.peak < 0.98 else {
+                    throw Failure(text: "麦克风录音过载，已停止测试音。请调低音箱音量。")
+                }
+                guard abs(session.outputVolume - volume) < 0.01, session.outputVolume <= 0.4 else {
+                    throw Failure(text: "检测到音量变化，已停止。请保持相同音量重新测量。")
+                }
             }
             message = "正在录制余响…"
             try await Task.sleep(for: .milliseconds(1100))
@@ -147,19 +223,27 @@ final class SpeakerCalibration: ObservableObject {
             message = "正在分析…"
             let r = Int(rate)
             let result = try await Task.detached(priority: .userInitiated) {
-                try SpeakerProbe.analyze(Self.decode(data), rate: r)
+                try SpeakerProbe.report(Self.decode(data), rate: r)
             }.value
             try check(id)
             token = nil
             task = nil
             busy = false
-            message = "校准完成"
-            onResult(result)
+            message = ""
+            onResult(SpeakerTake(report: result, systemVolume: volume, rate: r))
         } catch {
             guard token == id else { return }
             let text = (error as? Failure)?.text
                 ?? (error is CancellationError ? "已取消测量" : "测量失败：\(error.localizedDescription)")
             abort(text)
+        }
+    }
+
+    private func checkOutput(_ session: AVAudioSession, expected: String) throws {
+        guard UIApplication.shared.applicationState == .active else { throw CancellationError() }
+        if let problem = Self.routeProblem(session) { throw Failure(text: problem) }
+        guard !expected.isEmpty, session.currentRoute.outputs.first?.uid == expected else {
+            throw Failure(text: "已切换输出设备。请确认当前音箱后重新测量。")
         }
     }
 

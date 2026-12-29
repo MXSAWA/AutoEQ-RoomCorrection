@@ -39,7 +39,7 @@ final class CompanionTests: XCTestCase {
         XCTAssertTrue(pairedNumber == expectedNumber, "配对码不匹配")
 
         let pending = try await conn.poll()
-        XCTAssertEqual(pending.approved, false)
+        XCTAssertNil(pending.approved)
         XCTAssertEqual(pending.actions, [])
         try await conn.send("permission", ["state": "starting"])
         try await conn.send("ready", ["device": "Simulator", "processing": "Test", "rate": 48000])
@@ -54,7 +54,7 @@ final class CompanionTests: XCTestCase {
         let blockFrames = 24_000
         var sampleTime: Int64 = 0
 
-        for (channel, sample) in [("L", Float(0.125)), ("R", Float(-0.25))] {
+        for (channel, sample) in [("左声道", Float(0.125)), ("右声道", Float(-0.25))] {
             let startStatus = try await waitForStatus(conn, detail: "等待声道\(channel)开始采集") {
                 $0.channel == channel && $0.capture?.phase == "start"
             }
@@ -76,7 +76,7 @@ final class CompanionTests: XCTestCase {
         }
 
         let finished = try await waitForStatus(conn, detail: "等待测量完成") {
-            $0.points == 1 && $0.progress == 100
+            $0.points == 1 && $0.measuring == false && $0.actions?.contains("tune") == true
         }
         XCTAssertEqual(finished.curve?.raw, [2.0, 0.0, -1.0], "原始曲线不匹配")
         try await conn.send("disconnect", ["reason": "closed"])

@@ -4,7 +4,17 @@ import SwiftUI
 struct AutoEQMobileApp: App {
     var body: some Scene {
         WindowGroup {
-            NavigationStack { Studio() }
+            NavigationStack {
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.arguments.contains("--preview-player") {
+                    PlayerView()
+                } else {
+                    Studio()
+                }
+                #else
+                Studio()
+                #endif
+            }
                 .preferredColorScheme(.dark)
                 .tint(.mint)
         }

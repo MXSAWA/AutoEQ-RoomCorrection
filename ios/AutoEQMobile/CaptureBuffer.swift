@@ -14,6 +14,13 @@ public final class CaptureBuffer: @unchecked Sendable {
     private var activeID: String?
     private var capacity = 0, count = 0, storageCapacity = 0
     private var expectedSampleTime: Int64?
+    private var peak: Float = 0
+
+    var snapshot: (frames: Int, peak: Float) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (count, peak)
+    }
     private var storage: UnsafeMutablePointer<UInt32>?
 
     public var onEvent: ((Event) -> Void)? {
@@ -37,7 +44,7 @@ public final class CaptureBuffer: @unchecked Sendable {
             if storageCapacity < capacity { storage?.deallocate(); storage = ptr; storageCapacity = capacity }
             else { ptr.deallocate() }
         }
-        (activeID, self.capacity, count, expectedSampleTime, state) = (id, capacity, 0, nil, .armed)
+        (activeID, self.capacity, count, expectedSampleTime, state, peak) = (id, capacity, 0, nil, .armed, 0)
         lock.unlock()
     }
 
@@ -52,17 +59,20 @@ public final class CaptureBuffer: @unchecked Sendable {
             ok = ok && (expectedSampleTime == nil || expectedSampleTime == sampleTime)
             if ok {
                 let dst = base.advanced(by: count)
+                var blockPeak: Float = 0
                 for i in 0..<frames {
                     let s = input[i]
                     if !s.isFinite { ok = false; break }
                     dst[i] = s.bitPattern.littleEndian
+                    blockPeak = max(blockPeak, abs(s))
                 }
+                peak = max(peak, blockPeak)
             }
             if ok {
                 count = newCount; expectedSampleTime = nextTime
                 if state == .armed { state = .capturing; event = .started(id); callback = _onEvent }
             } else {
-                state = .failed; count = 0; expectedSampleTime = nil
+                state = .failed; count = 0; expectedSampleTime = nil; peak = 0
                 event = .failed(id); callback = _onEvent
             }
         }
@@ -90,5 +100,7 @@ public final class CaptureBuffer: @unchecked Sendable {
 
     public func discard() { lock.lock(); resetLocked(); lock.unlock() }
 
-    private func resetLocked() { (state, activeID, capacity, count, expectedSampleTime) = (.idle, nil, 0, 0, nil) }
+    private func resetLocked() {
+        (state, activeID, capacity, count, expectedSampleTime, peak) = (.idle, nil, 0, 0, nil, 0)
+    }
 }

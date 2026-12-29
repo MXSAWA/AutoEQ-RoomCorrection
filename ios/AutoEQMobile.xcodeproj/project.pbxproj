@@ -19,8 +19,15 @@
 		CB725E2C996A7FDAADB21B10 /* LocalPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F10 /* LocalPlayer.swift */; };
 		CB725E2C996A7FDAADB21B13 /* SpeakerCalibration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F13 /* SpeakerCalibration.swift */; };
 		CB725E2C996A7FDAADB21B14 /* SpeakerProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */; };
+		CB725E2C996A7FDAADB21B22 /* PresetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F22 /* PresetView.swift */; };
+		CB725E2C996A7FDAADB21B21 /* PresetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F21 /* PresetStore.swift */; };
+		CB725E2C996A7FDAADB21B19 /* EQPlan.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F19 /* EQPlan.swift */; };
+		CB725E2C996A7FDAADB21B18 /* MeasurementCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F18 /* MeasurementCard.swift */; };
 		CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F11 /* Assets.xcassets */; };
 		CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F12 /* Tests.swift */; };
+		CB725E2C996A7FDAADB21B23 /* PresetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F23 /* PresetTests.swift */; };
+		CB725E2C996A7FDAADB21B20 /* EQRenderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F20 /* EQRenderTests.swift */; };
+		CB725E2C996A7FDAADB21B17 /* ProbeRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F17 /* ProbeRegressionTests.swift */; };
 		CB725E2C996A7FDAADB21B15 /* CompanionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F15 /* CompanionTests.swift */; };
 		CB725E2C996A7FDAADB21B16 /* Loopback.json in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F16 /* Loopback.json */; };
 /* End PBXBuildFile section */
@@ -49,8 +56,15 @@
 		4C100F073EDD8CBD69104F10 /* LocalPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalPlayer.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F13 /* SpeakerCalibration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerCalibration.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerProbe.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F22 /* PresetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetView.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F21 /* PresetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetStore.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F19 /* EQPlan.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EQPlan.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F18 /* MeasurementCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementCard.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F11 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F12 /* Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F23 /* PresetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetTests.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F20 /* EQRenderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EQRenderTests.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F17 /* ProbeRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeRegressionTests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F15 /* CompanionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionTests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F16 /* Loopback.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Loopback.json; sourceTree = "<group>"; };
 		F45A34AB6B8B4E854C7E203D /* AutoEQMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AutoEQMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -100,6 +114,10 @@
 				4C100F073EDD8CBD69104F10 /* LocalPlayer.swift */,
 				4C100F073EDD8CBD69104F13 /* SpeakerCalibration.swift */,
 				4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */,
+				4C100F073EDD8CBD69104F22 /* PresetView.swift */,
+				4C100F073EDD8CBD69104F21 /* PresetStore.swift */,
+				4C100F073EDD8CBD69104F19 /* EQPlan.swift */,
+				4C100F073EDD8CBD69104F18 /* MeasurementCard.swift */,
 				4C100F073EDD8CBD69104F11 /* Assets.xcassets */,
 			);
 			path = AutoEQMobile;
@@ -109,6 +127,9 @@
 			isa = PBXGroup;
 			children = (
 				4C100F073EDD8CBD69104F12 /* Tests.swift */,
+				4C100F073EDD8CBD69104F23 /* PresetTests.swift */,
+				4C100F073EDD8CBD69104F20 /* EQRenderTests.swift */,
+				4C100F073EDD8CBD69104F17 /* ProbeRegressionTests.swift */,
 				4C100F073EDD8CBD69104F15 /* CompanionTests.swift */,
 				4C100F073EDD8CBD69104F16 /* Loopback.json */,
 			);
@@ -234,6 +255,10 @@
 				CB725E2C996A7FDAADB21B10 /* LocalPlayer.swift in Sources */,
 				CB725E2C996A7FDAADB21B13 /* SpeakerCalibration.swift in Sources */,
 				CB725E2C996A7FDAADB21B14 /* SpeakerProbe.swift in Sources */,
+				CB725E2C996A7FDAADB21B22 /* PresetView.swift in Sources */,
+				CB725E2C996A7FDAADB21B21 /* PresetStore.swift in Sources */,
+				CB725E2C996A7FDAADB21B19 /* EQPlan.swift in Sources */,
+				CB725E2C996A7FDAADB21B18 /* MeasurementCard.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -242,6 +267,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */,
+				CB725E2C996A7FDAADB21B23 /* PresetTests.swift in Sources */,
+				CB725E2C996A7FDAADB21B20 /* EQRenderTests.swift in Sources */,
+				CB725E2C996A7FDAADB21B17 /* ProbeRegressionTests.swift in Sources */,
 				CB725E2C996A7FDAADB21B15 /* CompanionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -304,11 +332,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobile;
 				PRODUCT_MODULE_NAME = AutoEQMobile;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -320,11 +348,11 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobile;
 				PRODUCT_MODULE_NAME = AutoEQMobile;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -336,10 +364,10 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobileTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AutoEQMobile.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/AutoEQMobile";
@@ -351,10 +379,10 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = YES;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @loader_path/Frameworks";
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.mxsawa.AutoEQMobileTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AutoEQMobile.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/AutoEQMobile";

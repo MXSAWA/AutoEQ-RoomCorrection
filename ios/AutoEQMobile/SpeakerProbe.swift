@@ -7,7 +7,13 @@ import Foundation
 enum SpeakerProbe {
     static let bands: [Double] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
     static let leadSilence = 0.3, toneDuration = 4.0, ramp = 0.02, peakCap: Float = 0.1
-    /// 每个频段 3 个音，频率比都不是整数，因此音与音之间不构成谐波关系。
+    struct Report: Sendable, Equatable {
+        let relativeDB, targetDB: [Double]
+        let trusted: [Bool]
+        let gains: [Float]
+    }
+
+    /// 每段在中心频率附近采样三个点，减小单个窄谷的影响。
     private static let ratios: [Double] = [0.88, 1.0, 1.14]
 
     enum ProbeError: LocalizedError {
@@ -65,6 +71,11 @@ enum SpeakerProbe {
 
     /// 分析单声道录音，返回 10 个增益（dB），顺序为 31 Hz 到 16 kHz。不能在主线程调用。
     static func analyze(_ samples: [Float], rate: Int) throws -> [Float] {
+        try report(samples, rate: rate).gains
+    }
+
+    /// 同一轮采样给出相对响应、目标与建议，界面无需推算测量结果。
+    static func report(_ samples: [Float], rate: Int) throws -> Report {
         guard !Thread.isMainThread else { throw ProbeError.mainThread }
         guard rate == 44100 || rate == 48000 else { throw ProbeError.unsupportedRate }
         let fs = Double(rate)
@@ -121,21 +132,26 @@ enum SpeakerProbe {
         let mids = [4, 5, 6]                                                  // 500 Hz、1 kHz、2 kHz 作为锚点
         if mids.contains(where: { lowSNR[$0] }) { throw ProbeError.lowSNR }
         if mids.contains(where: { shaky[$0] }) { throw ProbeError.unstable }
-        let poor = bands.indices.map { lowSNR[$0] || shaky[$0] }
+        // A muted band can still have spectral leakage above a quiet ADC's
+        // noise floor. Do not try to equalize bands far below midrange.
+        let midLevel = mids.map { measured[$0] }.reduce(0, +) / Double(mids.count)
+        let poor = bands.indices.map { lowSNR[$0] || shaky[$0] || measured[$0] < midLevel - 35 }
         if poor.filter({ $0 }).count > 4 {
-            throw lowSNR.filter({ $0 }).count >= shaky.filter({ $0 }).count ? ProbeError.lowSNR : ProbeError.unstable
+            throw shaky.filter({ $0 }).count > 4 ? ProbeError.unstable : ProbeError.lowSNR
         }
 
         // 平缓下降的房间目标曲线：以 1 kHz 为中心，每倍频程 0.8 dB，限制在 ±3 dB。
         let target = bands.map { min(3, max(-3, -0.8 * log2($0 / 1000))) }
         let dev = bands.indices.map { measured[$0] - target[$0] }
         let anchor = mids.map { dev[$0] }.reduce(0, +) / Double(mids.count)  // 相对响应，以中频为基准
-        return bands.indices.map { i in
+        let gains: [Float] = bands.indices.map { i in
+            guard !poor[i] else { return 0 }
             var g = min(3, max(-5, 0.7 * (anchor - dev[i])))                  // 只校正 70%，增益限制在 [-5, +3]
-            if poor[i] || bands[i] < 60 || bands[i] > 12000 { g = min(g, 0) }  // 这些频段不提升
-            if poor[i] { g *= 0.5 }                                           // 不可靠频段的衰减也减半
+            if bands[i] < 60 || bands[i] > 12000 { g = min(g, 0) }
             return Float((g * 10).rounded() / 10)
         }
+        return Report(relativeDB: measured.map { $0 - anchor }, targetDB: target,
+                      trusted: poor.map { !$0 }, gains: gains)
     }
 
     /// 均方值，范围为 x[s..<s+n]。
