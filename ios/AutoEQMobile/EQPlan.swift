@@ -35,9 +35,9 @@ struct EQPlan: Equatable, Sendable {
     private let bells: [Bell]
 
     init(gains input: [Float], sampleRate: Double) {
-        let rate = sampleRate.isFinite && sampleRate >= 32_000 ? sampleRate : 48_000
+        let rate = Self.effectiveRate(sampleRate)
         self.sampleRate = rate
-        let enabled = Self.centers.map { Double($0) < rate * 0.49 }
+        let enabled = Self.centers.map { Self.isActive(center: Double($0), sampleRate: rate) }
         let settings: [Float] = Self.centers.indices.map { i in
             guard input.indices.contains(i), input[i].isFinite else { return 0 }
             return min(6, max(-6, input[i]))
@@ -72,6 +72,31 @@ struct EQPlan: Equatable, Sendable {
             peakPower = max(peakPower, power)
         }
         preampDB = -Float(ceil((10 * log10(peakPower) + 1.5) * 10) / 10)
+    }
+
+    /// 与 `init` 相同的采样率归一化：非法或低于 32 kHz 时按 48 kHz 处理。
+    static func effectiveRate(_ sampleRate: Double) -> Double {
+        sampleRate.isFinite && sampleRate >= 32_000 ? sampleRate : 48_000
+    }
+
+    /// 某中心频率在该采样率下是否启用（与 `init` 中 `active` 的判据一致）。
+    static func isActive(center: Double, sampleRate: Double) -> Bool {
+        center < effectiveRate(sampleRate) * 0.49
+    }
+
+    /// 单个 1 倍频程 RBJ 钟形滤波器在 `frequency` 处的响应（dB），公式与 `init`/`responseDB` 完全相同。
+    /// 供房间校正拟合预建单位增益响应矩阵，避免在搜索循环中重复构造带 480 点余量扫描的 `EQPlan`。
+    static func bellResponseDB(center: Double, gainDB: Double, frequency: Double, sampleRate: Double) -> Double {
+        let rate = effectiveRate(sampleRate)
+        guard abs(gainDB) > 1e-9, frequency > 0, frequency < rate / 2 else { return 0 }
+        let wc = 2 * Double.pi * center / rate
+        let a = pow(10.0, gainDB / 40)
+        let alpha = sin(wc) * sinh(log(2.0) * 0.5 * wc / sin(wc))
+        let w = 2 * Double.pi * frequency / rate
+        let d = cos(w) - cos(wc), s = sin(w)
+        let up = alpha * a * s, down = alpha / a * s
+        let power = (d * d + up * up) / (d * d + down * down)
+        return 10 * log10(max(power, 1e-12))
     }
 
     func bandEnabled(_ index: Int, mode: AuditionMode) -> Bool {

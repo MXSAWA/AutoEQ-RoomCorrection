@@ -176,7 +176,7 @@ enum SpeakerProbe {
             throw ProbeError.lowSNR
         }
 
-        return makeReport(measured: measured, poor: poor)
+        return makeReport(measured: measured, poor: poor, sampleRate: fs)
     }
 
     private static let mids = [4, 5, 6]                                       // 500 Hz、1 kHz、2 kHz 作为锚点
@@ -193,23 +193,136 @@ enum SpeakerProbe {
     /// Pure target/gain step of `report`; both arrays must have `bands.count` entries.
     static func makeReport(measured: [Double], poor: [Bool],
                            profile: TargetProfile = .default,
-                           nullProtected: [Bool]? = nil) -> Report {
+                           nullProtected: [Bool]? = nil,
+                           sampleRate: Double = 48_000) -> Report {
         precondition(measured.count == bands.count && poor.count == bands.count)
         let target = profile.targetDB(for: bands)
         let dev = bands.indices.map { measured[$0] - target[$0] }
         let anchor = mids.map { dev[$0] }.reduce(0, +) / Double(mids.count)  // 相对响应，以中频为基准
         let strength = profile.strength.factor
-        let gains: [Float] = bands.indices.map { i in
-            guard !poor[i] else { return 0 }
-            var g = min(3, max(-5, strength * (anchor - dev[i])))
-            if bands[i] < 60 || bands[i] > 12000 { g = min(g, 0) }
-            if nullProtected?.indices.contains(i) == true, nullProtected?[i] == true {
-                g = min(g, 0)
-            }
+        let rate = EQPlan.effectiveRate(sampleRate)
+        // 期望校正量（未截幅）：strength × (target − relative)；relative = measured − anchor。
+        let desired: [Double] = bands.indices.map { strength * (anchor - dev[$0]) }
+        // 每段可用性与增益上限：不可信或超出有效采样率的段固定为 0；31/16k 与局部抵消段禁止正增益。
+        let usable: [Bool] = bands.indices.map { !poor[$0] && EQPlan.isActive(center: bands[$0], sampleRate: rate) }
+        let upper: [Double] = bands.indices.map { i in
+            var cap = 3.0
+            if bands[i] < 60 || bands[i] > 12000 { cap = 0 }
+            if nullProtected?.indices.contains(i) == true, nullProtected?[i] == true { cap = 0 }
+            return cap
+        }
+        // 基准：逐段独立增益（原算法），作为拟合起点与任何恶化时的回退。
+        let base: [Float] = bands.indices.map { i in
+            guard usable[i] else { return 0 }
+            let g = min(upper[i], max(-5, desired[i]))
             return Float((g * 10).rounded() / 10)
         }
-        return Report(relativeDB: measured.map { $0 - anchor }, targetDB: target,
+        let relative = measured.map { $0 - anchor }
+        let gains = stackedFit(base: base, desired: desired, usable: usable, upper: upper,
+                               relative: relative, target: target, rate: rate)
+        return Report(relativeDB: relative, targetDB: target,
                       trusted: poor.map { !$0 }, gains: gains)
+    }
+
+    /// 叠加响应约束拟合：以逐段增益为基准，在可信有效频段上最小化
+    /// 真实叠加响应（1 倍频程钟形滤波器 dB 响应之和）与期望校正量的平方误差。
+    /// 与桌面端思路相近（考虑相邻滤波器重叠），但不声称与桌面端完全等效。
+    /// 约束：需衰减段在 [-5, 0]，需提升段在 [0, upper]，中性段固定为 0——
+    /// 不跨符号，故不会为抵消邻段而反向动作。
+    /// 性能：各段在 0.1 dB 网格上的响应表只构建一次，坐标下降全部在小表上完成；
+    /// 带 480 点余量扫描的 `EQPlan` 不进入搜索循环，仅在最后对基准/候选各构建一次用于验收。
+    private static func stackedFit(base: [Float], desired: [Double], usable: [Bool], upper: [Double],
+                                   relative: [Double], target: [Double], rate: Double) -> [Float] {
+        let idx: [Int] = bands.indices.filter { usable[$0] }
+        guard !idx.isEmpty, idx.allSatisfy({ desired[$0].isFinite }),
+              idx.contains(where: { abs(desired[$0]) >= 0.05 }) else { return base }
+        let n = idx.count
+        let want: [Double] = idx.map { desired[$0] }
+        // 符号约束：明显需要提升（> 0.05 dB）的段不得变为衰减，明显需要衰减的段不得变为提升；
+        // 中性段（|desired| ≤ 0.05 dB）上下界均为 0：不为抵消邻段而在中性段反向校正。
+        let lo: [Double] = idx.map { desired[$0] < -0.05 ? -5.0 : 0.0 }
+        let hi: [Double] = idx.map { desired[$0] > 0.05 ? upper[$0] : 0.0 }
+        // 预建响应表：table[k][q - qLo[k]][j] = 第 k 个有效段增益为 q/10 dB 时在第 j 个有效段中心的响应（dB）。
+        // 叠加响应在 dB 域是各段响应之和；按 0.1 dB 网格直接查表，既精确（含滤波器随增益的非线性）又免去搜索中重复求值。
+        let qLo: [Int] = lo.map { Int(($0 * 10).rounded()) }
+        let qHi: [Int] = hi.map { Int(($0 * 10).rounded()) }
+        var table = [[[Double]]](repeating: [], count: n)
+        for k in 0..<n {
+            var rows: [[Double]] = []
+            for step in qLo[k]...qHi[k] {
+                var row = [Double](repeating: 0, count: n)
+                for j in 0..<n {
+                    row[j] = EQPlan.bellResponseDB(center: bands[idx[k]], gainDB: Double(step) / 10,
+                                                   frequency: bands[idx[j]], sampleRate: rate)
+                }
+                rows.append(row)
+            }
+            table[k] = rows
+        }
+
+        // 确定性坐标下降（至多 8 轮）：其余段固定时，对本段在 0.1 dB 网格 [lo, hi] 内穷举取平方误差最小者；
+        // 仅在严格改善时移动，因此目标值单调不增，天然满足 0.1 dB 量化。
+        var q: [Int] = idx.indices.map { k in
+            min(qHi[k], max(qLo[k], Int((Double(base[idx[k]]) * 10).rounded())))
+        }
+        var pred = [Double](repeating: 0, count: n)
+        for k in 0..<n {
+            let row = table[k][q[k] - qLo[k]]
+            for j in 0..<n { pred[j] += row[j] }
+        }
+        for _ in 0..<8 {
+            var moved = false
+            for k in 0..<n {
+                let current = q[k]
+                let currentRow = table[k][current - qLo[k]]
+                let rest: [Double] = (0..<n).map { pred[$0] - currentRow[$0] }
+                func errorSum(_ level: Int) -> Double {
+                    let row = table[k][level - qLo[k]]
+                    var total = 0.0
+                    for j in 0..<n {
+                        let e = rest[j] + row[j] - want[j]
+                        total += e * e
+                    }
+                    return total
+                }
+                var best = current
+                var bestCost = errorSum(current)
+                for level in qLo[k]...qHi[k] {
+                    let c = errorSum(level)
+                    if c < bestCost - 1e-12 { bestCost = c; best = level }
+                }
+                if best != current {
+                    q[k] = best
+                    let row = table[k][best - qLo[k]]
+                    for j in 0..<n { pred[j] = rest[j] + row[j] }
+                    moved = true
+                }
+            }
+            if !moved { break }
+        }
+
+        var candidate = base
+        for (k, band) in idx.enumerated() {
+            candidate[band] = Float(q[k]) / 10
+        }
+        guard candidate != base, candidate.allSatisfy({ $0.isFinite }) else { return base }
+
+        // 用真实 EQPlan 验收：期望误差平方和与相对完整目标的 RMS 均不得劣化，否则退回基准。
+        func score(_ gains: [Float]) -> (desired: Double, full: Double) {
+            let plan = EQPlan(gains: gains, sampleRate: rate)
+            var sumDesired = 0.0, sumFull = 0.0
+            for band in idx {
+                let response = plan.responseDB(at: bands[band])
+                let e1 = response - desired[band]
+                let e2 = relative[band] + response - target[band]
+                sumDesired += e1 * e1
+                sumFull += e2 * e2
+            }
+            return (sumDesired, (sumFull / Double(n)).squareRoot())
+        }
+        let before = score(base), after = score(candidate)
+        guard after.desired < before.desired - 1e-9, after.full <= before.full + 1e-9 else { return base }
+        return candidate
     }
 
     /// 合并 1–3 个听音位置测量（功率域平均），并在位置方差 > 5 dB 时自动禁止正向提升以防追逐局部抵消。
@@ -222,7 +335,8 @@ enum SpeakerProbe {
         if validTakes.count == 1 {
             let r = validTakes[0].report
             let poor = r.trusted.map { !$0 }
-            let rebuilt = makeReport(measured: r.relativeDB, poor: poor, profile: profile)
+            let rebuilt = makeReport(measured: r.relativeDB, poor: poor, profile: profile,
+                                     sampleRate: Double(main.rate))
             return SpatialReport(report: rebuilt,
                                  pointCount: 1,
                                  spreadDB: Array(repeating: 0, count: bands.count),
@@ -258,7 +372,8 @@ enum SpeakerProbe {
             }
         }
         guard mids.allSatisfy({ !poor[$0] }) else { return nil }
-        let combined = makeReport(measured: averaged, poor: poor, profile: profile, nullProtected: nullProtected)
+        let combined = makeReport(measured: averaged, poor: poor, profile: profile,
+                                  nullProtected: nullProtected, sampleRate: Double(main.rate))
         return SpatialReport(report: combined,
                              pointCount: validTakes.count,
                              spreadDB: spreads,

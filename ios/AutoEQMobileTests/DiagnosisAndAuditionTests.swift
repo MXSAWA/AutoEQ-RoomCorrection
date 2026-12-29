@@ -452,3 +452,144 @@ final class DiagnosisAndAuditionTests: XCTestCase {
         return sqrt(sumSq / Double(max(count, 1)))
     }
 }
+
+/// 叠加响应约束拟合（stackedFit）的数字回归。不声称与桌面端完全等效。
+final class StackedFitRegressionTests: XCTestCase {
+    private let none = [Bool](repeating: false, count: 10)
+    private let base = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+
+    private func measured(_ offsets: [Double]) -> [Double] {
+        var out: [Double] = []
+        for i in 0..<10 { out.append(base[i] + offsets[i] - 30.0) }
+        return out
+    }
+
+    private func response(_ gains: [Float], rate: Double, at hz: Double) -> Double {
+        EQPlan(gains: gains, sampleRate: rate).responseDB(at: hz)
+    }
+
+    private func desiredError(_ gains: [Float], desired: [Double], rate: Double) -> Double {
+        let plan = EQPlan(gains: gains, sampleRate: rate)
+        var sum = 0.0
+        for i in 0..<10 {
+            let e = plan.responseDB(at: SpeakerProbe.bands[i]) - desired[i]
+            sum += e * e
+        }
+        return (sum / 10).squareRoot()
+    }
+
+    private func fullRMS(_ report: SpeakerProbe.Report, _ gains: [Float], rate: Double) -> Double {
+        let plan = EQPlan(gains: gains, sampleRate: rate)
+        var sum = 0.0
+        for i in 0..<10 {
+            let e = report.relativeDB[i] + plan.responseDB(at: SpeakerProbe.bands[i]) - report.targetDB[i]
+            sum += e * e
+        }
+        return (sum / 10).squareRoot()
+    }
+
+    func testStandardStrengthTripletFallsBackToLegacyWhenFullRMSGuardRejectsFit() {
+        // 70% 强度、三个相邻 +4 dB 峰：旧的三个 -2.8 dB 叠加后已接近 -4 dB，
+        // 更接近 -2.8 的拟合会偏离全目标，应被 full RMS 守卫拒绝并退回基准。
+        let report = SpeakerProbe.makeReport(measured: measured([0, 4, 4, 4, 0, 0, 0, 0, 0, 0]), poor: none)
+        let legacy: [Float] = [0, -2.8, -2.8, -2.8, 0, 0, 0, 0, 0, 0]
+        XCTAssertEqual(report.gains, legacy)
+        XCTAssertLessThanOrEqual(fullRMS(report, report.gains, rate: 48_000),
+                                 fullRMS(report, legacy, rate: 48_000) + 1e-9)
+    }
+
+    func testAdjacentPeakTripletBeatsIndependentGainsWithoutFlatteningEverything() {
+        let profile = TargetProfile(slope: .standard, bassShelf: .none, strength: .firm)
+        let report = SpeakerProbe.makeReport(measured: measured([0, 5, 5, 5, 0, 0, 0, 0, 0, 0]),
+                                             poor: none, profile: profile)
+        let legacy: [Float] = [0, -4.5, -4.5, -4.5, 0, 0, 0, 0, 0, 0]
+        let factor = profile.strength.factor
+        var desired: [Double] = []
+        for i in 0..<10 { desired.append(factor * (report.targetDB[i] - report.relativeDB[i])) }
+
+        let newErr = desiredError(report.gains, desired: desired, rate: 48_000)
+        let oldErr = desiredError(legacy, desired: desired, rate: 48_000)
+        XCTAssertLessThan(newErr, oldErr * 0.8, "叠加拟合应明显降低相对期望校正量的误差")
+        XCTAssertLessThanOrEqual(fullRMS(report, report.gains, rate: 48_000),
+                                 fullRMS(report, legacy, rate: 48_000) + 1e-9)
+        // 中性段保持 0，三个峰值段仅衰减且不越界；并非把全频响强行拉平（仍留有约 30% 残差）。
+        XCTAssertEqual(report.gains[0], 0)
+        for i in 4..<10 { XCTAssertEqual(report.gains[i], 0, "中性段 \(i) 不应反向校正") }
+        for i in 1...3 { XCTAssertTrue(report.gains[i] <= 0 && report.gains[i] >= -5) }
+        let residual = report.relativeDB[2] + response(report.gains, rate: 48_000, at: 125) - report.targetDB[2]
+        XCTAssertLessThan(abs(residual - 0.5), 0.16, "90% 强度下 125 Hz 理论残差约 +0.5 dB，不应被强行拉平")
+    }
+
+    func testSampleRateBoundariesProtectedAndUntrustedBands() {
+        let offsets: [Double] = [-6, 0, 4, -4, 0, 0, 0, 4, -4, -6]
+        let m = measured(offsets)
+        for rate in [44_100, 48_000, 32_000] {
+            let report = SpeakerProbe.makeReport(measured: m, poor: none, sampleRate: Double(rate))
+            XCTAssertTrue(report.gains.allSatisfy { $0.isFinite && $0 >= -5.0001 && $0 <= 3.0001 })
+            XCTAssertLessThanOrEqual(report.gains[0], 0.0001, "31 Hz 禁增益")
+            XCTAssertLessThanOrEqual(report.gains[9], 0.0001, "16 kHz 禁增益")
+            // 250 Hz 谷需要提升，不允许被邻段压成衰减；125/4k 峰不允许变为提升
+            XCTAssertGreaterThanOrEqual(report.gains[3], 0)
+            XCTAssertLessThanOrEqual(report.gains[2], 0)
+            XCTAssertLessThanOrEqual(report.gains[7], 0)
+            XCTAssertGreaterThanOrEqual(report.gains[8], 0)
+        }
+        // 32 kHz：16 kHz 超出 0.49 × fs，必须为 0 且 EQPlan 视为停用
+        let low = SpeakerProbe.makeReport(measured: m, poor: none, sampleRate: 32_000)
+        XCTAssertEqual(low.gains[9], 0)
+        XCTAssertFalse(EQPlan(gains: low.gains, sampleRate: 32_000).active[9])
+        // 无效采样率回退 48 kHz，与显式 48 kHz 一致
+        XCTAssertEqual(SpeakerProbe.makeReport(measured: m, poor: none, sampleRate: .nan).gains,
+                       SpeakerProbe.makeReport(measured: m, poor: none, sampleRate: 48_000).gains)
+
+        // nullProtected：需要提升的 250 Hz 不得为正
+        var protected = [Bool](repeating: false, count: 10)
+        protected[3] = true
+        let guarded = SpeakerProbe.makeReport(measured: m, poor: none, nullProtected: protected, sampleRate: 48_000)
+        XCTAssertLessThanOrEqual(guarded.gains[3], 0.0001)
+
+        // 未信任段为 0，且其测量值不影响其余段结果
+        var poor = none
+        poor[8] = true
+        let a = SpeakerProbe.makeReport(measured: m, poor: poor)
+        var altered = m
+        altered[8] -= 9
+        let b = SpeakerProbe.makeReport(measured: altered, poor: poor)
+        XCTAssertEqual(a.gains[8], 0)
+        XCTAssertEqual(a.gains, b.gains)
+    }
+
+    func testSinglePointMatchesRepeatedIdenticalPointsAndCustomProfileWorks() throws {
+        let profile = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm)
+        let target = profile.targetDB(for: SpeakerProbe.bands)
+        var m: [Double] = []
+        let offsets: [Double] = [0, 0, 3.6, -3.4, 0, 0, 0, -3.2, 3.1, 0]
+        for i in 0..<10 { m.append(target[i] + offsets[i] - 30.0) }
+        let single = SpeakerProbe.makeReport(measured: m, poor: none, profile: profile)
+        let take = SpeakerTake(report: single, systemVolume: 0.3, rate: 44_100)
+
+        let one = try XCTUnwrap(SpeakerProbe.combine(takes: [take], profile: profile))
+        let three = try XCTUnwrap(SpeakerProbe.combine(takes: [take, take, take], profile: profile))
+        XCTAssertEqual(one.pointCount, 1)
+        XCTAssertEqual(three.pointCount, 3)
+        XCTAssertTrue(three.nullProtected.allSatisfy { !$0 })
+        for i in 0..<10 {
+            XCTAssertEqual(Double(one.report.gains[i]), Double(three.report.gains[i]), accuracy: 0.1001)
+        }
+        // 自定义 profile 下同样优于旧独立法，且全目标 RMS 不变差
+        let factor = profile.strength.factor
+        var desired: [Double] = []
+        for i in 0..<10 { desired.append(factor * (one.report.targetDB[i] - one.report.relativeDB[i])) }
+        var legacy = [Float](repeating: 0, count: 10)
+        for i in 0..<10 {
+            var g = min(3.0, max(-5.0, desired[i]))
+            if SpeakerProbe.bands[i] < 60 || SpeakerProbe.bands[i] > 12_000 { g = min(g, 0) }
+            legacy[i] = Float((g * 10).rounded() / 10)
+        }
+        XCTAssertLessThanOrEqual(desiredError(one.report.gains, desired: desired, rate: 44_100),
+                                 desiredError(legacy, desired: desired, rate: 44_100) + 1e-9)
+        XCTAssertLessThanOrEqual(fullRMS(one.report, one.report.gains, rate: 44_100),
+                                 fullRMS(one.report, legacy, rate: 44_100) + 1e-9)
+        XCTAssertTrue(one.report.gains.contains { abs($0) > 0.5 }, "不应退化为全零")
+    }
+}
