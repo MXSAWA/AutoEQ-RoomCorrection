@@ -1,5 +1,6 @@
 import SwiftUI
 import AVKit
+import UIKit
 import UniformTypeIdentifiers
 
 struct PlayerView: View {
@@ -12,6 +13,7 @@ struct PlayerView: View {
     @State private var verify = false
     @State private var confirmedOutput: LocalPlayer.Output?
     @State private var confirmReset = false
+    @State private var copiedEQ = false
 
     var body: some View {
         ZStack {
@@ -23,10 +25,13 @@ struct PlayerView: View {
                     speaker
                     playback
                     if let report = player.report {
-                        MeasurementCard(report: report, verification: player.verification)
+                        MeasurementCard(report: report,
+                                        verification: player.verification,
+                                        speakerName: player.output?.name,
+                                        preampDB: player.preampDB)
                     }
                     equalizer
-                    Text("EQ 只处理此处播放的文件。比较原声与校正时保留相同的预衰减，不修改原文件或其他 App 的音频。")
+                    Text("EQ 只处理本页试听与导入的本地音频。对比原声与校正时共用预衰减，不修改原文件或其他 App 的音频；如需给其他播放器或音箱 App 使用，可点上方按钮复制或分享十段参数。")
                         .font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.padding()
@@ -128,31 +133,127 @@ struct PlayerView: View {
                         .buttonStyle(PrimaryActionButtonStyle())
                 }
             } else {
-                Text("选择蓝牙音箱（A2DP）后可测量。也可直接导入音频，手动调节十段 EQ。")
+                Text("选择蓝牙音箱（A2DP）后可测量。未连接蓝牙音箱时，也可直接用下方内置试音或本地文件体验十段 EQ。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         }.panel()
     }
 
+    private var sourceBadge: String {
+        switch player.source {
+        case .builtin: "内置免版权试音"
+        case .file: "本地音频"
+        }
+    }
+
+    private func formatTime(_ seconds: Double) -> String {
+        let clamped = max(0, Int(seconds.rounded(.down)))
+        return String(format: "%d:%02d", clamped / 60, clamped % 60)
+    }
+
+    private var exportString: String {
+        AcousticSummary.exportText(gains: player.gains,
+                                   preampDB: player.preampDB,
+                                   speakerName: player.output?.name,
+                                   report: player.report,
+                                   verification: player.verification)
+    }
+
     private var playback: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    Label("A/B 快速试听", systemImage: "headphones").font(.headline)
+                    Spacer()
+                    Text(sourceBadge).font(.caption).foregroundStyle(.mint)
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("A/B 快速试听", systemImage: "headphones").font(.headline)
+                    Text(sourceBadge).font(.caption).foregroundStyle(.mint)
+                }
+            }
             Text(player.title.isEmpty ? "本地音频" : player.title)
-                .font(.headline).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             Text(player.message).font(.footnote).foregroundStyle(.secondary)
+
+            AdaptiveActionRow(spacing: 8) {
+                ForEach(AuditionTrack.allCases) { track in
+                    let selected = player.source == .builtin(track)
+                    Button {
+                        player.selectBuiltIn(track)
+                    } label: {
+                        Text(track.title)
+                            .font(.subheadline.weight(selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Color.mint : Color.primary)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .padding(.horizontal, 6)
+                            .background(selected ? Color.mint.opacity(0.16) : Color.white.opacity(0.06),
+                                        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(selected ? Color.mint.opacity(0.75) : Color.clear, lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+
+            Picker("听感对比", selection: Binding(get: { player.enabled }, set: player.setEnabled)) {
+                Text("A 原声").tag(false)
+                Text("B 校正后").tag(true)
+            }
+            .pickerStyle(.segmented)
+
+            VStack(spacing: 4) {
+                Slider(value: Binding(get: { player.currentTime }, set: { player.seek(to: $0) }),
+                       in: 0...max(player.duration, 0.1))
+                    .accessibilityLabel("试听进度")
+                    .accessibilityValue("\(formatTime(player.currentTime))，总长 \(formatTime(player.duration))")
+                HStack {
+                    Text(formatTime(player.currentTime))
+                    Spacer()
+                    Text(formatTime(player.duration))
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+
             AdaptiveActionRow {
-                Button { importing = true } label: {
-                    Label("导入音频", systemImage: "folder")
+                Button { player.togglePlayPause() } label: {
+                    Label(player.isPlaying ? "暂停" : (player.isPaused ? "继续" : "试听"),
+                          systemImage: player.isPlaying ? "pause.fill" : "play.fill")
+                        .foregroundStyle(Color(red: 0.02, green: 0.07, blue: 0.12))
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity, minHeight: 36)
                 }
-                Button {
-                    player.isPlaying ? player.stop() : player.play()
-                } label: {
-                    Label(player.isPlaying ? "停止" : "播放", systemImage: player.isPlaying ? "stop.fill" : "play.fill")
+                .buttonStyle(.borderedProminent)
+                .disabled(!player.canPlay)
+
+                Button { player.stop() } label: {
+                    Label("停止", systemImage: "stop.fill")
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity, minHeight: 36)
-                }.disabled(player.title.isEmpty)
-            }.buttonStyle(.bordered)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!player.isPlaying && !player.isPaused)
+            }
+
+            AdaptiveActionRow {
+                Button { player.setLoop(!player.loop) } label: {
+                    Label(player.loop ? "循环：开" : "循环：关", systemImage: "repeat")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                Button { importing = true } label: {
+                    Label("导入本地文件", systemImage: "folder")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+            }
+            .buttonStyle(.bordered)
         }.panel().disabled(calibration.busy)
     }
 
@@ -181,6 +282,26 @@ struct PlayerView: View {
                             .frame(maxWidth: .infinity, minHeight: 36)
                     }
                     .disabled(player.gains == player.report?.gains && player.enabled)
+                }
+            }.buttonStyle(.bordered)
+            AdaptiveActionRow {
+                Button {
+                    UIPasteboard.general.string = exportString
+                    copiedEQ = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        copiedEQ = false
+                    }
+                } label: {
+                    Label(copiedEQ ? "已复制 EQ" : "复制 EQ 参数",
+                          systemImage: copiedEQ ? "checkmark" : "doc.on.doc")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                ShareLink(item: exportString) {
+                    Label("分享 EQ 参数", systemImage: "square.and.arrow.up")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
                 }
             }.buttonStyle(.bordered)
         }.panel().disabled(calibration.busy)

@@ -1,15 +1,26 @@
 import SwiftUI
 import Charts
+import UIKit
 
 struct MeasurementCard: View {
     let report: SpeakerProbe.Report
     let verification: Verification?
+    var speakerName: String? = nil
+    var preampDB: Float? = nil
+
+    @State private var copied = false
 
     private var bands: [Double] { SpeakerProbe.bands }
     private var count: Int {
         min(bands.count, report.relativeDB.count, report.targetDB.count, report.trusted.count, report.gains.count)
     }
     private var skipped: [Int] { (0..<count).filter { !report.trusted[$0] } }
+    private var diagnosis: AcousticSummary { AcousticSummary(report: report, verification: verification) }
+    private var exportString: String {
+        let effectivePreamp = preampDB ?? EQPlan(gains: report.gains, sampleRate: 48_000).preampDB
+        return AcousticSummary.exportText(gains: report.gains, preampDB: effectivePreamp,
+                                          speakerName: speakerName, report: report, verification: verification)
+    }
 
     private func hzText(_ hz: Double) -> String {
         hz >= 1000 ? "\(Int(hz / 1000)) kHz" : "\(Int(hz)) Hz"
@@ -57,6 +68,7 @@ struct MeasurementCard: View {
                 Text("初测 → 带 EQ 复测。仅比较两次都稳定的 \(count) 段与目标之间的平均绝对偏差，越小越接近目标。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            diagnosisBox
             if !skipped.isEmpty {
                 Label("信号不足或不稳定，以下频段未调整 \(skipped.map { hzText(bands[$0]) }.joined(separator: "、"))",
                       systemImage: "exclamationmark.triangle.fill")
@@ -68,6 +80,61 @@ struct MeasurementCard: View {
         .padding(16)
         .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .accessibilityElement(children: .contain)
+    }
+
+    private var diagnosisBox: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    ratingBadge
+                    Text(diagnosis.headline).font(.subheadline.weight(.medium))
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    ratingBadge
+                    Text(diagnosis.headline).font(.subheadline.weight(.medium))
+                }
+            }
+            ForEach(diagnosis.tips, id: \.self) { tip in
+                Text("· \(tip)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            AdaptiveActionRow {
+                Button {
+                    UIPasteboard.general.string = exportString
+                    copied = true
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_800_000_000)
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? "已复制参数" : "复制 EQ 参数",
+                          systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                ShareLink(item: exportString) {
+                    Label("分享体检与 EQ", systemImage: "square.and.arrow.up")
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, minHeight: 36)
+                }
+            }
+            .buttonStyle(.bordered)
+            .padding(.top, 2)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+
+    private var ratingBadge: some View {
+        Text(diagnosis.ratingLabel)
+            .font(.caption.bold())
+            .foregroundStyle(.mint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(.mint.opacity(0.16), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private var chart: some View {

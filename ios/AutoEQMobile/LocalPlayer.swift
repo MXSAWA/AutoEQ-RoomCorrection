@@ -4,10 +4,20 @@ import Foundation
 
 @MainActor
 final class LocalPlayer: ObservableObject {
+    enum Source: Equatable, Sendable {
+        case builtin(AuditionTrack)
+        case file(String)
+    }
+
     let frequencies = EQPlan.centers
+    @Published private(set) var source: Source = .builtin(.bass)
     @Published private(set) var isPlaying: Bool = false
-    @Published private(set) var title: String = ""
-    @Published private(set) var message: String = "请选择本地音频文件"
+    @Published private(set) var isPaused: Bool = false
+    @Published private(set) var loop: Bool = true
+    @Published private(set) var currentTime: Double = 0
+    @Published private(set) var duration: Double = AuditionTrack.durationSeconds
+    @Published private(set) var title: String = AuditionTrack.bass.title
+    @Published private(set) var message: String = AuditionTrack.bass.subtitle
     @Published private(set) var enabled: Bool = true
     @Published private(set) var gains: [Float] = Array(repeating: 0, count: 10)
     @Published private(set) var preampDB: Float = 0
@@ -15,10 +25,25 @@ final class LocalPlayer: ObservableObject {
     @Published private(set) var measurement: SpeakerTake?
     @Published private(set) var verification: Verification?
     var report: SpeakerProbe.Report? { measurement?.report }
+    var canPlay: Bool {
+        switch source {
+        case .builtin: true
+        case .file: audioFile != nil
+        }
+    }
+    var activeSampleRate: Double {
+        switch source {
+        case .builtin: AuditionTrack.sampleRate
+        case .file: audioFile?.processingFormat.sampleRate ?? AuditionTrack.sampleRate
+        }
+    }
     private var measuredOutput: String?
     private var playingOutput: String?
     private var playbackActive = false
     private let engine = AVAudioEngine()
+    private var builtInBuffers: [AuditionTrack: AVAudioPCMBuffer] = [:]
+    private var startFrameOffset: AVAudioFramePosition = 0
+    nonisolated(unsafe) private var progressTask: Task<Void, Never>?
 
     struct Output: Equatable {
         let id, name: String
@@ -33,7 +58,7 @@ final class LocalPlayer: ObservableObject {
 
     func refreshOutput() {
         let next = Self.currentOutput()
-        if isPlaying, let playingOutput, next?.id != playingOutput {
+        if (isPlaying || isPaused), let playingOutput, next?.id != playingOutput {
             stop()
             message = "输出设备已切换，已停止播放。"
         }
@@ -45,7 +70,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     func prepare() {
-        if !isPlaying {
+        if !isPlaying && !isPaused {
             try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         }
         refreshOutput()
@@ -111,6 +136,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     deinit {
+        progressTask?.cancel()
         tokens.forEach { NotificationCenter.default.removeObserver($0) }
         if hasScope, let url = scopedURL { url.stopAccessingSecurityScopedResource() }
     }
@@ -125,13 +151,27 @@ final class LocalPlayer: ObservableObject {
     }
 
     func reset() {
-        if isPlaying { stop() }
+        if isPlaying || isPaused { stop() }
         measurement = nil
         verification = nil
         measuredOutput = nil
         gains = Array(repeating: 0, count: 10)
         applyEQ()
         message = "已重置均衡器"
+    }
+
+    func selectBuiltIn(_ track: AuditionTrack) {
+        let resumePlayback = isPlaying
+        stop()
+        releaseFile()
+        source = .builtin(track)
+        title = track.title
+        duration = AuditionTrack.durationSeconds
+        currentTime = 0
+        startFrameOffset = 0
+        applyEQ()
+        message = track.subtitle
+        if resumePlayback { play(from: 0) }
     }
 
     func load(_ url: URL) {
@@ -143,23 +183,102 @@ final class LocalPlayer: ObservableObject {
             guard (1...2).contains(file.processingFormat.channelCount), file.length > 0,
                   file.processingFormat.sampleRate >= 32_000 else {
                 if access { url.stopAccessingSecurityScopedResource() }
-                title = ""
-                message = "请选择采样率至少为 32 kHz 的单声道或立体声音频。"
+                fallbackToBuiltIn(status: "请选择采样率至少为 32 kHz 的单声道或立体声音频。")
                 return
             }
             scopedURL = url; hasScope = access; audioFile = file
-            applyEQ()
+            source = .file(url.lastPathComponent)
             title = url.lastPathComponent
-            message = "已加载音频"
+            duration = Double(file.length) / file.processingFormat.sampleRate
+            currentTime = 0
+            startFrameOffset = 0
+            applyEQ()
+            message = "已加载本地音频"
         } catch {
             if access { url.stopAccessingSecurityScopedResource() }
-            title = ""
-            message = "无法加载音频文件"
+            fallbackToBuiltIn(status: "无法加载音频文件，已保持内置试音。")
+        }
+    }
+
+    func togglePlayPause() {
+        if isPlaying {
+            pause()
+        } else if isPaused {
+            resume()
+        } else {
+            play(from: currentTime)
+        }
+    }
+
+    func pause() {
+        guard isPlaying else { return }
+        currentTime = sampleProgress()
+        player.pause()
+        isPlaying = false
+        isPaused = true
+        stopProgressTicker()
+        message = "已暂停"
+    }
+
+    func resume() {
+        guard isPaused else {
+            play(from: currentTime)
+            return
+        }
+        refreshOutput()
+        guard let output else {
+            stop()
+            message = "请先选择一个音频输出设备。"
+            return
+        }
+        if let playingOutput, output.id != playingOutput {
+            stop()
+            message = "输出设备已切换，已停止播放。"
+            return
+        }
+        guard engine.isRunning else {
+            play(from: currentTime)
+            return
+        }
+        player.play()
+        isPlaying = true
+        isPaused = false
+        startProgressTicker()
+        message = "正在播放"
+    }
+
+    func setLoop(_ value: Bool) {
+        guard loop != value else { return }
+        loop = value
+        if isPlaying {
+            let pos = sampleProgress()
+            play(from: pos)
+        }
+    }
+
+    func seek(to seconds: Double) {
+        guard duration > 0, seconds.isFinite else { return }
+        let upper = max(0, duration - 0.05)
+        let target = min(max(0, seconds), upper)
+        currentTime = target
+        startFrameOffset = AVAudioFramePosition((target * activeSampleRate).rounded())
+        if isPlaying {
+            play(from: target)
+        } else if isPaused {
+            isPaused = false
         }
     }
 
     func play() {
-        guard let file = audioFile else { message = "请先选择本地音频文件"; return }
+        if isPaused {
+            resume()
+        } else {
+            let startAt = currentTime >= max(0, duration - 0.1) ? 0 : currentTime
+            play(from: startAt)
+        }
+    }
+
+    func play(from seconds: Double) {
         stopInternal()
         do {
             let expected = output
@@ -179,18 +298,81 @@ final class LocalPlayer: ObservableObject {
                 return
             }
             playingOutput = output.id
-            connectGraph(format: file.processingFormat)
-            try engine.start()
-            gen &+= 1; let id = gen
-            player.scheduleFile(file, at: nil, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-                Task { @MainActor in
-                    guard let self, self.gen == id else { return }
-                    self.stop(); self.message = "播放完成"
+            let clamped = min(max(0, seconds.isFinite ? seconds : 0), max(0, duration - 0.05))
+            gen &+= 1
+            let id = gen
+
+            switch source {
+            case .builtin(let track):
+                guard let full = buffer(for: track) else {
+                    stop()
+                    message = "无法生成内置试音信号。"
+                    return
+                }
+                let format = full.format
+                let startFrame = min(AVAudioFramePosition((clamped * format.sampleRate).rounded()),
+                                     max(0, AVAudioFramePosition(full.frameLength) - 1))
+                startFrameOffset = startFrame
+                currentTime = Double(startFrame) / format.sampleRate
+                connectGraph(format: format)
+                try engine.start()
+                if loop {
+                    if startFrame == 0 {
+                        player.scheduleBuffer(full, at: nil, options: .loops, completionHandler: nil)
+                    } else if let tail = sliceBuffer(full, from: startFrame) {
+                        player.scheduleBuffer(tail, at: nil, options: [], completionHandler: nil)
+                        player.scheduleBuffer(full, at: nil, options: .loops, completionHandler: nil)
+                    } else {
+                        player.scheduleBuffer(full, at: nil, options: .loops, completionHandler: nil)
+                    }
+                } else {
+                    let clip = sliceBuffer(full, from: startFrame) ?? full
+                    player.scheduleBuffer(clip, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                        Task { @MainActor in
+                            guard let self, self.gen == id else { return }
+                            self.stop()
+                            self.message = "播放完成"
+                        }
+                    }
+                }
+
+            case .file:
+                guard let file = audioFile else {
+                    stop()
+                    message = "请先选择本地音频文件"
+                    return
+                }
+                let format = file.processingFormat
+                let startFrame = min(AVAudioFramePosition((clamped * format.sampleRate).rounded()),
+                                     max(0, file.length - 1))
+                let remaining = max(1, file.length - startFrame)
+                let count = AVAudioFrameCount(min(Int64(UInt32.max), remaining))
+                startFrameOffset = startFrame
+                currentTime = Double(startFrame) / format.sampleRate
+                connectGraph(format: format)
+                try engine.start()
+                player.scheduleSegment(file, startingFrame: startFrame, frameCount: count, at: nil,
+                                       completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.gen == id else { return }
+                        if self.loop {
+                            self.play(from: 0)
+                        } else {
+                            self.stop()
+                            self.message = "播放完成"
+                        }
+                    }
                 }
             }
-            player.play(); isPlaying = true; message = "正在播放"
+
+            player.play()
+            isPlaying = true
+            isPaused = false
+            startProgressTicker()
+            message = "正在播放"
         } catch {
-            stop(); message = "播放失败，请检查文件和输出设备。"
+            stop()
+            message = "播放失败，请检查文件和输出设备。"
         }
     }
 
@@ -198,6 +380,8 @@ final class LocalPlayer: ObservableObject {
         stopInternal()
         engine.stop()
         playingOutput = nil
+        currentTime = 0
+        startFrameOffset = 0
         if playbackActive {
             playbackActive = false
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
@@ -208,14 +392,16 @@ final class LocalPlayer: ObservableObject {
     func close() {
         stop()
         releaseFile()
-        title = ""
+        source = .builtin(.bass)
+        title = AuditionTrack.bass.title
+        duration = AuditionTrack.durationSeconds
         message = "已关闭"
     }
 
-    var topBandAvailable: Bool { (audioFile?.processingFormat.sampleRate ?? 48_000) * 0.49 > 16_000 }
+    var topBandAvailable: Bool { activeSampleRate * 0.49 > 16_000 }
 
     private func applyEQ() {
-        let plan = EQPlan(gains: gains, sampleRate: audioFile?.processingFormat.sampleRate ?? 48000)
+        let plan = EQPlan(gains: gains, sampleRate: activeSampleRate)
         preampDB = plan.preampDB
         plan.apply(to: eq, enabled: enabled)
     }
@@ -228,7 +414,76 @@ final class LocalPlayer: ObservableObject {
         applyEQ(); engine.prepare()
     }
 
-    private func stopInternal() { gen &+= 1; player.stop(); isPlaying = false }
+    private func stopInternal() {
+        gen &+= 1
+        stopProgressTicker()
+        player.stop()
+        isPlaying = false
+        isPaused = false
+    }
+
+    private func fallbackToBuiltIn(status: String) {
+        source = .builtin(.bass)
+        title = AuditionTrack.bass.title
+        duration = AuditionTrack.durationSeconds
+        currentTime = 0
+        startFrameOffset = 0
+        applyEQ()
+        message = status
+    }
+
+    private func buffer(for track: AuditionTrack) -> AVAudioPCMBuffer? {
+        if let cached = builtInBuffers[track] { return cached }
+        guard let created = track.makeBuffer(sampleRate: AuditionTrack.sampleRate) else { return nil }
+        builtInBuffers[track] = created
+        return created
+    }
+
+    private func sliceBuffer(_ full: AVAudioPCMBuffer, from startFrame: AVAudioFramePosition) -> AVAudioPCMBuffer? {
+        let total = Int(full.frameLength)
+        let offset = min(max(0, Int(startFrame)), max(0, total - 1))
+        if offset == 0 { return full }
+        let remaining = total - offset
+        guard remaining > 0,
+              let out = AVAudioPCMBuffer(pcmFormat: full.format, frameCapacity: AVAudioFrameCount(remaining)),
+              let srcChannels = full.floatChannelData,
+              let dstChannels = out.floatChannelData else { return nil }
+        let channelCount = Int(full.format.channelCount)
+        for ch in 0..<channelCount {
+            dstChannels[ch].update(from: srcChannels[ch].advanced(by: offset), count: remaining)
+        }
+        out.frameLength = AVAudioFrameCount(remaining)
+        return out
+    }
+
+    private func sampleProgress() -> Double {
+        guard let nodeTime = player.lastRenderTime,
+              let playerTime = player.playerTime(forNodeTime: nodeTime),
+              activeSampleRate > 0 else { return currentTime }
+        let elapsed = Double(startFrameOffset + playerTime.sampleTime) / activeSampleRate
+        guard duration > 0 else { return max(0, elapsed) }
+        if loop {
+            let wrapped = elapsed.truncatingRemainder(dividingBy: duration)
+            return wrapped < 0 ? wrapped + duration : wrapped
+        }
+        return min(duration, max(0, elapsed))
+    }
+
+    private func startProgressTicker() {
+        stopProgressTicker()
+        progressTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self, self.isPlaying else { break }
+                self.currentTime = self.sampleProgress()
+            }
+        }
+    }
+
+    private func stopProgressTicker() {
+        progressTask?.cancel()
+        progressTask = nil
+    }
 
     private func releaseFile() {
         audioFile = nil
@@ -242,7 +497,7 @@ final class LocalPlayer: ObservableObject {
             guard let r = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: r) == .began else { return }
             Task { @MainActor in
-                guard let self, self.isPlaying else { return }
+                guard let self, self.isPlaying || self.isPaused else { return }
                 self.stop(); self.message = "播放已中断"
             }
         })
