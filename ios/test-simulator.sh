@@ -56,13 +56,63 @@ xcodebuild "${options[@]}" -test-timeouts-enabled YES \
     -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test
 
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-    mkdir -p "$RUNNER_TEMP/iphone-screens"
+    shots="$RUNNER_TEMP/iphone-screens"
+    bundle=com.mxsawa.AutoEQMobile
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    mkdir -p "$shots"
+    xcrun swiftc -O "$PWD/verify-preview.swift" -o "$work/verify-preview"
+    verifier="$work/verify-preview"
     xcrun simctl bootstatus "$device" -b
     xcrun simctl install "$device" "$PWD/DerivedData/Build/Products/Debug-iphonesimulator/AutoEQMobile.app"
-    xcrun simctl launch --terminate-running-process "$device" com.mxsawa.AutoEQMobile
-    sleep 4
-    xcrun simctl io "$device" screenshot "$RUNNER_TEMP/iphone-screens/Home.png"
-    xcrun simctl launch --terminate-running-process "$device" com.mxsawa.AutoEQMobile --preview-player
-    sleep 3
-    xcrun simctl io "$device" screenshot "$RUNNER_TEMP/iphone-screens/Player.png"
+
+    # capture_page NAME [launch args...]: relaunch, then poll (max 50s) until a frame looks like
+    # the app (dark navy + teal accents) and is stable versus the previous frame.
+    capture_page() {
+        local name="$1"
+        shift
+        local cur="$work/$name.cur.png" prev="$work/$name.prev.png" log="$work/$name.log"
+        local deadline=$((SECONDS + 50)) attempt=0 ok=0 have_prev=0
+        : > "$log"
+        xcrun simctl launch --terminate-running-process "$device" "$bundle" "$@"
+        while [[ $SECONDS -lt $deadline ]]; do
+            attempt=$((attempt + 1))
+            sleep 2
+            if ! xcrun simctl io "$device" screenshot "$cur" >/dev/null 2>&1; then
+                echo "$name attempt $attempt: screenshot failed" | tee -a "$log"
+                have_prev=0
+                continue
+            fi
+            if ! "$verifier" check "$cur" >>"$log" 2>&1; then
+                echo "$name attempt $attempt: rejected: $(tail -n 1 "$log")"
+                cp "$cur" "$prev"
+                have_prev=1
+                continue
+            fi
+            if [[ $have_prev -eq 0 ]] || ! "$verifier" stable "$prev" "$cur" >>"$log" 2>&1; then
+                echo "$name attempt $attempt: waiting for stable frame"
+                cp "$cur" "$prev"
+                have_prev=1
+                continue
+            fi
+            if [[ "$name" == Player ]] && ! "$verifier" diff "$shots/Home.png" "$cur" >>"$log" 2>&1; then
+                echo "$name attempt $attempt: rejected: same as Home"
+                cp "$cur" "$prev"
+                continue
+            fi
+            ok=1
+            break
+        done
+        if [[ $ok -ne 1 ]]; then
+            echo "ERROR: $name did not show a valid stable page within 50s ($attempt attempts)" >&2
+            cp "$cur" "$shots/$name.failed.png" 2>/dev/null || true
+            cat "$log" >&2
+            exit 1
+        fi
+        cp "$cur" "$shots/$name.png"
+        echo "$name.png verified after $attempt attempt(s)"
+    }
+
+    capture_page Home
+    capture_page Player --preview-player
 fi
