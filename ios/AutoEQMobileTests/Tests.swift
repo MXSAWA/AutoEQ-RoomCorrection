@@ -24,7 +24,7 @@ final class InvitationTests: XCTestCase {
     }
 
     func testRejectsBadHosts() {
-        for host in ["169.254.1.1:1234", "8.8.8.8:1234", "192.168.1.10",
+        for host in ["127.0.0.1:1234", "169.254.1.1:1234", "8.8.8.8:1234", "192.168.1.10",
                      "user@192.168.1.10:1234", "192.168.01.10:1234", "172.32.0.1:1234"] {
             XCTAssertThrowsError(try make(host), host)
         }

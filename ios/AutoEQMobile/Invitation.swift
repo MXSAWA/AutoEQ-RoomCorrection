@@ -18,6 +18,17 @@ struct Invitation {
     let fingerprint: Data
 
     init(_ raw: String) throws {
+        try self.init(raw, loopbackOnly: false)
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    // Only the simulator test host connects to a Python listener on its Mac.
+    init(simulatorLoopback raw: String) throws {
+        try self.init(raw, loopbackOnly: true)
+    }
+    #endif
+
+    private init(_ raw: String, loopbackOnly: Bool) throws {
         // Match the literal QR format before doing any URL normalization.
         guard raw.utf8.count < 180, raw.hasPrefix("https://"),
               let split = raw.range(of: "/#") else { throw MobileError.invalidCode }
@@ -30,9 +41,10 @@ struct Invitation {
         else { throw MobileError.invalidCode }
         let octets = parts[0].split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
         guard octets.count == 4, octets.map({ String($0) }).joined(separator: ".") == parts[0],
-              octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1])) ||
-              (octets[0] == 192 && octets[1] == 168),
               let url = URL(string: origin) else { throw MobileError.invalidCode }
+        let isPrivate = octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1])) ||
+            (octets[0] == 192 && octets[1] == 168)
+        guard loopbackOnly ? (octets == [127, 0, 0, 1]) : isPrivate else { throw MobileError.invalidCode }
         var pin = Data()
         var rest = secret[1]
         while !rest.isEmpty {

@@ -43,6 +43,15 @@ if [[ -z "$device" ]]; then
     xcrun simctl list devices available >&2 || true
     exit 1
 fi
-exec xcodebuild -project AutoEQMobile.xcodeproj -scheme AutoEQMobile -configuration Debug \
+xcodebuild -project AutoEQMobile.xcodeproj -scheme AutoEQMobile -configuration Debug \
     -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$PWD/DerivedData" \
     -parallel-testing-enabled NO test
+
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    mkdir -p "$RUNNER_TEMP/iphone-screens"
+    xcrun simctl bootstatus "$device" -b
+    xcrun simctl install "$device" "$PWD/DerivedData/Build/Products/Debug-iphonesimulator/AutoEQMobile.app"
+    xcrun simctl launch --terminate-running-process "$device" com.mxsawa.AutoEQMobile
+    sleep 4
+    xcrun simctl io "$device" screenshot "$RUNNER_TEMP/iphone-screens/Home.png"
+fi

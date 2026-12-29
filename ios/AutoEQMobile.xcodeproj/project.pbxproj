@@ -21,6 +21,8 @@
 		CB725E2C996A7FDAADB21B14 /* SpeakerProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */; };
 		CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F11 /* Assets.xcassets */; };
 		CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F12 /* Tests.swift */; };
+		CB725E2C996A7FDAADB21B15 /* CompanionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F15 /* CompanionTests.swift */; };
+		CB725E2C996A7FDAADB21B16 /* Loopback.json in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F16 /* Loopback.json */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -49,6 +51,8 @@
 		4C100F073EDD8CBD69104F14 /* SpeakerProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerProbe.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F11 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F12 /* Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F15 /* CompanionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionTests.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F16 /* Loopback.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Loopback.json; sourceTree = "<group>"; };
 		F45A34AB6B8B4E854C7E203D /* AutoEQMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AutoEQMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F61D3C256D5ED4144DC5C883 /* AutoEQMobileTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AutoEQMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		67CB1ACCD2B9EEFB7E1A834A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -105,6 +109,8 @@
 			isa = PBXGroup;
 			children = (
 				4C100F073EDD8CBD69104F12 /* Tests.swift */,
+				4C100F073EDD8CBD69104F15 /* CompanionTests.swift */,
+				4C100F073EDD8CBD69104F16 /* Loopback.json */,
 			);
 			path = AutoEQMobileTests;
 			sourceTree = "<group>";
@@ -203,7 +209,9 @@
 		35BEBDDF7372444223CA269B /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				CB725E2C996A7FDAADB21B16 /* Loopback.json in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXResourcesBuildPhase section */
@@ -234,6 +242,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */,
+				CB725E2C996A7FDAADB21B15 /* CompanionTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
