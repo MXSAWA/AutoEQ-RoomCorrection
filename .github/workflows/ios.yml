@@ -76,9 +76,11 @@ jobs:
         timeout-minutes: 16
         run: python -m ios.test_companion --prepared
       - name: Upload iPhone screenshots
+        if: ${{ success() || failure() }}
         uses: actions/upload-artifact@v4
         with:
           name: iPhone-screenshots
           path: ${{ runner.temp }}/iphone-screens/*.png
           retention-days: 14
-          if-no-files-found: error
+          # Missing images fail a green run but only warn when tests already failed.
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}

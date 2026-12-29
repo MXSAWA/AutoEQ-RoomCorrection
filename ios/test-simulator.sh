@@ -73,9 +73,10 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     capture_page() {
         local name="$1"
         shift
-        local others="" cur="$work/$name.cur.png" prev="$work/$name.prev.png" log="$work/$name.log"
+        local others="" mode=check cur="$work/$name.cur.png" prev="$work/$name.prev.png" log="$work/$name.log"
         local deadline=$((SECONDS + 50)) attempt=0 ok=0 have_prev=0
         : > "$log"
+        if [[ "$name" == Report ]]; then mode=check-report; fi
         xcrun simctl launch --terminate-running-process "$device" "$bundle" "$@"
         while [[ $SECONDS -lt $deadline ]]; do
             attempt=$((attempt + 1))
@@ -85,8 +86,8 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
                 have_prev=0
                 continue
             fi
-            if ! "$verifier" check "$cur" >>"$log" 2>&1; then
-                echo "$name attempt $attempt: rejected: $(tail -n 1 "$log")"
+            if ! "$verifier" "$mode" "$cur" >>"$log" 2>&1; then
+                echo "$name attempt $attempt: rejected: $({ grep 'reject:' "$log" || true; } | tail -n 1) [$(tail -n 2 "$log" | tr '\n' ' ')]"
                 cp "$cur" "$prev"
                 have_prev=1
                 continue
@@ -132,4 +133,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     capture_page Player --preview-player
     capture_page Report --preview-report
     capture_page LargeText --preview-large
+    for shot in Home Player Report LargeText; do
+        [[ -s "$shots/$shot.png" ]] || { echo "ERROR: missing screenshot $shot.png" >&2; exit 1; }
+    done
 fi
