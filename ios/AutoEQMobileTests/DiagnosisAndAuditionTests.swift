@@ -593,3 +593,141 @@ final class StackedFitRegressionTests: XCTestCase {
         XCTAssertTrue(one.report.gains.contains { abs($0) > 0.5 }, "不应退化为全零")
     }
 }
+
+final class ParametricEQExportTests: XCTestCase {
+    private struct ParsedFilter: Equatable {
+        let number: Int
+        let frequencyHz: Int
+        let gainDB: Double
+        let gainToken: String
+        let qToken: String
+    }
+
+    private struct ParsedDocument {
+        let preampDB: Double
+        let preampToken: String
+        let filters: [ParsedFilter]
+    }
+
+    private func parseParametricEQ(_ text: String, file: StaticString = #filePath, line: UInt = #line) throws -> ParsedDocument {
+        XCTAssertFalse(text.contains("\r"), "仅允许 LF 换行", file: file, line: line)
+        XCTAssertTrue(text.unicodeScalars.allSatisfy(\.isASCII), "机器格式不得包含非 ASCII 或中文字符", file: file, line: line)
+        let lines = text.components(separatedBy: "\n")
+        XCTAssertGreaterThanOrEqual(lines.count, 2, "至少包含 Preamp 与一条 Filter", file: file, line: line)
+        XCTAssertTrue(lines.allSatisfy { !$0.isEmpty }, "不得包含空行", file: file, line: line)
+
+        let preampLine = lines[0]
+        XCTAssertTrue(preampLine.hasPrefix("Preamp: "), "首行必须以 Preamp: 开头", file: file, line: line)
+        XCTAssertTrue(preampLine.hasSuffix(" dB"), "首行必须以 dB 结尾", file: file, line: line)
+        let preampToken = String(preampLine.dropFirst("Preamp: ".count).dropLast(" dB".count))
+        XCTAssertFalse(preampToken.contains(","), "Preamp 必须使用 POSIX 小数点", file: file, line: line)
+        XCTAssertTrue(preampToken.contains("."), "Preamp 应保留一位小数", file: file, line: line)
+        XCTAssertNotEqual(preampToken, "-0.0", "不得输出负零预衰减", file: file, line: line)
+        XCTAssertFalse(preampToken.hasPrefix("+"), "Preamp 不得带正号", file: file, line: line)
+        let preampDB = try XCTUnwrap(Double(preampToken), "无法解析 Preamp 数值", file: file, line: line)
+        XCTAssertLessThanOrEqual(preampDB, 0.0, "Preamp 必须非正", file: file, line: line)
+
+        var filters: [ParsedFilter] = []
+        for raw in lines.dropFirst() {
+            let tokens = raw.split(separator: " ").map(String.init)
+            XCTAssertEqual(tokens.count, 12, "Filter 行字段数量必须严格为 12: \(raw)", file: file, line: line)
+            guard tokens.count == 12 else { continue }
+            XCTAssertEqual(tokens[0], "Filter", file: file, line: line)
+            XCTAssertTrue(tokens[1].hasSuffix(":"), file: file, line: line)
+            let number = try XCTUnwrap(Int(tokens[1].dropLast()), file: file, line: line)
+            XCTAssertEqual(tokens[2], "ON", file: file, line: line)
+            XCTAssertEqual(tokens[3], "PK", file: file, line: line)
+            XCTAssertEqual(tokens[4], "Fc", file: file, line: line)
+            let hz = try XCTUnwrap(Int(tokens[5]), file: file, line: line)
+            XCTAssertEqual(tokens[6], "Hz", file: file, line: line)
+            XCTAssertEqual(tokens[7], "Gain", file: file, line: line)
+            let gainToken = tokens[8]
+            XCTAssertFalse(gainToken.contains(","), "Gain 必须使用 POSIX 小数点", file: file, line: line)
+            XCTAssertTrue(gainToken.contains("."), "Gain 应保留一位小数", file: file, line: line)
+            XCTAssertNotEqual(gainToken, "-0.0", "不得输出负零增益", file: file, line: line)
+            let gainDB = try XCTUnwrap(Double(gainToken), file: file, line: line)
+            XCTAssertGreaterThanOrEqual(abs(gainDB), 0.05, "不得输出零增益滤波器", file: file, line: line)
+            XCTAssertEqual(tokens[9], "dB", file: file, line: line)
+            XCTAssertEqual(tokens[10], "Q", file: file, line: line)
+            let qToken = tokens[11]
+            XCTAssertEqual(qToken, "1.41", file: file, line: line)
+            filters.append(ParsedFilter(number: number, frequencyHz: hz, gainDB: gainDB, gainToken: gainToken, qToken: qToken))
+        }
+        return ParsedDocument(preampDB: preampDB, preampToken: preampToken, filters: filters)
+    }
+
+    func testSparseGainsExportContiguousFilterNumbersWithoutGaps() throws {
+        // 索引 0(31Hz), 2(125Hz), 5(1000Hz), 8(8000Hz) 非零；其余为 0 或小于阈值 0.05 的微噪
+        let gains: [Float] = [-2.5, 0.04, -3.5, 0, -0.04, 2.0, 0, 0, -1.5, 0]
+        let text = try XCTUnwrap(AcousticSummary.exportParametricEQ(gains: gains, referenceSampleRate: 48_000))
+        let parsed = try parseParametricEQ(text)
+
+        XCTAssertEqual(parsed.filters.map(\.number), [1, 2, 3, 4], "滤波器编号必须从 1 连续递增且无跳空")
+        XCTAssertEqual(parsed.filters.map(\.frequencyHz), [31, 125, 1000, 8000])
+        XCTAssertEqual(parsed.filters.map(\.gainToken), ["-2.5", "-3.5", "2.0", "-1.5"])
+        XCTAssertEqual(parsed.filters.map(\.qToken), ["1.41", "1.41", "1.41", "1.41"])
+    }
+
+    func testSignDecimalPointPreampAndCrossSampleRateHeadroom() throws {
+        // 仅衰减时预衰减为 0.0 dB（非正且无负零）
+        let cutsOnly: [Float] = [-3.2, 0, -4.5, 0, -1.8, 0, 0, 0, 0, 0]
+        let cutsText = try XCTUnwrap(AcousticSummary.exportParametricEQ(gains: cutsOnly))
+        let cutsParsed = try parseParametricEQ(cutsText)
+        XCTAssertEqual(cutsParsed.preampToken, "0.0")
+        XCTAssertEqual(cutsParsed.preampDB, 0.0, accuracy: 1e-9)
+
+        // 含正向提升时，预衰减应不高于 44.1 kHz 与 48 kHz 中更保守（更负）的值
+        let boosted: [Float] = [0, 0, 2.5, 3.0, 2.0, 0, -2.5, 0, 0, 1.5]
+        let payload = try XCTUnwrap(AcousticSummary.parametricEQPayload(gains: boosted, referenceSampleRate: 44_100))
+        let boostedParsed = try parseParametricEQ(payload.text)
+        let plan441 = EQPlan(gains: boosted, sampleRate: 44_100)
+        let plan48 = EQPlan(gains: boosted, sampleRate: 48_000)
+        let safestPreamp = Double(min(plan441.preampDB, plan48.preampDB))
+        XCTAssertEqual(boostedParsed.preampDB, safestPreamp, accuracy: 0.05)
+        XCTAssertLessThan(boostedParsed.preampDB, -3.0)
+        XCTAssertEqual(payload.filterCount, boostedParsed.filters.count)
+        XCTAssertEqual(Double(payload.preampDB), boostedParsed.preampDB, accuracy: 0.05)
+
+        // 32 kHz 参考采样率下 16 kHz 不满足 EQPlan.isActive，不应导出第 10 段
+        let at32kText = try XCTUnwrap(AcousticSummary.exportParametricEQ(gains: boosted, referenceSampleRate: 32_000))
+        let at32kParsed = try parseParametricEQ(at32kText)
+        XCTAssertFalse(at32kParsed.filters.contains { $0.frequencyHz == 16000 })
+        XCTAssertEqual(at32kParsed.filters.map(\.number), Array(1...at32kParsed.filters.count))
+    }
+
+    func testInvalidAndAllZeroGainsAreRejected() throws {
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: Array(repeating: 0, count: 10)))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: [0.04, -0.04, 0, 0, 0, 0, 0, 0, 0, 0]))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: []))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: Array(repeating: -1, count: 9)))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: Array(repeating: -1, count: 11)))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: [0, .nan, 0, 0, 0, 0, 0, 0, 0, 0]))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: [0, .infinity, 0, 0, 0, 0, 0, 0, 0, 0]))
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: [0, -.infinity, 0, 0, 0, 0, 0, 0, 0, 0]))
+        // 32 kHz 下仅有被停用的 16 kHz 非零时也不得导出空滤波器文件
+        XCTAssertNil(AcousticSummary.exportParametricEQ(gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 2.5], referenceSampleRate: 32_000))
+
+        // 越界有限值应沿用 EQPlan 的 ±6 dB 限幅规整
+        let extreme: [Float] = [12.0, -10.5, 0, 0, 0, 0, 0, 0, 0, 0]
+        let clampedText = try XCTUnwrap(AcousticSummary.exportParametricEQ(gains: extreme))
+        let clampedParsed = try parseParametricEQ(clampedText)
+        XCTAssertEqual(clampedParsed.filters.map(\.gainToken), ["6.0", "-6.0"])
+    }
+
+    func testExportContainsNoReportDeviceIdentityOrTimestampMetadata() throws {
+        let gains: [Float] = [-1.5, -3.0, -2.5, 0.5, 1.0, 0, -0.5, 1.5, -1.0, -2.0]
+        let text = try XCTUnwrap(AcousticSummary.exportParametricEQ(gains: gains, referenceSampleRate: 48_000))
+        let parsed = try parseParametricEQ(text)
+        XCTAssertEqual(parsed.filters.count, 9)
+
+        let forbidden = ["AutoEQ", "声学", "输出设备", "目标曲线", "说明", "蓝牙", "iPhone", "http", "://", "202"]
+        for token in forbidden {
+            XCTAssertFalse(text.contains(token), "纯参数文件不应包含报告/设备/时间码字段: \(token)")
+        }
+
+        // 旧 exportText 保持中文报告行为不变，二者职责分离
+        let reportText = AcousticSummary.exportText(gains: gains, preampDB: -2.0, speakerName: "Living Room BT")
+        XCTAssertTrue(reportText.contains("AutoEQ 声学测量摘要"))
+        XCTAssertTrue(reportText.contains("Living Room BT"))
+    }
+}

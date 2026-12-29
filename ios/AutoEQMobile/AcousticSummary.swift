@@ -206,6 +206,57 @@ struct AcousticSummary: Equatable, Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// 外部参量 EQ 文件的序列化结果与摘要元数据（供 UI 与导出共用同一真源）。
+    struct ParametricEQPayload: Equatable, Sendable {
+        let text: String
+        let preampDB: Float
+        let filterCount: Int
+    }
+
+    /// 生成纯英文机器格式参量 EQ（ParametricEQ.txt）及对应预衰减与滤波器数。
+    /// 始终使用十段完整校正值（非 A/B 试听模式）；无效、长度不符或全零返回 nil。
+    /// 优先沿用测量参考采样率（缺省 48 kHz）的激活判据，并取参考采样率与 44.1/48 kHz 中更保守的非正预衰减。
+    /// Q 1.41 仅为一倍频程近似，不保证不同接收 App 的实际硬件响应完全一致。
+    static func parametricEQPayload(gains: [Float], referenceSampleRate: Double? = nil) -> ParametricEQPayload? {
+        let count = EQPlan.centers.count
+        guard gains.count == count, gains.allSatisfy({ $0.isFinite }) else { return nil }
+        let rounded: [Float] = gains.map { (min(6, max(-6, $0)) * 10).rounded() / 10 }
+        let primaryRate = EQPlan.effectiveRate(referenceSampleRate ?? 48_000)
+        let primary = EQPlan(gains: rounded, sampleRate: primaryRate)
+
+        let activeGains: [Float] = (0..<count).map { i in
+            (primary.active[i] && abs(primary.gains[i]) >= 0.05) ? primary.gains[i] : 0
+        }
+        var plans = [primary]
+        for rate in [44_100.0, 48_000.0] where abs(rate - primaryRate) > 1 {
+            plans.append(EQPlan(gains: activeGains, sampleRate: rate))
+        }
+        let rawPreamp = plans.map(\.preampDB).min() ?? 0
+        let safePreamp: Float = rawPreamp.isFinite ? min(0, rawPreamp) : 0
+        let displayPreamp: Float = safePreamp == 0 ? 0 : safePreamp
+
+        let posix = Locale(identifier: "en_US_POSIX")
+        var lines = [String(format: "Preamp: %.1f dB", locale: posix, displayPreamp)]
+        var number = 0
+        for i in 0..<count where primary.active[i] && abs(primary.gains[i]) >= 0.05 {
+            number += 1
+            let gain = primary.gains[i] == 0 ? 0 : primary.gains[i]
+            lines.append(String(format: "Filter %d: ON PK Fc %d Hz Gain %.1f dB Q 1.41",
+                                locale: posix, number, Int(EQPlan.centers[i]), gain))
+        }
+        guard number > 0 else { return nil }
+        return ParametricEQPayload(
+            text: lines.joined(separator: "\n"),
+            preampDB: displayPreamp,
+            filterCount: number
+        )
+    }
+
+    /// 纯英文机器格式参量 EQ（ParametricEQ.txt）：仅一行 Preamp 与连续编号的 PK 滤波器，POSIX 小数点与 LF 换行。
+    static func exportParametricEQ(gains: [Float], referenceSampleRate: Double? = nil) -> String? {
+        parametricEQPayload(gains: gains, referenceSampleRate: referenceSampleRate)?.text
+    }
+
     /// 导出可移植的匿名曲线快照 JSON（对标桌面端 archive：不含原始录音与设备标识）。
     static func exportSnapshotJSON(report: SpeakerProbe.Report,
                                    gains: [Float],

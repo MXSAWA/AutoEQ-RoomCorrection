@@ -18,7 +18,7 @@ struct PlayerView: View {
             case .measure: "测量"
             case .tune: "调音"
             case .listen: "试听"
-            case .report: "报告"
+            case .report: "应用"
             }
         }
 
@@ -27,7 +27,7 @@ struct PlayerView: View {
             case .measure: "dot.radiowaves.left.and.right"
             case .tune: "slider.horizontal.3"
             case .listen: "headphones"
-            case .report: "chart.xyaxis.line"
+            case .report: "square.and.arrow.up"
             }
         }
     }
@@ -170,7 +170,7 @@ struct PlayerView: View {
                     VStack(spacing: 14) {
                         compactOutputDock
                         content()
-                        Text("EQ 仅作用于本应用内参考信号与本地音频监听，不修改原文件或其他 App 输出；原声、仅低频与完整模式共用相同前级余量。")
+                        Text("本应用内监听仅作用于当前参考信号与本地音频，不直接修改原文件或系统全局输出；如需用于第三方音乐 App，可在「应用」导出 ParametricEQ.txt 交由外部 EQ 接收。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -258,7 +258,7 @@ struct PlayerView: View {
 
     private var workflowHeroInfo: (step: String, headline: String, detail: String) {
         if player.verification != nil {
-            return ("闭环已完成", "带 EQ 复测已通过", "可在「报告」查看残差微调建议，或进入「试听」做双盲验证。")
+            return ("闭环已完成", "带 EQ 复测已通过", "可在「应用」查看残差微调建议，或进入「试听」做双盲验证。")
         }
         if player.report != nil {
             return ("步骤 2 / 4", "已获取 \(player.takes.count) 点空间响应",
@@ -315,7 +315,7 @@ struct PlayerView: View {
                         Button {
                             tab = .report
                         } label: {
-                            Label("查看完整报告", systemImage: "chart.xyaxis.line")
+                            Label("应用与复测", systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(StudioGlassButtonStyle(tint: StudioTheme.sky))
                     }
@@ -1205,11 +1205,37 @@ struct PlayerView: View {
         }
     }
 
-    // MARK: - Tab 4: Report (Full Acoustic Report, Verification & Export)
+    // MARK: - Tab 4: Apply (应用与复测：外部 EQ 文件导出、复测与完整报告)
 
     private var reportTab: some View {
         VStack(spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("应用与复测")
+                    .font(.title3.weight(.bold))
+                Spacer()
+                if player.report != nil {
+                    Text(player.verification != nil ? "已复测" : "已测量")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(StudioTheme.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(StudioTheme.accent.opacity(0.14), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 2)
+
+            ExternalEQCard(
+                gains: player.gains,
+                referenceSampleRate: (player.measurement ?? player.verification?.reference).map { Double($0.rate) },
+                canExport: !calibration.busy && !player.isBlindSessionActive,
+                onOpenTune: { tab = .tune }
+            )
+
             if let report = player.report {
+                if player.output?.isBluetooth == true {
+                    retestCard
+                }
+
                 MeasurementCard(
                     report: report,
                     verification: player.verification,
@@ -1222,28 +1248,6 @@ struct PlayerView: View {
                     residualProposal: player.residualProposal,
                     onApplyRefinement: { confirmRefinement = true }
                 )
-
-                if player.output?.isBluetooth == true {
-                    VStack(alignment: .leading, spacing: 10) {
-                        StudioCardHeader(
-                            title: "闭环带 EQ 复测",
-                            systemImage: "checkmark.seal",
-                            telemetry: player.verification != nil ? "已复测" : "待复测"
-                        )
-                        Text("保持主听音位、朝向与基准音量不变，使用当前十段 EQ 重放对数扫频，验证实际听音位收敛幅度。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button {
-                            requestMeasure(role: .verify, label: "主听音位")
-                        } label: {
-                            Label("执行带当前 EQ 复测", systemImage: "waveform.badge.checkmark")
-                        }
-                        .buttonStyle(StudioPrimaryButtonStyle())
-                        .disabled(!player.enabled || calibration.busy)
-                    }
-                    .padding(16)
-                    .studioGlassCard()
-                }
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     StudioCardHeader(
@@ -1251,7 +1255,7 @@ struct PlayerView: View {
                         systemImage: "chart.xyaxis.line",
                         telemetry: "0 / 3 点"
                     )
-                    Text("完成主听音位 22 Hz–20 kHz 对数正弦扫频后，此处将呈现完整的相对频响图、四段 RMS 量化指标、闭环复测对比、保守残差微调建议，以及 Equalizer APO 与匿名 JSON 快照导出。")
+                    Text("完成主听音位扫频后，此处会增加频响图、RMS 指标、复测对比与残差微调。上方参数文件无需测量，手动或预设均可导出。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
@@ -1264,40 +1268,33 @@ struct PlayerView: View {
                 }
                 .padding(16)
                 .studioGlassCard()
-
-                VStack(alignment: .leading, spacing: 10) {
-                    StudioCardHeader(
-                        title: "手动 EQ 配置导出",
-                        systemImage: "doc.text",
-                        telemetry: String(format: "Preamp %.1f dB", player.preampDB)
-                    )
-                    Text("即使尚未执行声学扫频，也可直接导出当前十段参量均衡配置至音箱 App 或 Equalizer APO。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    AdaptiveActionRow(spacing: 8) {
-                        Button {
-                            UIPasteboard.general.string = exportString
-                            copiedEQ = true
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 1_800_000_000)
-                                copiedEQ = false
-                            }
-                        } label: {
-                            Label(copiedEQ ? "已复制参数" : "复制 EQ 参数",
-                                  systemImage: copiedEQ ? "checkmark" : "doc.on.doc")
-                        }
-                        .buttonStyle(StudioGlassButtonStyle(active: copiedEQ))
-
-                        ShareLink(item: exportString) {
-                            Label("分享配置文本", systemImage: "square.and.arrow.up")
-                        }
-                        .buttonStyle(StudioGlassButtonStyle())
-                    }
-                }
-                .padding(16)
-                .studioGlassCard()
             }
         }
+    }
+
+    private var retestCard: some View {
+        let ready = player.auditionMode == .full && !player.isBlindSessionActive
+        return VStack(alignment: .leading, spacing: 10) {
+            StudioCardHeader(
+                title: "带 EQ 复测",
+                systemImage: "checkmark.seal",
+                telemetry: player.verification != nil ? "已复测" : "待复测"
+            )
+            Text(ready
+                 ? "保持位置、朝向与音量不变，用本机完整校正重放扫频。测量前请先退出外部 EQ 并选回物理音箱，避免二次校正。"
+                 : "复测仅在本机「B 完整」模式且非盲听状态下可用，请先切回完整模式。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Button {
+                requestMeasure(role: .verify, label: "主听音位")
+            } label: {
+                Label("执行带当前 EQ 复测", systemImage: "waveform.badge.checkmark")
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+            .disabled(!ready || calibration.busy)
+        }
+        .padding(16)
+        .studioGlassCard()
     }
 
     // MARK: - Helpers
@@ -1348,7 +1345,7 @@ struct PlayerView: View {
     }
 
     private func executeMeasure(_ req: PendingMeasurement) {
-        if req.role == .verify && (!player.enabled || player.measurement == nil) { return }
+        if req.role == .verify && (player.auditionMode != .full || player.measurement == nil) { return }
         ambientMeter.stop()
         player.cancelAllBlindSessions(silent: true)
         player.stop()
@@ -1439,4 +1436,207 @@ private struct OutputPicker: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+struct ParametricEQDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.plainText] }
+    static var writableContentTypes: [UTType] { [.plainText] }
+
+    let text: String
+
+    init(text: String) {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents,
+              let decoded = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        text = decoded
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+struct ExternalEQCard: View {
+    private enum Feedback: Equatable {
+        case saved(String)
+        case copied
+        case cancelled
+        case failed(String)
+
+        var text: String {
+            switch self {
+            case .saved(let name):
+                "已保存 \(name)（仅保存文件，未自动应用；请导入外部 EQ 并在播放时切换音频输出）。"
+            case .copied:
+                "已复制纯参数文本（未自动应用，可粘贴至外部 EQ 接收 App）。"
+            case .cancelled:
+                "已取消导出，未保存文件，也未对外部播放器生效。"
+            case .failed(let message):
+                "导出失败：\(message)"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .saved, .copied: StudioTheme.accent
+            case .cancelled: Color.secondary
+            case .failed: StudioTheme.amber
+            }
+        }
+    }
+
+    let gains: [Float]
+    let referenceSampleRate: Double?
+    let canExport: Bool
+    let onOpenTune: (() -> Void)?
+
+    @State private var snapshotDocument: ParametricEQDocument?
+    @State private var showingExporter = false
+    @State private var feedback: Feedback?
+    @State private var showGuide = false
+
+    init(gains: [Float],
+         referenceSampleRate: Double? = nil,
+         canExport: Bool = true,
+         onOpenTune: (() -> Void)? = nil) {
+        self.gains = gains
+        self.referenceSampleRate = referenceSampleRate
+        self.canExport = canExport
+        self.onOpenTune = onOpenTune
+    }
+
+    private var payload: AcousticSummary.ParametricEQPayload? {
+        AcousticSummary.parametricEQPayload(gains: gains, referenceSampleRate: referenceSampleRate)
+    }
+
+    var body: some View {
+        let current = payload
+        let posix = Locale(identifier: "en_US_POSIX")
+        let telemetry: String = {
+            guard let current else { return "未设置" }
+            return String(format: "Preamp %.1f dB · %d 段",
+                          locale: posix, current.preampDB, current.filterCount)
+        }()
+
+        VStack(alignment: .leading, spacing: 12) {
+            StudioCardHeader(
+                title: "导出 ParametricEQ.txt",
+                systemImage: "square.and.arrow.up",
+                telemetry: telemetry,
+                telemetryColor: current != nil ? StudioTheme.accent : StudioTheme.amber
+            )
+
+            if let current {
+                Text("导出完整 10 段校正的纯英文参数（含 \(current.filterCount) 个滤波器，Q 1.41 近似）。保存文件不等于自动生效，需在接收 App 导入并于播放时选择该输出。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                AdaptiveActionRow(spacing: 8) {
+                    Button {
+                        guard canExport,
+                              let frozen = AcousticSummary.parametricEQPayload(
+                                gains: gains,
+                                referenceSampleRate: referenceSampleRate
+                              ) else { return }
+                        snapshotDocument = ParametricEQDocument(text: frozen.text)
+                        showingExporter = true
+                    } label: {
+                        Label("保存 ParametricEQ.txt", systemImage: "doc.badge.arrow.up")
+                    }
+                    .buttonStyle(StudioPrimaryButtonStyle())
+                    .disabled(!canExport)
+
+                    Button {
+                        guard canExport,
+                              let frozen = AcousticSummary.parametricEQPayload(
+                                gains: gains,
+                                referenceSampleRate: referenceSampleRate
+                              ) else { return }
+                        UIPasteboard.general.string = frozen.text
+                        feedback = .copied
+                    } label: {
+                        Label("复制纯参数", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(StudioGlassButtonStyle())
+                    .disabled(!canExport)
+                }
+
+                if !canExport {
+                    Text("测量或盲听进行中，暂不可导出或复制。")
+                        .font(.caption2)
+                        .foregroundStyle(StudioTheme.amber)
+                }
+            } else {
+                Text("当前 10 段增益全为 0 dB 或无效，暂无可导出的参量 EQ。无需测量也可先手动调音或载入预设。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                if let onOpenTune {
+                    Button {
+                        onOpenTune()
+                    } label: {
+                        Label("前往「调音」设置 EQ", systemImage: "slider.horizontal.3")
+                    }
+                    .buttonStyle(StudioGlassButtonStyle(active: true))
+                    .disabled(!canExport)
+                }
+            }
+
+            if let feedback {
+                Text(feedback.text)
+                    .font(.caption2)
+                    .foregroundStyle(feedback.tint)
+            }
+
+            DisclosureGroup("在第三方音乐 App 中使用（iOS 27 外部 EQ）", isExpanded: $showGuide) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("1. 先连接蓝牙音箱，再导出本页的 ParametricEQ.txt。")
+                    Text("2. 在支持此格式的外部媒体输出 EQ 接收 App 中导入文件（iOS 27 可选如 Audiomaxxer 等，不同地区可用 App 可能不同）。")
+                    Text("3. 播放第三方音乐时，打开控制中心选择该接收 App 作为输出；仅保存或导入文件不会自动接管播放。")
+                    Text("4. 恢复原声时，在控制中心重新选回物理蓝牙音箱。部分视频播放或通话可能不走该输出路径。")
+                    Text("5. 回到本应用测量或复测前，请先退出外部 EQ 并选回物理音箱，避免二次校正。")
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+            }
+            .font(.caption.weight(.medium))
+            .tint(StudioTheme.accent)
+        }
+        .padding(16)
+        .studioGlassCard()
+        .fileExporter(
+            isPresented: $showingExporter,
+            document: snapshotDocument,
+            contentTypes: [.plainText],
+            defaultFilename: "ParametricEQ.txt"
+        ) { result in
+            snapshotDocument = nil
+            switch result {
+            case .success(let url):
+                feedback = .saved(url.lastPathComponent)
+            case .failure(let error):
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+                    feedback = .cancelled
+                } else {
+                    feedback = .failed(error.localizedDescription)
+                }
+            }
+        } onCancellation: {
+            snapshotDocument = nil
+            feedback = .cancelled
+        }
+        .onChange(of: canExport) { _, allowed in
+            if !allowed {
+                showingExporter = false
+                snapshotDocument = nil
+            }
+        }
+    }
 }
