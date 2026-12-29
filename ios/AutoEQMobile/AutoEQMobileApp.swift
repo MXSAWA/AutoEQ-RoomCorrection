@@ -9,6 +9,10 @@ struct AutoEQMobileApp: App {
                 #if DEBUG && targetEnvironment(simulator)
                 if ProcessInfo.processInfo.arguments.contains("--preview-player") {
                     PlayerView()
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-report") {
+                    PreviewReportView()
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-large") {
+                    PlayerView().environment(\.dynamicTypeSize, .accessibility1)
                 } else {
                     Studio()
                 }
@@ -289,3 +293,40 @@ struct PermissionShortcut: View {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+/// Simulator-only screenshot page: synthetic data, no audio, permissions, network or preset saving.
+private struct PreviewReportView: View {
+    // Synthetic absolute levels (dB) fed through the real target/gain step; 31 Hz is low-confidence.
+    private static let poor = [true, false, false, false, false, false, false, false, false, false]
+    private static let before = SpeakerTake(
+        report: SpeakerProbe.makeReport(measured: [-34, -36, -28, -25, -29, -30, -30, -33, -35, -39], poor: poor),
+        systemVolume: 0.5, rate: 48000)
+    private static let after = SpeakerTake(
+        report: SpeakerProbe.makeReport(measured: [-34, -33, -29, -28, -29.4, -30, -30.4, -31.8, -32.4, -39], poor: poor),
+        systemVolume: 0.5, rate: 48000)
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.04, green: 0.12, blue: 0.21),
+                                    Color(red: 0.02, green: 0.05, blue: 0.10)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label("模拟数据", systemImage: "testtube.2").font(.headline).foregroundStyle(.mint)
+                        Text("仅用于预览「测量」与「复测」页面，不代表真实测量结果。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    MeasurementCard(report: Self.before.report,
+                                    verification: Verification(reference: Self.before, measured: Self.after))
+                }
+                .padding(16)
+            }
+        }
+        .navigationTitle("测量报告预览")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+#endif

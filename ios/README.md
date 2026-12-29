@@ -13,7 +13,7 @@
 
 - 免费自测可在 Xcode 的 Signing & Capabilities 选择自己的 Personal Team，设置可用的 Bundle Identifier，连接 iPhone 并运行。免费预置描述文件有效期为 7 天。详见 [Apple 开发者账户说明](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)。
 - 通过 TestFlight 测试，需要 Apple Developer Program 有效会员或有权限的开发团队。在 App Store Connect 创建匹配 App ID 的应用记录，选择对应团队签名，使用 Product → Archive 和 Distribute App 上传，处理完成后再分配给内部测试组。请参阅 [构建要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a/) 与 [添加内部测试员](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)。
-- GitHub Actions 仅生成未签名的 IPA 和模拟器截图。未签名 IPA 无法直接安装或上传 TestFlight。请勿将私钥、证书、描述文件或账号凭据提交到仓库。
+- GitHub Actions 仅生成未签名的 IPA 和模拟器截图。未签名 IPA 无法直接安装或上传 TestFlight。截图中的“测量报告”页面使用 Debug 模拟器内置的模拟数据，仅用于检查界面，不代表真实测量。请勿将私钥、证书、描述文件或账号凭据提交到仓库。
 
 ## 自动化测试
 

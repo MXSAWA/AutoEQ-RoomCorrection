@@ -57,7 +57,7 @@ def main():
     parser.add_argument("--prepared", action="store_true", help="Simulator already booted and tests compiled")
     launcher = ["bash", str(Path(__file__).with_name("test-simulator.sh"))]
     if not parser.parse_args().prepared:
-        subprocess.run([*launcher, "--prepare"], check=True, timeout=660)
+        subprocess.run([*launcher, "--prepare"], check=True, timeout=1080)
     host = "127.0.0.1"
     context, fingerprint = create_context(host)
     actions = Queue()
@@ -69,7 +69,7 @@ def main():
             server.update({"actions": [], "progress": 0, "curve": None, "output": "Test speakers"})
             fixture.write_text(json.dumps({"url": url, "number": server.pair_number}), encoding="utf8")
             result = pool.submit(exercise, server, actions, stopping)
-            build = subprocess.run(launcher, timeout=600)
+            build = subprocess.run(launcher, timeout=900)
             if result.done():
                 result.result()
             build.check_returncode()

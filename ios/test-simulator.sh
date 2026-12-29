@@ -52,6 +52,8 @@ if [[ "${1:-}" == --prepare ]]; then
     xcodebuild "${options[@]}" build-for-testing
     exit 0
 fi
+# Run "test" (never a no-build variant) so the Xcode build phase incrementally copies the
+# freshly written Loopback.json resource; the warm DerivedData from --prepare avoids a cold build.
 xcodebuild "${options[@]}" -test-timeouts-enabled YES \
     -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 180 test
 
@@ -71,7 +73,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     capture_page() {
         local name="$1"
         shift
-        local cur="$work/$name.cur.png" prev="$work/$name.prev.png" log="$work/$name.log"
+        local others="" cur="$work/$name.cur.png" prev="$work/$name.prev.png" log="$work/$name.log"
         local deadline=$((SECONDS + 50)) attempt=0 ok=0 have_prev=0
         : > "$log"
         xcrun simctl launch --terminate-running-process "$device" "$bundle" "$@"
@@ -95,8 +97,21 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
                 have_prev=1
                 continue
             fi
-            if [[ "$name" == Player ]] && ! "$verifier" diff "$shots/Home.png" "$cur" >>"$log" 2>&1; then
-                echo "$name attempt $attempt: rejected: same as Home"
+            local other dup=0
+            case "$name" in
+                Player) others="Home" ;;
+                Report) others="Player Home" ;;
+                LargeText) others="Player Report" ;;
+                *) others="" ;;
+            esac
+            for other in $others; do
+                if ! "$verifier" diff "$shots/$other.png" "$cur" >>"$log" 2>&1; then
+                    echo "$name attempt $attempt: rejected: same as $other"
+                    dup=1
+                    break
+                fi
+            done
+            if [[ $dup -eq 1 ]]; then
                 cp "$cur" "$prev"
                 continue
             fi
@@ -115,4 +130,6 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
 
     capture_page Home
     capture_page Player --preview-player
+    capture_page Report --preview-report
+    capture_page LargeText --preview-large
 fi

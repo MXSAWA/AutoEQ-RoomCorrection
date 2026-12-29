@@ -130,7 +130,6 @@ enum SpeakerProbe {
             shaky.append(w.max()! - w.min()! > 3)
             measured.append(mean)
         }
-        let mids = [4, 5, 6]                                                  // 500 Hz、1 kHz、2 kHz 作为锚点
         if mids.contains(where: { lowSNR[$0] }) { throw ProbeError.lowSNR }
         if mids.contains(where: { shaky[$0] }) { throw ProbeError.unstable }
         // A muted band can still have spectral leakage above a quiet ADC's
@@ -143,6 +142,14 @@ enum SpeakerProbe {
             throw shaky.filter({ $0 }).count > 4 ? ProbeError.unstable : ProbeError.lowSNR
         }
 
+        return makeReport(measured: measured, poor: poor)
+    }
+
+    private static let mids = [4, 5, 6]                                       // 500 Hz、1 kHz、2 kHz 作为锚点
+
+    /// Pure target/gain step of `report`; both arrays must have `bands.count` entries.
+    static func makeReport(measured: [Double], poor: [Bool]) -> Report {
+        precondition(measured.count == bands.count && poor.count == bands.count)
         // 平缓下降的房间目标曲线：以 1 kHz 为中心，每倍频程 0.8 dB，限制在 ±3 dB。
         let target = bands.map { min(3, max(-3, -0.8 * log2($0 / 1000))) }
         let dev = bands.indices.map { measured[$0] - target[$0] }
