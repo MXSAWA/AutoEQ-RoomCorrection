@@ -236,20 +236,31 @@ final class MediaOutputEngine: ObservableObject {
         let eq = AVAudioUnitEQ(numberOfBands: SpeakerProbe.bands.count)
         eqPlan.apply(to: eq, mode: isBypassingEQ ? .original : .full)
 
-        engine.attach(source)
-        engine.attach(eq)
-        engine.connect(source, to: eq, format: sourceFormat)
-        engine.connect(eq, to: engine.mainMixerNode, format: sourceFormat)
-        engine.prepare()
-
-        sourceNode = source
-        eqNode = eq
         renderScratch = scratch
+        engine.attach(source)
+        sourceNode = source
+        engine.attach(eq)
+        eqNode = eq
+
+        do {
+            try engine.connectNode(source, to: eq, format: sourceFormat)
+            try engine.connectNode(eq, to: engine.mainMixerNode, format: sourceFormat)
+        } catch {
+            rollbackStart(message: "无法建立实时均衡音频链路，请检查蓝牙连接后重试。")
+            return
+        }
+
+        engine.prepare()
 
         do {
             try engine.start()
         } catch {
             rollbackStart(message: "无法启动实时均衡引擎，请检查蓝牙连接后重试。")
+            return
+        }
+
+        guard engine.isRunning else {
+            rollbackStart(message: "实时均衡引擎启动后未能保持运行，请检查蓝牙连接后重试。")
             return
         }
 
@@ -437,15 +448,12 @@ final class MediaOutputEngine: ObservableObject {
         })
 
         observers.append(nc.addObserver(
-            forName: AVAudioSession.interruptionNotification,
+            forName: AVAudioSession.didBecomeInactiveNotification,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
-            guard let raw = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt else {
-                return
-            }
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.handleInterruption(token: token, rawType: raw)
+                self?.handleSessionDidBecomeInactive(token: token)
             }
         })
 
@@ -503,12 +511,9 @@ final class MediaOutputEngine: ObservableObject {
         }
     }
 
-    private func handleInterruption(token: UInt64, rawType: UInt) {
+    private func handleSessionDidBecomeInactive(token: UInt64) {
         guard isRunning, sessionToken == token else { return }
-        guard let type = AVAudioSession.InterruptionType(rawValue: rawType) else { return }
-        if type == .began {
-            stop(failureMessage: "系统音频中断（如来电或闹钟），已停止接收。")
-        }
+        stop(failureMessage: "系统音频会话已停用（如来电或闹钟），已停止接收，请确认无音频占用后手动重新开启。")
     }
 
     private func handleMediaServicesReset(token: UInt64) {

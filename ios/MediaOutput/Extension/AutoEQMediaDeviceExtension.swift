@@ -8,6 +8,7 @@
 //  Structure derived from satomasahiro2005/ios27-media-device-passthrough @ 0ed6091
 //  (MIT-0, Copyright (c) 2026 nemut.ai). See ios/MediaOutput/THIRD_PARTY.md.
 
+import ExtensionFoundation
 import Foundation
 import MediaDevice
 import Network
@@ -20,6 +21,7 @@ let kProtocolID = "media-device-protocol.com.mxsawa.autoeq"
 let log = Logger(subsystem: "com.mxsawa.AutoEQMobile.mde", category: "extension")
 
 @main
+@MainActor
 @available(iOS 27.0, *)
 final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHandling {
 
@@ -35,10 +37,11 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
     /// Bounded async wait for the main app's authenticated loopback handshake on activation.
     private static let activationTimeoutMs: Int = 1200
     private static let activationPollMs: Int = 40
+    private static let activationPollLeewayMs: Int = 10
 
-    private let stateQueue = DispatchQueue(label: "com.mxsawa.AutoEQMobile.mde.state")
     private var activationToken: UInt64 = 0
-    private var activationTimer: DispatchSourceTimer?
+    private var activationTask: Task<Void, Never>?
+    private var quitTask: Task<Void, Never>?
     private var pendingActivation: (device: MediaOutputDevice, session: MediaOutputSession)?
     private var isActivated: Bool = false
     private var isQuitting: Bool = false
@@ -69,126 +72,155 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
         )
     }
 
-    private func cancelPendingActivationLocked(reportFailure: Bool) {
+    private func cancelPendingActivation(reportFailure: Bool) {
         activationToken &+= 1
-        activationTimer?.cancel()
-        activationTimer = nil
-        if let pending = pendingActivation {
-            pendingActivation = nil
-            if reportFailure {
-                routingManager.failedToActivateDevice(
-                    pending.device,
-                    session: pending.session,
-                    error: MediaDeviceError(.connectionFailed)
-                )
-            }
+        activationTask?.cancel()
+        activationTask = nil
+        guard let pending = pendingActivation else { return }
+        pendingActivation = nil
+        if !isActivated {
+            MDPLinkSender.shared.stop()
+        }
+        if reportFailure {
+            routingManager.failedToActivateDevice(
+                pending.device,
+                session: pending.session,
+                error: MediaDeviceError(.connectionFailed)
+            )
         }
     }
 
-    private func quitLocked(_ why: String) {
+    private func quit(_ why: String) {
         guard !isQuitting else { return }
         isQuitting = true
-        cancelPendingActivationLocked(reportFailure: false)
+        cancelPendingActivation(reportFailure: false)
         isActivated = false
         log.notice("quit: \(why, privacy: .public)")
         MDPDriver.shared.stopCapture()
         MDPLinkSender.shared.stop()
         MDPDriver.shared.unpublish()
-        stateQueue.asyncAfter(deadline: .now() + Self.quitGrace) { exit(0) }
-    }
-
-    func startDeviceDiscovery() {
-        stateQueue.async { [weak self] in
-            guard let self, !self.isQuitting else { return }
-            guard let dev = self.localDevice else {
-                self.routingManager.discoveryFailed(MediaDeviceError(.discoveryFailed))
+        let clock = ContinuousClock()
+        let exitAt = clock.now.advanced(by: .seconds(Self.quitGrace))
+        quitTask = Task {
+            do {
+                try await Task.sleep(until: exitAt, clock: clock)
+            } catch {
                 return
             }
-            self.routingManager.foundDevice(dev)
+            exit(0)
         }
     }
 
+    /// Returns `true` when the activation attempt has completed (succeeded, failed, timed out, or cancelled).
+    private func pollPendingActivation(
+        token: UInt64,
+        deadline: ContinuousClock.Instant,
+        now: ContinuousClock.Instant
+    ) -> Bool {
+        guard !isQuitting, token == activationToken, let pending = pendingActivation else {
+            return true
+        }
+
+        // Enforce the monotonic deadline before checking connection so a late wakeup can never publish after timeout.
+        if now >= deadline {
+            activationToken &+= 1
+            activationTask = nil
+            pendingActivation = nil
+            MDPLinkSender.shared.stop()
+            log.notice("activation timed out: receiver unavailable")
+            routingManager.failedToActivateDevice(
+                pending.device, session: pending.session,
+                error: MediaDeviceError(.connectionFailed)
+            )
+            return true
+        }
+
+        if MDPLinkSender.shared.connected {
+            activationToken &+= 1
+            activationTask = nil
+            pendingActivation = nil
+
+            let st = MDPDriver.shared.publish(withDeviceUID: Self.deviceUUID.uuidString)
+            if st != noErr {
+                log.error("publish failed OSStatus=\(st)")
+                MDPLinkSender.shared.stop()
+                routingManager.failedToActivateDevice(
+                    pending.device, session: pending.session,
+                    error: MediaDeviceError(.connectionFailed)
+                )
+                quit("publish failed")
+                return true
+            }
+            isActivated = true
+            routingManager.activatedDevice(pending.device, session: pending.session)
+            return true
+        }
+
+        return false
+    }
+
+    func startDeviceDiscovery() {
+        guard !isQuitting else { return }
+        guard let dev = localDevice else {
+            routingManager.discoveryFailed(MediaDeviceError(.discoveryFailed))
+            return
+        }
+        routingManager.foundDevice(dev)
+    }
+
     func stopDeviceDiscovery() {
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            if let dev = self.localDevice { self.routingManager.lostDevice(dev) }
+        if let dev = localDevice {
+            routingManager.lostDevice(dev)
         }
     }
 
     func activateDevice(_ device: MediaOutputDevice,
                         session: MediaOutputSession,
                         for deviceFeatures: MediaOutputDevice.Capabilities) {
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            // Only reached after explicit user selection; reject duplicates or unknown device ids.
-            guard !self.isQuitting, !self.isActivated, device.id == Self.deviceUUID else {
-                self.routingManager.failedToActivateDevice(
-                    device, session: session, error: MediaDeviceError(.connectionFailed)
-                )
-                return
-            }
-
-            // Invalidate any prior in-flight attempt before starting a fresh handshake.
-            self.cancelPendingActivationLocked(reportFailure: true)
-            let token = self.activationToken
-            self.pendingActivation = (device, session)
-
-            // Restart sender so connected becomes true only after a fresh mutual handshake.
-            MDPLinkSender.shared.stop()
-            MDPLinkSender.shared.start()
-
-            let deadline = DispatchTime.now() + .milliseconds(Self.activationTimeoutMs)
-            let timer = DispatchSource.makeTimerSource(queue: self.stateQueue)
-            timer.schedule(
-                deadline: .now() + .milliseconds(Self.activationPollMs),
-                repeating: .milliseconds(Self.activationPollMs),
-                leeway: .milliseconds(10)
+        // Only reached after explicit user selection; reject duplicates or unknown device ids.
+        guard !isQuitting, !isActivated, device.id == Self.deviceUUID else {
+            routingManager.failedToActivateDevice(
+                device, session: session, error: MediaDeviceError(.connectionFailed)
             )
-            timer.setEventHandler { [weak self] in
-                guard let self else { return }
-                guard !self.isQuitting, token == self.activationToken,
-                      let pending = self.pendingActivation else {
-                    timer.cancel()
+            return
+        }
+
+        // Invalidate any prior in-flight attempt before starting a fresh handshake.
+        cancelPendingActivation(reportFailure: true)
+        guard !isQuitting, !isActivated else {
+            routingManager.failedToActivateDevice(
+                device, session: session, error: MediaDeviceError(.connectionFailed)
+            )
+            return
+        }
+
+        let token = activationToken
+        pendingActivation = (device, session)
+
+        // Restart sender so connected becomes true only after a fresh mutual handshake.
+        MDPLinkSender.shared.stop()
+        MDPLinkSender.shared.start()
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(Self.activationTimeoutMs))
+        let pollInterval: Duration = .milliseconds(Self.activationPollMs)
+        let pollTolerance: Duration = .milliseconds(Self.activationPollLeewayMs)
+
+        activationTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let now = clock.now
+                let nextPoll = now.advanced(by: pollInterval)
+                let wakeAt = nextPoll < deadline ? nextPoll : deadline
+                do {
+                    try await Task.sleep(until: wakeAt, tolerance: pollTolerance, clock: clock)
+                } catch {
                     return
                 }
-
-                if MDPLinkSender.shared.connected {
-                    self.activationToken &+= 1
-                    self.activationTimer?.cancel()
-                    self.activationTimer = nil
-                    self.pendingActivation = nil
-
-                    let st = MDPDriver.shared.publish(withDeviceUID: Self.deviceUUID.uuidString)
-                    if st != noErr {
-                        log.error("publish failed OSStatus=\(st)")
-                        MDPLinkSender.shared.stop()
-                        self.routingManager.failedToActivateDevice(
-                            pending.device, session: pending.session,
-                            error: MediaDeviceError(.connectionFailed)
-                        )
-                        self.quitLocked("publish failed")
-                        return
-                    }
-                    self.isActivated = true
-                    self.routingManager.activatedDevice(pending.device, session: pending.session)
+                guard !Task.isCancelled, let self else { return }
+                if self.pollPendingActivation(token: token, deadline: deadline, now: clock.now) {
                     return
-                }
-
-                if DispatchTime.now() >= deadline {
-                    self.activationToken &+= 1
-                    self.activationTimer?.cancel()
-                    self.activationTimer = nil
-                    self.pendingActivation = nil
-                    MDPLinkSender.shared.stop()
-                    log.notice("activation timed out: receiver unavailable")
-                    self.routingManager.failedToActivateDevice(
-                        pending.device, session: pending.session,
-                        error: MediaDeviceError(.connectionFailed)
-                    )
                 }
             }
-            self.activationTimer = timer
-            timer.resume()
         }
     }
 
@@ -196,27 +228,22 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
                                  to device: MediaOutputDevice,
                                  session: MediaOutputSession) {
         // Pairing-code activation is unsupported; never report success without loopback auth.
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            self.cancelPendingActivationLocked(reportFailure: true)
-            self.routingManager.failedToActivateDevice(
-                device, session: session, error: MediaDeviceError(.connectionFailed)
-            )
-        }
+        cancelPendingActivation(reportFailure: true)
+        routingManager.failedToActivateDevice(
+            device, session: session, error: MediaDeviceError(.connectionFailed)
+        )
     }
 
     func deactivateDevice(_ device: MediaOutputDevice, session: MediaOutputSession) {
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            let hadPublished = self.isActivated
-            self.cancelPendingActivationLocked(reportFailure: false)
-            if hadPublished {
-                self.quitLocked("deactivated")
-            } else {
-                MDPDriver.shared.stopCapture()
-                MDPLinkSender.shared.stop()
-                MDPDriver.shared.unpublish()
-            }
+        guard !isQuitting else { return }
+        let hadPublished = isActivated
+        cancelPendingActivation(reportFailure: false)
+        if hadPublished {
+            quit("deactivated")
+        } else {
+            MDPDriver.shared.stopCapture()
+            MDPLinkSender.shared.stop()
+            MDPDriver.shared.unpublish()
         }
     }
 
@@ -229,10 +256,7 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
 
     // URL playback is unsupported: realtime streaming only.
     func startSession(_ session: MediaOutputSession, identifier: String?, url: URL) {
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            self.routingManager.sessionFailed(session, error: MediaDeviceError(.sessionFailed))
-        }
+        routingManager.sessionFailed(session, error: MediaDeviceError(.sessionFailed))
     }
 
     func stopSession(_ session: MediaOutputSession) {}
@@ -243,22 +267,23 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
     // MARK: - RealtimeSampleHandling
 
     func startRealtimeSampleDelivery(session: MediaOutputSession) {
-        stateQueue.async { [weak self] in
-            guard let self, self.isActivated, !self.isQuitting else { return }
-            // Sender transmits only while authenticated; stale audio is dropped when disconnected.
-            MDPLinkSender.shared.start()
-            MDPDriver.shared.startCapture { planes, channels, frames, _ in
-                MDPLinkSender.shared.pushInterleaved(planes[0], frames: frames, channels: channels)
-            }
-        }
+        guard isActivated, !isQuitting else { return }
+        // Sender transmits only while authenticated; stale audio is dropped when disconnected.
+        MDPLinkSender.shared.start()
+        Self.startRealtimeDriverCapture()
     }
 
     func stopRealtimeSampleDelivery(session: MediaOutputSession) {
-        stateQueue.async { [weak self] in
-            guard let self else { return }
-            _ = self
-            MDPDriver.shared.stopCapture()
-            MDPLinkSender.shared.stop()
+        MDPDriver.shared.stopCapture()
+        MDPLinkSender.shared.stop()
+    }
+
+    /// Registers the realtime driver callback from an explicitly `nonisolated` context so the ObjC
+    /// block never inherits `@MainActor` isolation or triggers an actor precondition on HAL threads.
+    /// Captures nothing; no allocation, waiting, or MainActor hop occurs during audio IO.
+    private nonisolated static func startRealtimeDriverCapture() {
+        MDPDriver.shared.startCapture { planes, channels, frames, _ in
+            MDPLinkSender.shared.pushInterleaved(planes[0], frames: frames, channels: channels)
         }
     }
 }
