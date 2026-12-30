@@ -169,31 +169,86 @@ struct MeasurementCard: View {
         .accessibilityAddTraits(active.wrappedValue ? .isSelected : [])
     }
 
-    private func verificationBanner(_ verification: Verification) -> some View {
-        let delta = verification.beforeDB - verification.afterDB
-        let pct = verification.beforeDB > 0.1 ? Int(((delta / verification.beforeDB) * 100).rounded()) : 0
-        return VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 8) {
-                    Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
-                        .font(.title3.bold().monospacedDigit())
-                    Spacer(minLength: 6)
-                    if delta >= 0.3 {
-                        improvementBadge(pct: max(pct, 1))
-                    }
+    private enum VerificationOutcome {
+        case reduced(String)
+        case unchanged
+        case worsened(String)
+
+        var text: String {
+            switch self {
+            case .reduced(let label): label
+            case .unchanged: "偏差无明显改善"
+            case .worsened(let label): label
+            }
+        }
+    }
+
+    private func verificationOutcome(for verification: Verification) -> VerificationOutcome {
+        let before = verification.beforeDB
+        let after = verification.afterDB
+        guard before.isFinite, after.isFinite else { return .unchanged }
+        let delta = before - after
+        if delta >= 0.3 {
+            if before >= 0.5 {
+                let pct = Int(((delta / before) * 100).rounded())
+                if pct >= 1 {
+                    return .reduced("偏差降低 \(min(pct, 100))%")
                 }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
-                        .font(.title3.bold().monospacedDigit())
-                    if delta >= 0.3 {
-                        improvementBadge(pct: max(pct, 1))
+            }
+            return .reduced(String(format: "偏差降低 %.1f dB", delta))
+        }
+        if delta > -0.2 {
+            return .unchanged
+        }
+        return .worsened(String(format: "偏差增大 +%.1f dB", -delta))
+    }
+
+    private func verificationBanner(_ verification: Verification) -> some View {
+        let outcome = verificationOutcome(for: verification)
+        let titleText = "平均绝对误差（MAE）"
+        return VStack(alignment: .leading, spacing: 6) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(titleText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(StudioTheme.sky)
+                        .fixedSize(horizontal: false, vertical: true)
+                    verificationBadge(outcome, allowWrap: true)
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(titleText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(StudioTheme.sky)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        verificationBadge(outcome, allowWrap: false)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(titleText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(StudioTheme.sky)
+                            .fixedSize(horizontal: false, vertical: true)
+                        verificationBadge(outcome, allowWrap: true)
                     }
                 }
             }
-            Text(String(format: "RMS %.2f → %.2f dB · 共同稳定 %d 段相对目标误差",
-                        verification.beforeRMS, verification.afterRMS, verification.included.count))
+
+            Text(String(format: "%.1f → %.1f dB", verification.beforeDB, verification.afterDB))
+                .font(.title3.bold().monospacedDigit())
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(String(format: "均方根误差（RMS）：%.2f → %.2f dB",
+                        verification.beforeRMS, verification.afterRMS))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(StudioTheme.sky)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("对比初测与复测共同稳定的 \(verification.included.count) 个频段相对目标曲线的偏差；数值越小越接近目标，仅反映频响贴合度而非音质评分。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -204,14 +259,40 @@ struct MeasurementCard: View {
         )
     }
 
-    private func improvementBadge(pct: Int) -> some View {
-        Text("改善 \(pct)%")
+    @ViewBuilder
+    private func verificationBadge(_ outcome: VerificationOutcome, allowWrap: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: allowWrap ? 10 : 999, style: .continuous)
+        let label = Text(outcome.text)
             .font(.caption2.bold().monospacedDigit())
-            .foregroundStyle(StudioTheme.inkOnAccent)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: !allowWrap, vertical: true)
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
-            .background(StudioTheme.accent, in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
+
+        switch outcome {
+        case .reduced:
+            label
+                .foregroundStyle(StudioTheme.inkOnAccent)
+                .background(StudioTheme.accent, in: shape)
+        case .unchanged:
+            label
+                .foregroundStyle(StudioTheme.muted)
+                .background(StudioTheme.field, in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(StudioTheme.divider, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+        case .worsened:
+            label
+                .foregroundStyle(StudioTheme.amber)
+                .background(StudioTheme.amber.opacity(0.14), in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(StudioTheme.amber.opacity(0.45), lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+        }
     }
 
     private var bandMetricsGrid: some View {

@@ -15,6 +15,10 @@ struct AutoEQMobileApp: App {
                     BluetoothStudioRoot(initialTab: .tune).environment(\.dynamicTypeSize, .accessibility1)
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-apply") {
                     BluetoothStudioRoot(initialTab: .report)
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-listen") {
+                    BluetoothStudioRoot(initialTab: .listen)
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-export") {
+                    NavigationStack { PreviewExportView() }
                 } else {
                     BluetoothStudioRoot(initialTab: .measure)
                 }
@@ -416,6 +420,51 @@ private struct PreviewReportView: View {
             }
         }
         .navigationTitle("测量报告")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Simulator-only screenshot page: synthetic non-zero 10-band gains rendered by the real ExternalEQCard.
+/// Does not modify real state, read/write clipboard, play audio, or trigger real export.
+private struct PreviewExportView: View {
+    // Synthetic finite 10-band gains (31 Hz–16 kHz, dB) containing both boosts and cuts.
+    private static let sampleGains: [Float] = [0, 2.2, -3.4, -1.8, 0.5, 0, 1.2, 1.8, -1.5, 0]
+
+    var body: some View {
+        ZStack {
+            StudioCanvas()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "testtube.2")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(StudioTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("模拟数据预览")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(StudioTheme.accent)
+                            Text("仅用于检验非空参量 EQ 导出界面，不修改真实状态，也不触发文件导出或剪贴板写入。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(12)
+                    .studioGlassCard(cornerRadius: 16, tint: StudioTheme.accent.opacity(0.14))
+
+                    ExternalEQCard(
+                        gains: Self.sampleGains,
+                        referenceSampleRate: 48_000,
+                        canExport: true,
+                        onOpenTune: nil
+                    )
+                    .allowsHitTesting(false)
+                }
+                .padding(16)
+            }
+        }
+        .navigationTitle("导出参量 EQ")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
