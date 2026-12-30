@@ -22,7 +22,6 @@ settings:
     CLANG_ENABLE_OBJC_ARC: YES
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     GENERATE_INFOPLIST_FILE: NO
-    TARGETED_DEVICE_FAMILY: "1"
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "0.2.0"
@@ -49,6 +48,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQMobile
+        TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_NAME: AutoEQOutput
         PRODUCT_MODULE_NAME: AutoEQOutput
         INFOPLIST_FILE: App/Info.plist
@@ -90,6 +90,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQMobile.media-output
+        TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_NAME: AutoEQMediaDevice
         PRODUCT_MODULE_NAME: AutoEQMediaDevice
         INFOPLIST_FILE: Extension/Info.plist
