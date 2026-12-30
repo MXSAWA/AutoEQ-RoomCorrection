@@ -48,7 +48,18 @@
    ```bash
    bash ios/MediaOutput/build-device.sh
    ```
-   依次执行：检查 Xcode 27 / iPhoneOS 27+ SDK → 运行离线回环测试 → 生成 `AutoEQOutput.xcodeproj` → 以 `Release`、`generic/platform=iOS`、`CODE_SIGNING_ALLOWED=NO`、`CODE_SIGNING_REQUIRED=NO` 编译 → 校验 `AutoEQOutput.app`、`Assets.car`/AppIcon、`UIBackgroundModes: audio`、`Extensions/AutoEQMediaDevice.appex`、双方 Bundle ID 与版本号（`0.2.0` / `11`）、扩展点、协议标识以及无 `.h`/`.entitlements` 泄露 → 打包输出到 `$RUNNER_TEMP/AutoEQ-iOS27-unsigned.ipa`（本机未设置 `RUNNER_TEMP` 时输出到 `ios/MediaOutput/.build/AutoEQ-iOS27-unsigned.ipa`）。
+   依次执行：检查 Xcode 27 / iPhoneOS 27+ SDK → 运行离线回环测试 → 生成 `AutoEQOutput.xcodeproj` → 以 `Release`、`generic/platform=iOS`、`CODE_SIGNING_ALLOWED=NO`、`CODE_SIGNING_REQUIRED=NO` 编译 → 校验 `AutoEQOutput.app`、`Assets.car`/AppIcon、`UIBackgroundModes: audio`、`Extensions/AutoEQMediaDevice.appex`、双方 Bundle ID、版本号（`0.2.0` / `11`）与仅 iPhone 设备类型（`UIDeviceFamily = [1]`）、扩展点、协议标识以及无 `.h`/`.entitlements` 泄露 → 打包输出到 `$RUNNER_TEMP/AutoEQ-iOS27-unsigned.ipa`（本机未设置 `RUNNER_TEMP` 时输出到 `ios/MediaOutput/.build/AutoEQ-iOS27-unsigned.ipa`）。
+
+## CI 双工程源码包（Mac 直接打开）
+
+`media-output` 作业验证通过后，会额外上传只读源码工件 **`AutoEQ-iPhone-source`**（保留 14 天），便于无需先在本地安装 XcodeGen 即可直接用 Mac 打开双 Xcode 工程：
+
+1. **下载并双层解压**：从 GitHub Actions 下载工件 `AutoEQ-iPhone-source`（外层工件 zip），解压后得到内层 `AutoEQ-iPhone-Source.zip`，再次解压即可得到完整的 `AutoEQ-iPhone/` 目录（含 `ios/` 与桌面移动端联动所需 `room_eq/` 白名单源码）。
+2. **两套工程怎么选**：
+   - `AutoEQ-iPhone/ios/AutoEQMobile.xcodeproj`：标准版（iOS 17+，不嵌入媒体设备扩展），适合常规真机或模拟器测量与桌面端联动。
+   - `AutoEQ-iPhone/ios/MediaOutput/AutoEQOutput.xcodeproj`：原生媒体输出版（iOS 27+，已包含 CI 实际生成并校验过的 `project.pbxproj` 与 `AutoEQOutput` scheme，可直接用 Xcode 27 打开）。两套工程使用相同主应用 Bundle ID，同一台 iPhone 上不可同时安装。
+3. **签名与权限约束**：该源码包为只读源码分发，不包含 `DEVELOPMENT_TEAM`、私钥、描述文件或本机用户设置。装到真机仍需在 Mac 本机 GUI 会话的 Xcode 中为对应 target 选择自己的 Apple 开发者 Team 签名；其中原生媒体输出版的 `AutoEQMediaDevice` 扩展还须使用已获 Apple 授权并启用 `com.apple.developer.media-device-extension` 及 App Group 的描述文件。
+4. **用脚本重新生成**：如后续改动 `ios/MediaOutput/project.yml` 或需要本地重建 `AutoEQOutput.xcodeproj`，仍可按上文 `--generate` 路径在根目录执行 `bash ios/MediaOutput/build-device.sh --generate`。
 
 ## 仅真机验收与启动 / 停用步骤
 

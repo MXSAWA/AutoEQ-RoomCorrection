@@ -164,6 +164,10 @@ expect(app.get("CFBundleShortVersionString") == "0.2.0",
 expect(str(app.get("CFBundleVersion")) == "11",
        f"unexpected app build version: {app.get('CFBundleVersion')!r}")
 
+app_family = app.get("UIDeviceFamily")
+expect(isinstance(app_family, list) and len(app_family) == 1 and type(app_family[0]) is int and app_family[0] == 1,
+       f"unexpected app UIDeviceFamily (expected [1]): {app_family!r}")
+
 bg_modes = app.get("UIBackgroundModes")
 expect(isinstance(bg_modes, list) and "audio" in bg_modes,
        f"app Info.plist missing UIBackgroundModes audio: {bg_modes!r}")
@@ -182,6 +186,10 @@ expect(ext.get("CFBundleShortVersionString") == app.get("CFBundleShortVersionStr
 expect(str(ext.get("CFBundleVersion")) == str(app.get("CFBundleVersion")),
        f"build mismatch: app={app.get('CFBundleVersion')!r} ext={ext.get('CFBundleVersion')!r}")
 
+ext_family = ext.get("UIDeviceFamily")
+expect(isinstance(ext_family, list) and len(ext_family) == 1 and type(ext_family[0]) is int and ext_family[0] == 1,
+       f"unexpected extension UIDeviceFamily (expected [1]): {ext_family!r}")
+
 ex_attrs = ext.get("EXAppExtensionAttributes")
 ex_point = ex_attrs.get("EXExtensionPointIdentifier") if isinstance(ex_attrs, dict) else None
 expect(ex_point == "com.apple.media-device-extension",
@@ -198,7 +206,7 @@ for item in exported:
             break
 expect(proto_ok, f"extension missing expected protocol declaration: {exported!r}")
 
-print("PASS: Verified AutoEQOutput.app (0.2.0/11, AppIcon, audio bg) + Extensions/AutoEQMediaDevice.appex (0.2.0/11, media-device-protocol.com.mxsawa.autoeq)")
+print("PASS: Verified AutoEQOutput.app (0.2.0/11, UIDeviceFamily=[1], AppIcon, audio bg) + Extensions/AutoEQMediaDevice.appex (0.2.0/11, UIDeviceFamily=[1], media-device-protocol.com.mxsawa.autoeq)")
 PY
 }
 

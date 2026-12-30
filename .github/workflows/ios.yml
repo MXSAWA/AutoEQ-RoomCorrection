@@ -101,3 +101,12 @@ jobs:
           path: ${{ runner.temp }}/AutoEQ-iOS27-unsigned.ipa
           retention-days: 14
           if-no-files-found: error
+      - name: Package dual-project iPhone source archive
+        run: bash ios/MediaOutput/package-source.sh
+      - name: Upload dual-project iPhone source artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoEQ-iPhone-source
+          path: ${{ runner.temp }}/AutoEQ-iPhone-Source.zip
+          retention-days: 14
+          if-no-files-found: error
