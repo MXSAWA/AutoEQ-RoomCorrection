@@ -93,6 +93,19 @@ struct PlayerView: View {
     @State private var blindMode: BlindMode = .abComparison
     @State private var blindCompareMode: EQPlan.AuditionMode = .full
 
+    #if AUTOEQ_MEDIA_OUTPUT
+    /// 打开接收面板时冻结的参数快照；面板存续期间由它标记「接收器持有音频会话」。
+    private struct MediaOutputRequest: Identifiable {
+        let id = UUID()
+        let gains: [Float]
+        let outputID: String
+        let outputName: String
+    }
+
+    @State private var mediaRequest: MediaOutputRequest?
+    @State private var mediaNotice: String?
+    #endif
+
     init(initialTab: Tab = .measure, onOpenCompanion: (() -> Void)? = nil) {
         self.onOpenCompanion = onOpenCompanion
         _tab = State(initialValue: initialTab)
@@ -104,6 +117,15 @@ struct PlayerView: View {
 
     private var canRetest: Bool {
         player.canStartVerification && !calibration.busy
+    }
+
+    /// 接收面板在前台时，父级不得 prepare/close/setActive(false) 抢走其音频会话。
+    private var receiverOwnsSession: Bool {
+        #if AUTOEQ_MEDIA_OUTPUT
+        return mediaRequest != nil
+        #else
+        return false
+        #endif
     }
 
     private func navigate(to target: Tab) {
@@ -165,7 +187,14 @@ struct PlayerView: View {
                 Text("当前暂无可应用的残差微调建议。")
             }
         }
-        .onAppear { player.prepare() }
+        #if AUTOEQ_MEDIA_OUTPUT
+        .fullScreenCover(item: $mediaRequest, onDismiss: handleMediaOutputDismiss) { request in
+            MediaOutputPanel(gains: request.gains,
+                             outputID: request.outputID,
+                             outputName: request.outputName)
+        }
+        #endif
+        .onAppear { if !receiverOwnsSession { player.prepare() } }
         .onChange(of: tab) { _, next in
             if next != .measure { ambientMeter.stop() }
         }
@@ -173,6 +202,7 @@ struct PlayerView: View {
             autoTuneFeedback = nil
         }
         .onChange(of: scenePhase) { _, phase in
+            if receiverOwnsSession { return }
             if phase == .background {
                 pendingMeasure = nil
                 ambientMeter.stop()
@@ -184,6 +214,7 @@ struct PlayerView: View {
             }
         }
         .onDisappear {
+            if receiverOwnsSession { return }
             ambientMeter.stop()
             calibration.cancel()
             player.close()
@@ -208,7 +239,7 @@ struct PlayerView: View {
                     VStack(spacing: 12) {
                         compactOutputDock(for: currentTab)
                         content()
-                        Text("本应用内试听仅作用于参考信号与本地音频，不直接修改原文件或系统全局输出；如需用于第三方音乐 App，可在「应用」导出 ParametricEQ.txt。")
+                        Text(footerNote)
                             .font(.caption2)
                             .foregroundStyle(StudioTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -271,6 +302,14 @@ struct PlayerView: View {
                 }
             }
         }
+    }
+
+    private var footerNote: String {
+        #if AUTOEQ_MEDIA_OUTPUT
+        return "应用内试听作用于参考信号与本地音频，不修改原文件。其他 App 的音乐可在「应用」使用接收面板（部分 App 与系统声音不支持），或导出 ParametricEQ.txt。"
+        #else
+        return "应用内试听作用于参考信号与本地音频，不修改原文件，也不处理系统声音。其他 App 可在「应用」导出 ParametricEQ.txt，交给 iOS 27 外部 EQ 接收 App。"
+        #endif
     }
 
     // MARK: - Top Compact Output Dock
@@ -1370,6 +1409,16 @@ struct PlayerView: View {
 
     private var reportTab: some View {
         VStack(spacing: 12) {
+            #if AUTOEQ_MEDIA_OUTPUT
+            mediaOutputCard
+            #else
+            Text("本版本支持应用内试听并导出 ParametricEQ.txt；系统音频接收需使用 iOS 27 媒体输出版。")
+                .font(.caption2)
+                .foregroundStyle(StudioTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 2)
+            #endif
             ExternalEQCard(
                 gains: player.gains,
                 referenceSampleRate: (player.measurement ?? player.verification?.reference).map { Double($0.rate) },
@@ -1432,6 +1481,126 @@ struct PlayerView: View {
             }
         }
     }
+
+    #if AUTOEQ_MEDIA_OUTPUT
+    // MARK: - iOS 27 Media Output Entry
+
+    private var eqReferenceRate: Double? {
+        (player.measurement ?? player.verification?.reference).map { Double($0.rate) }
+    }
+
+    private var hasValidEQ: Bool {
+        AcousticSummary.parametricEQPayload(gains: player.gains, referenceSampleRate: eqReferenceRate) != nil
+    }
+
+    /// nil 表示可以打开接收面板；否则为需要用户处理的简短提示。
+    private var mediaOutputGuidance: String? {
+        if player.isBlindSessionActive { return "盲听进行中，请先结束盲听。" }
+        if calibration.busy { return "测量进行中，请等待完成或先中止。" }
+        guard let output = player.output, output.isBluetooth, !output.id.isEmpty else {
+            return "请先连接并选择蓝牙音箱（A2DP）作为当前输出。"
+        }
+        if !hasValidEQ { return "尚无可用的校正：请先测量并「一键调音」，或在「方案」调整十段增益。" }
+        return nil
+    }
+
+    private var mediaOutputCard: some View {
+        let guidance = mediaOutputGuidance
+        let output = player.output
+        return VStack(alignment: .leading, spacing: 10) {
+            StudioCardHeader(
+                title: "使用 AutoEQ 播放其他 App 的音乐",
+                systemImage: "hifispeaker.and.homepodmini",
+                telemetry: guidance == nil ? "可开启" : "未就绪",
+                telemetryColor: guidance == nil ? StudioTheme.accent : StudioTheme.amber
+            )
+            if let output, output.isBluetooth {
+                Text("将绑定当前蓝牙输出「\(output.name)」与完整十段 EQ（含匹配预衰减）。进入面板后需手动点「开启系统音频接收」，再在控制中心选择 AutoEQ。")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let guidance {
+                Text(guidance)
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+                if output?.isBluetooth != true {
+                    bluetoothRoutePickerBar
+                } else if !hasValidEQ && !player.isBlindSessionActive && !calibration.busy {
+                    AdaptiveActionRow(spacing: 8) {
+                        Button { navigate(to: .measure) } label: {
+                            Label("前往测量", systemImage: "dot.radiowaves.left.and.right")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle(active: true))
+                        .disabled(isNavigationLocked)
+                        Button { navigate(to: .tune) } label: {
+                            Label("前往方案", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle())
+                        .disabled(isNavigationLocked)
+                    }
+                }
+            }
+            Button {
+                requestMediaOutput()
+            } label: {
+                Label("使用 AutoEQ 播放其他 App 的音乐", systemImage: "play.circle.fill")
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+            .disabled(guidance != nil)
+
+            if let mediaNotice {
+                Text(mediaNotice)
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.amber)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("接收时请勿再叠加外部 EQ；复测前先在面板点「停止」并切回物理蓝牙音箱。并非所有 App 和系统声音都能被处理。")
+                .font(.caption2)
+                .foregroundStyle(StudioTheme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .studioGlassCard()
+    }
+
+    private func requestMediaOutput() {
+        guard mediaRequest == nil, !isNavigationLocked else { return }
+        guard !presets, !importing, pendingMeasure == nil, !confirmAutoTune,
+              !confirmReset, !confirmRefinement else { return }
+        mediaNotice = nil
+        // 先停止底噪、自身播放器与冲突会话，再刷新输出。
+        ambientMeter.stop()
+        player.stop()
+        let gainsBefore = player.gains
+        let outputBefore = player.output?.id
+        player.refreshOutput()
+        if gainsBefore.contains(where: { abs($0) >= 0.05 }),
+           !player.gains.contains(where: { abs($0) >= 0.05 }) {
+            mediaNotice = "输出设备已变化，原校正方案已失效，请重新测量或载入预设。"
+            return
+        }
+        if let outputBefore, let now = player.output?.id, outputBefore != now {
+            mediaNotice = "输出设备已变化，请核对当前蓝牙音箱后再试。"
+            return
+        }
+        if let guidance = mediaOutputGuidance {
+            mediaNotice = guidance
+            return
+        }
+        guard let output = player.output else { return }
+        mediaRequest = MediaOutputRequest(gains: player.gains,
+                                          outputID: output.id,
+                                          outputName: output.name)
+    }
+
+    private func handleMediaOutputDismiss() {
+        // 面板已完全退出（其自身已停止并释放会话），此时再恢复本应用输出状态。
+        player.prepare()
+        mediaNotice = "已退出接收。复测或应用内试听前，请确认已切回物理蓝牙音箱，且未叠加外部 EQ。"
+    }
+    #endif
 
     private var manualSummaryShareCard: some View {
         VStack(alignment: .leading, spacing: 10) {
