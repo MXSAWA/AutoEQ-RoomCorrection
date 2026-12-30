@@ -730,6 +730,125 @@ final class ParametricEQExportTests: XCTestCase {
         XCTAssertTrue(reportText.contains("AutoEQ 声学测量摘要"))
         XCTAssertTrue(reportText.contains("Living Room BT"))
     }
+
+    func testPreampDisplayFormattingAndAudiomaxxerRangeBoundaries() throws {
+        // 仅衰减时为 0.0 dB，与机器文本首行完全一致且在 Audiomaxxer 范围内
+        let cutsPayload = try XCTUnwrap(AcousticSummary.parametricEQPayload(
+            gains: [-3.2, 0, -4.5, 0, -1.8, 0, 0, 0, 0, 0],
+            referenceSampleRate: 48_000
+        ))
+        XCTAssertEqual(cutsPayload.preampDisplayText, "0.0 dB")
+        XCTAssertTrue(cutsPayload.text.hasPrefix("Preamp: \(cutsPayload.preampDisplayText)\n"))
+        XCTAssertTrue(cutsPayload.isWithinAudiomaxxerGainRange)
+
+        // 含正向提升时，展示值严格对齐首行 POSIX 一位小数
+        let boostedPayload = try XCTUnwrap(AcousticSummary.parametricEQPayload(
+            gains: [0, 0, 2.5, 3.0, 2.0, 0, -2.5, 0, 0, 1.5],
+            referenceSampleRate: 44_100
+        ))
+        XCTAssertTrue(boostedPayload.text.hasPrefix("Preamp: \(boostedPayload.preampDisplayText)\n"))
+        XCTAssertFalse(boostedPayload.preampDisplayText.contains(","))
+        XCTAssertTrue(boostedPayload.isWithinAudiomaxxerGainRange)
+
+        // 关键边界：-12.0 dB 恰好在范围内；-12.1 dB 超出范围且不静默截断；-0.0 / -0.04 规整为 0.0 dB
+        let atLimit = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: -12.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41",
+            preampDB: -12.0,
+            filterCount: 1
+        )
+        XCTAssertEqual(atLimit.preampDisplayText, "-12.0 dB")
+        XCTAssertTrue(atLimit.isWithinAudiomaxxerGainRange)
+
+        let beyondLimit = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: -12.1 dB\nFilter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41",
+            preampDB: -12.1,
+            filterCount: 1
+        )
+        XCTAssertEqual(beyondLimit.preampDisplayText, "-12.1 dB")
+        XCTAssertFalse(beyondLimit.isWithinAudiomaxxerGainRange)
+
+        let negZero = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 125 Hz Gain -2.0 dB Q 1.41",
+            preampDB: -0.04,
+            filterCount: 1
+        )
+        XCTAssertEqual(negZero.normalizedPreampDB, 0)
+        XCTAssertEqual(negZero.preampDisplayText, "0.0 dB")
+        XCTAssertTrue(negZero.isWithinAudiomaxxerGainRange)
+
+        let nanPayload = AcousticSummary.ParametricEQPayload(text: "", preampDB: .nan, filterCount: 1)
+        XCTAssertFalse(nanPayload.isWithinAudiomaxxerGainRange)
+    }
+
+    func testExternalEQExportSnapshotAndFeedbackBranches() {
+        let negative = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: -4.1 dB\nFilter 1: ON PK Fc 500 Hz Gain 2.6 dB Q 1.41",
+            preampDB: -4.1,
+            filterCount: 1
+        )
+        let zero = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 125 Hz Gain -3.0 dB Q 1.41",
+            preampDB: 0.0,
+            filterCount: 1
+        )
+        let overLimit = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: -12.5 dB\nFilter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41",
+            preampDB: -12.5,
+            filterCount: 1
+        )
+
+        // 复制反馈：保留负号、0.0 dB 复位、超出 -12 dB 下限不截断，且不得出现「绝对值/绝对范围」歧义
+        let copiedNeg = ExternalEQFeedback.copied(payload: negative).text
+        XCTAssertTrue(copiedNeg.contains("-4.1 dB"))
+        XCTAssertFalse(copiedNeg.contains("+4.1"))
+        XCTAssertFalse(copiedNeg.contains("绝对值"))
+        XCTAssertFalse(copiedNeg.contains("绝对范围"))
+        XCTAssertTrue(copiedNeg.contains("⋯ → Import"))
+        XCTAssertTrue(copiedNeg.contains("全局 Gain"))
+        XCTAssertTrue(copiedNeg.contains("Preamp"))
+
+        let copiedZero = ExternalEQFeedback.copied(payload: zero).text
+        XCTAssertTrue(copiedZero.contains("0.0 dB"))
+        XCTAssertTrue(copiedZero.contains("复位"))
+        XCTAssertFalse(copiedZero.contains("绝对值"))
+
+        let copiedOver = ExternalEQFeedback.copied(payload: overLimit).text
+        XCTAssertTrue(copiedOver.contains("-12.5 dB"))
+        XCTAssertTrue(copiedOver.contains("-12.0 dB"))
+        XCTAssertFalse(copiedOver.contains("绝对值"))
+
+        // 冻结快照：保存回调引用导出时冻结的 payload，不受后续新方案影响
+        let frozen = ParametricEQExportSnapshot(payload: negative)
+        XCTAssertEqual(frozen.document.text, negative.text)
+        let savedFrozen = ExternalEQFeedback.saved(fileName: "ParametricEQ.txt", payload: frozen.payload).text
+        XCTAssertTrue(savedFrozen.contains("ParametricEQ.txt"))
+        XCTAssertTrue(savedFrozen.contains("-4.1 dB"))
+        XCTAssertFalse(savedFrozen.contains("0.0 dB"))
+        XCTAssertFalse(savedFrozen.contains("+4.1"))
+        XCTAssertFalse(savedFrozen.contains("绝对值"))
+
+        let savedZero = ExternalEQFeedback.saved(fileName: "ParametricEQ.txt", payload: zero).text
+        XCTAssertTrue(savedZero.contains("0.0 dB"))
+        XCTAssertTrue(savedZero.contains("复位"))
+
+        let savedOver = ExternalEQFeedback.saved(fileName: "ParametricEQ.txt", payload: overLimit).text
+        XCTAssertTrue(savedOver.contains("-12.5 dB"))
+        XCTAssertTrue(savedOver.contains("-12.0 dB"))
+
+        // 取消与失败分支保持原语义
+        XCTAssertTrue(ExternalEQFeedback.cancelled.text.contains("取消"))
+        XCTAssertTrue(ExternalEQFeedback.failed("磁盘已满").text.contains("磁盘已满"))
+
+        // 参数键变化检测：预设切换或采样率变化必须触发过期反馈清除
+        let keyA = ExternalEQParameterKey(gains: [0, 0, -3.0, 0, 0, 0, 0, 0, 0, 0], referenceSampleRate: 48_000)
+        let keyB = ExternalEQParameterKey(gains: [0, 0, -2.5, 0, 0, 0, 0, 0, 0, 0], referenceSampleRate: 48_000)
+        let keyRate = ExternalEQParameterKey(gains: [0, 0, -3.0, 0, 0, 0, 0, 0, 0, 0], referenceSampleRate: 44_100)
+        XCTAssertNotEqual(keyA, keyB)
+        XCTAssertNotEqual(keyA, keyRate)
+        let keyNan1 = ExternalEQParameterKey(gains: [.nan], referenceSampleRate: .nan)
+        let keyNan2 = ExternalEQParameterKey(gains: [.nan], referenceSampleRate: .nan)
+        XCTAssertEqual(keyNan1, keyNan2)
+    }
 }
 
 final class AutoTuneRecomputeAndRetestStateTests: XCTestCase {

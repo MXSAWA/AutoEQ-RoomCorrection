@@ -208,9 +208,29 @@ struct AcousticSummary: Equatable, Sendable {
 
     /// 外部参量 EQ 文件的序列化结果与摘要元数据（供 UI 与导出共用同一真源）。
     struct ParametricEQPayload: Equatable, Sendable {
+        /// Audiomaxxer 全局 Gain 滑块下限（范围 -12.0 至 +12.0 dB）。
+        static let audiomaxxerMinGainDB: Float = -12.0
+
         let text: String
         let preampDB: Float
         let filterCount: Int
+
+        /// 规整后的非正预衰减（不向 -12 dB 截断，仅规整非有限值、正值与 -0.0）。
+        var normalizedPreampDB: Float {
+            let safe: Float = preampDB.isFinite ? min(0, preampDB) : 0
+            return abs(safe) < 0.05 ? 0 : safe
+        }
+
+        /// 与机器文本首行 `Preamp:` 一致的 POSIX 一位小数展示（例 `"-4.1 dB"` / `"0.0 dB"`）。
+        var preampDisplayText: String {
+            let posix = Locale(identifier: "en_US_POSIX")
+            return String(format: "%.1f dB", locale: posix, normalizedPreampDB)
+        }
+
+        /// 是否落在 Audiomaxxer 全局 Gain 范围（-12.0 至 +12.0 dB）内；低于 -12.0 dB 返回 false 且不截断。
+        var isWithinAudiomaxxerGainRange: Bool {
+            preampDB.isFinite && preampDB >= Self.audiomaxxerMinGainDB
+        }
     }
 
     /// 生成纯英文机器格式参量 EQ（ParametricEQ.txt）及对应预衰减与滤波器数。

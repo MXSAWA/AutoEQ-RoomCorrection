@@ -239,12 +239,14 @@ struct PlayerView: View {
                     VStack(spacing: 12) {
                         compactOutputDock(for: currentTab)
                         content()
-                        Text(footerNote)
-                            .font(.caption2)
-                            .foregroundStyle(StudioTheme.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 2)
+                        if currentTab != .report {
+                            Text(footerNote)
+                                .font(.caption2)
+                                .foregroundStyle(StudioTheme.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 2)
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.top, 8)
@@ -759,7 +761,7 @@ struct PlayerView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             StudioCardHeader(
-                title: "方案应用与下一步",
+                title: "一键调音与试听",
                 systemImage: "wand.and.stars",
                 telemetry: statusLabel,
                 telemetryColor: hasMeasurement ? StudioTheme.accent : StudioTheme.muted
@@ -771,7 +773,7 @@ struct PlayerView: View {
                     .foregroundStyle(StudioTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                Text("尚未获取主听位测量，当前为手动调音模式；完成实测后即可使用「一键调音」。")
+                Text("尚未获取主听位测量，当前为手动调音模式；完成实测后即可启用「一键调音」。")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -789,7 +791,7 @@ struct PlayerView: View {
                 Button {
                     triggerAutoTune()
                 } label: {
-                    Label(hasMeasurement ? "一键调音" : "一键调音（需先测量）", systemImage: "sparkles")
+                    Label("一键调音", systemImage: "sparkles")
                 }
                 .buttonStyle(StudioGlassButtonStyle(active: hasMeasurement))
                 .disabled(!hasMeasurement || isNavigationLocked)
@@ -1408,7 +1410,12 @@ struct PlayerView: View {
     // MARK: - Step 4: Apply & Retest
 
     private var reportTab: some View {
-        VStack(spacing: 12) {
+        let exportReferenceRate = (player.measurement ?? player.verification?.reference).map { Double($0.rate) }
+        let hasExportPayload = AcousticSummary.parametricEQPayload(
+            gains: player.gains,
+            referenceSampleRate: exportReferenceRate
+        ) != nil
+        return VStack(spacing: 12) {
             #if AUTOEQ_MEDIA_OUTPUT
             mediaOutputCard
             #else
@@ -1421,7 +1428,7 @@ struct PlayerView: View {
             #endif
             ExternalEQCard(
                 gains: player.gains,
-                referenceSampleRate: (player.measurement ?? player.verification?.reference).map { Double($0.rate) },
+                referenceSampleRate: exportReferenceRate,
                 canExport: !isNavigationLocked,
                 onOpenTune: { navigate(to: .tune) }
             )
@@ -1468,13 +1475,15 @@ struct PlayerView: View {
                     .buttonStyle(StudioPrimaryButtonStyle())
                     .disabled(isNavigationLocked)
 
-                    Button {
-                        navigate(to: .tune)
-                    } label: {
-                        Label("前往「方案」手动调音", systemImage: "slider.horizontal.3")
+                    if hasExportPayload {
+                        Button {
+                            navigate(to: .tune)
+                        } label: {
+                            Label("前往「方案」手动调音", systemImage: "slider.horizontal.3")
+                        }
+                        .buttonStyle(StudioGlassButtonStyle())
+                        .disabled(isNavigationLocked)
                     }
-                    .buttonStyle(StudioGlassButtonStyle())
-                    .disabled(isNavigationLocked)
                 }
                 .padding(14)
                 .studioGlassCard()
@@ -2105,7 +2114,7 @@ private struct LiveResponseReadoutBar: View {
                     Image(systemName: "hand.point.up.left")
                         .font(.caption2)
                         .foregroundStyle(StudioTheme.accent)
-                    Text("点按或横向滑动图表查看 10 个真实频段读数")
+                    Text("轻点或滑动查看各频段数值")
                         .font(.caption2)
                         .foregroundStyle(StudioTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2147,6 +2156,13 @@ private struct LiveResponseChartCanvas: View {
     let xDomain: ClosedRange<Double>
     let yDomain: ClosedRange<Double>
     @Binding var rawSelectedLogHz: Double?
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var xAxisFrequencies: [Double] {
+        dynamicTypeSize.isAccessibilitySize
+            ? [31.0, 250, 2000, 16000]
+            : [31.0, 125, 500, 2000, 8000, 16000]
+    }
 
     var body: some View {
         Chart {
@@ -2174,7 +2190,7 @@ private struct LiveResponseChartCanvas: View {
             }
         }
         .chartXAxis {
-            AxisMarks(values: [31.0, 125, 500, 2000, 8000, 16000].map { log2($0) }) { v in
+            AxisMarks(values: xAxisFrequencies.map { log2($0) }) { v in
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     .foregroundStyle(StudioTheme.divider.opacity(0.75))
                 AxisValueLabel(anchor: .top) {
@@ -2399,7 +2415,7 @@ private struct OutputPicker: UIViewRepresentable {
 
 // MARK: - External EQ File Document & Card
 
-struct ParametricEQDocument: FileDocument {
+struct ParametricEQDocument: FileDocument, Equatable, Sendable {
     static var readableContentTypes: [UTType] { [.plainText] }
     static var writableContentTypes: [UTType] { [.plainText] }
 
@@ -2422,43 +2438,88 @@ struct ParametricEQDocument: FileDocument {
     }
 }
 
-struct ExternalEQCard: View {
-    private enum Feedback: Equatable {
-        case saved(String)
-        case copied
-        case cancelled
-        case failed(String)
+struct ParametricEQExportSnapshot: Equatable, Sendable {
+    let payload: AcousticSummary.ParametricEQPayload
+    let document: ParametricEQDocument
 
-        var text: String {
-            switch self {
-            case .saved(let name):
-                "已保存 \(name)（仅保存文件，未自动应用；请导入外部 EQ 并在播放时切换音频输出）。"
-            case .copied:
-                "已复制纯参数文本（未自动应用，可粘贴至外部 EQ 接收 App）。"
-            case .cancelled:
-                "已取消导出，未保存文件，也未对外部播放器生效。"
-            case .failed(let message):
-                "导出失败：\(message)"
-            }
+    init(payload: AcousticSummary.ParametricEQPayload) {
+        self.payload = payload
+        self.document = ParametricEQDocument(text: payload.text)
+    }
+}
+
+struct ExternalEQParameterKey: Equatable, Sendable {
+    let gainBits: [UInt32]
+    let sampleRateBits: UInt64?
+
+    init(gains: [Float], referenceSampleRate: Double?) {
+        self.gainBits = gains.map { value in
+            guard value.isFinite else { return Float.nan.bitPattern }
+            let normalized: Float = value == 0 ? 0 : value
+            return normalized.bitPattern
         }
+        self.sampleRateBits = referenceSampleRate.map { rate in
+            guard rate.isFinite else { return Double.nan.bitPattern }
+            let normalized: Double = rate == 0 ? 0 : rate
+            return normalized.bitPattern
+        }
+    }
+}
 
-        var tint: Color {
-            switch self {
-            case .saved, .copied: StudioTheme.accent
-            case .cancelled: StudioTheme.muted
-            case .failed: StudioTheme.amber
+enum ExternalEQFeedback: Equatable, Sendable {
+    case saved(fileName: String, payload: AcousticSummary.ParametricEQPayload)
+    case copied(payload: AcousticSummary.ParametricEQPayload)
+    case cancelled
+    case failed(String)
+
+    var text: String {
+        switch self {
+        case .saved(let fileName, let payload):
+            let gain = payload.preampDisplayText
+            if !payload.isWithinAudiomaxxerGainRange {
+                return "已保存 \(fileName)（Preamp \(gain)）。低于 Audiomaxxer 下限 -12.0 dB，请勿截断；请先减小提升再导出，或改用自动读 Preamp 的接收器。"
             }
+            if payload.normalizedPreampDB == 0 {
+                return "已保存 \(fileName)（Preamp \(gain)）。自动读 Preamp 的接收器直接导入即可；Audiomaxxer 请改用复制，并将全局 Gain 复位为 \(gain)。"
+            }
+            return "已保存 \(fileName)（Preamp \(gain)）。自动读 Preamp 的接收器直接导入，勿重复衰减；Audiomaxxer 请改用复制并设全局 Gain 为 \(gain)（保留负号）。"
+        case .copied(let payload):
+            let gain = payload.preampDisplayText
+            if !payload.isWithinAudiomaxxerGainRange {
+                return "已复制（Preamp \(gain)）。低于 Audiomaxxer 全局 Gain 下限 -12.0 dB，请勿截断；请先减小提升再复制，或换自动读 Preamp 的接收器。"
+            }
+            if payload.normalizedPreampDB == 0 {
+                return "已复制。Audiomaxxer 点 ⋯ → Import 粘贴，再将全局 Gain（非单段）复位为 \(gain)。导入时已读 Preamp 的接收器不用再调。"
+            }
+            return "已复制。Audiomaxxer 点 ⋯ → Import 粘贴，再将全局 Gain（非单段）设为 \(gain)（保留负号）。导入时已读 Preamp 的接收器不用再调。"
+        case .cancelled:
+            return "已取消导出，未保存文件。"
+        case .failed(let message):
+            return "导出失败：\(message)"
         }
     }
 
+    var tint: Color {
+        switch self {
+        case .saved(_, let payload), .copied(let payload):
+            return payload.isWithinAudiomaxxerGainRange ? StudioTheme.accent : StudioTheme.amber
+        case .cancelled:
+            return StudioTheme.muted
+        case .failed:
+            return StudioTheme.amber
+        }
+    }
+}
+
+struct ExternalEQCard: View {
     let gains: [Float]
     let referenceSampleRate: Double?
     let canExport: Bool
     let onOpenTune: (() -> Void)?
 
-    @State private var snapshotDocument: ParametricEQDocument?
+    @State private var exportSnapshot: ParametricEQExportSnapshot?
     @State private var showingExporter = false
-    @State private var feedback: Feedback?
+    @State private var feedback: ExternalEQFeedback?
     @State private var showGuide = false
 
     init(gains: [Float],
@@ -2475,13 +2536,19 @@ struct ExternalEQCard: View {
         AcousticSummary.parametricEQPayload(gains: gains, referenceSampleRate: referenceSampleRate)
     }
 
+    private var parameterKey: ExternalEQParameterKey {
+        ExternalEQParameterKey(gains: gains, referenceSampleRate: referenceSampleRate)
+    }
+
     var body: some View {
         let current = payload
-        let posix = Locale(identifier: "en_US_POSIX")
         let telemetry: String = {
             guard let current else { return "未设置" }
-            return String(format: "Preamp %.1f dB · %d 段",
-                          locale: posix, current.preampDB, current.filterCount)
+            return "Preamp \(current.preampDisplayText) · \(current.filterCount) 段"
+        }()
+        let telemetryColor: Color = {
+            guard let current, current.isWithinAudiomaxxerGainRange else { return StudioTheme.amber }
+            return StudioTheme.accent
         }()
 
         VStack(alignment: .leading, spacing: 12) {
@@ -2489,14 +2556,24 @@ struct ExternalEQCard: View {
                 title: "导出 ParametricEQ.txt",
                 systemImage: "square.and.arrow.up",
                 telemetry: telemetry,
-                telemetryColor: current != nil ? StudioTheme.accent : StudioTheme.amber
+                telemetryColor: telemetryColor
             )
 
             if let current {
-                Text("导出完整 10 段校正的纯英文参数（含 \(current.filterCount) 个滤波器，Q 1.41 近似）。保存文件不等于自动生效，需在接收 App 导入并于播放时选择该输出。")
-                    .font(.caption)
-                    .foregroundStyle(StudioTheme.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                if current.isWithinAudiomaxxerGainRange {
+                    let gainHint = current.normalizedPreampDB == 0
+                        ? "复位为 \(current.preampDisplayText)"
+                        : "设为 \(current.preampDisplayText)（保留负号）"
+                    Text("10 段纯英文参数（\(current.filterCount) 段，Q 1.41）。通用接收器可保存文件；Audiomaxxer 请复制粘贴，并将全局 Gain \(gainHint)。")
+                        .font(.caption)
+                        .foregroundStyle(StudioTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("当前 Preamp \(current.preampDisplayText) 低于 Audiomaxxer 下限 -12.0 dB，请勿截断；请先减小提升，或换自动读 Preamp 的接收器。")
+                        .font(.caption)
+                        .foregroundStyle(StudioTheme.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 AdaptiveActionRow(spacing: 8) {
                     Button {
@@ -2505,7 +2582,7 @@ struct ExternalEQCard: View {
                                 gains: gains,
                                 referenceSampleRate: referenceSampleRate
                               ) else { return }
-                        snapshotDocument = ParametricEQDocument(text: frozen.text)
+                        exportSnapshot = ParametricEQExportSnapshot(payload: frozen)
                         showingExporter = true
                     } label: {
                         Label("保存 ParametricEQ.txt", systemImage: "doc.badge.arrow.up")
@@ -2520,7 +2597,7 @@ struct ExternalEQCard: View {
                                 referenceSampleRate: referenceSampleRate
                               ) else { return }
                         UIPasteboard.general.string = frozen.text
-                        feedback = .copied
+                        feedback = .copied(payload: frozen)
                     } label: {
                         Label("复制纯参数", systemImage: "doc.on.doc")
                     }
@@ -2553,39 +2630,56 @@ struct ExternalEQCard: View {
 
             if let feedback {
                 Text(feedback.text)
-                    .font(.caption2)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(feedback.tint)
                     .fixedSize(horizontal: false, vertical: true)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(StudioTheme.field, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(feedback.tint.opacity(0.45), lineWidth: 0.8)
+                            .allowsHitTesting(false)
+                    )
             }
 
-            DisclosureGroup("在第三方音乐 App 中使用（iOS 27 外部 EQ）", isExpanded: $showGuide) {
+            DisclosureGroup(isExpanded: $showGuide) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("1. 先连接蓝牙音箱，再导出本页的 ParametricEQ.txt。")
-                    Text("2. 在支持此格式的外部媒体输出 EQ 接收 App 中导入文件（iOS 27 可选如 Audiomaxxer 等，不同地区可用 App 可能不同）。")
-                    Text("3. 播放第三方音乐时，打开控制中心选择该接收 App 作为输出；仅保存或导入文件不会自动接管播放。")
-                    Text("4. 恢复原声时，在控制中心重新选回物理蓝牙音箱。部分视频播放或通话可能不走该输出路径。")
-                    Text("5. 回到本应用测量或复测前，请先退出外部 EQ 并选回物理音箱，避免二次校正。")
+                    Text("• 先选中真实蓝牙音箱作为输出，再保存或复制。")
+                    Text("• 通用文件导入：保存 ParametricEQ.txt 后导入接收 App；已自动读 Preamp 时勿重复衰减。")
+                    Text("• Audiomaxxer（菜单粘贴）：仅保留一层 EQ，点 ⋯ → Import 粘贴（忽略 Preamp）；再将全局 Gain（非单段 Gain）按原符号设为提示值（0.0 dB 也要复位）并保存设备配置。App Store 版需一次性购买，地区可用性可能不同。")
+                    Text("• 播放与复测：在控制中心选对应接收输出生效（部分视频或通话不走此路径）。恢复原声或复测前先切回物理蓝牙音箱，避免二次校正；实际效果以接收 App 版本为准。")
                 }
                 .font(.caption)
                 .foregroundStyle(StudioTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 4)
+                .padding(.top, 6)
+            } label: {
+                Text("在第三方音乐 App 中使用（iOS 27 外部 EQ）")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(StudioTheme.accent)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.caption.weight(.medium))
             .tint(StudioTheme.accent)
         }
         .padding(14)
         .studioGlassCard()
         .fileExporter(
             isPresented: $showingExporter,
-            document: snapshotDocument,
+            document: exportSnapshot?.document,
             contentTypes: [.plainText],
             defaultFilename: "ParametricEQ.txt"
         ) { result in
-            snapshotDocument = nil
+            let completedSnapshot = exportSnapshot
+            exportSnapshot = nil
             switch result {
             case .success(let url):
-                feedback = .saved(url.lastPathComponent)
+                if let completedSnapshot {
+                    feedback = .saved(fileName: url.lastPathComponent, payload: completedSnapshot.payload)
+                } else {
+                    feedback = .failed("导出状态已失效，请重新保存。")
+                }
             case .failure(let error):
                 let nsError = error as NSError
                 if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
@@ -2595,13 +2689,16 @@ struct ExternalEQCard: View {
                 }
             }
         } onCancellation: {
-            snapshotDocument = nil
+            exportSnapshot = nil
             feedback = .cancelled
+        }
+        .onChange(of: parameterKey) { _, _ in
+            feedback = nil
         }
         .onChange(of: canExport) { _, allowed in
             if !allowed {
                 showingExporter = false
-                snapshotDocument = nil
+                exportSnapshot = nil
             }
         }
     }
