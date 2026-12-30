@@ -1,8 +1,13 @@
 //  verify-transport.m  (AutoEQ)
 //  Offline macOS CLI integration test for Shared/LocalLink.m.
-//  Verifies authenticated loopback handshake, stereo channel & amplitude integrity,
-//  startup prebuffering, silence after disconnect, and credential deletion on stop.
-//  Does NOT access any real audio hardware or execute iOS device code.
+//  Verifies authenticated loopback handshake, rejection of unauthorized clients, stereo
+//  channel/amplitude/phase integrity, startup prebuffering, silence after disconnect, and
+//  credential deletion on stop. Does NOT access any real audio hardware or iOS device code.
+//
+//  Structure: the test body is a static function that reports failure by returning a distinct
+//  non-zero code (no goto, so no jump across ARC block lifetimes). main() owns the mkdtemp
+//  directory and unconditionally stops sender/receiver and removes the credential/tmp dir.
+//  C arrays are never captured by blocks; only pointers/objects/scalars are.
 
 #import <TargetConditionals.h>
 #if !TARGET_OS_OSX || !defined(AUTOEQ_LINK_TEST)
@@ -13,6 +18,7 @@
 #import "Shared/LocalLink.h"
 #import <arpa/inet.h>
 #import <errno.h>
+#import <limits.h>
 #import <math.h>
 #import <netinet/in.h>
 #import <stdio.h>
@@ -23,6 +29,8 @@
 #import <sys/time.h>
 #import <time.h>
 #import <unistd.h>
+
+#define BLOCK_FRAMES 512u
 
 static uint64_t MonoNs(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -45,27 +53,27 @@ static BOOL BufferIsExactSilence(const float *buf, uint32_t sampleCount) {
 }
 
 static void FillSentinel(float *buf, uint32_t sampleCount, float value) {
-    for (uint32_t i = 0; i < sampleCount; i++) {
-        buf[i] = value;
-    }
+    for (uint32_t i = 0; i < sampleCount; i++) buf[i] = value;
 }
 
-/// Deterministic non-musical stereo sequence:
-///   L: +0.25f baseline, +0.30f pulse when (frameIndex % 8 == 0)
-///   R: -0.50f baseline, -0.55f pulse when (frameIndex % 8 == 4)
+static float ExpectedL(uint32_t idx) { return ((idx % 8u) == 0u) ? 0.30f : 0.25f; }
+static float ExpectedR(uint32_t idx) { return ((idx % 8u) == 4u) ? -0.55f : -0.50f; }
+
+/// Deterministic non-musical stereo sequence (frame index -> L/R):
+///   L: +0.25 baseline, +0.30 pulse when idx%8==0;  R: -0.50 baseline, -0.55 pulse when idx%8==4.
 static void FillTestSequence(float *interleaved, uint32_t startFrame, uint32_t frames) {
     for (uint32_t i = 0; i < frames; i++) {
-        uint32_t idx = startFrame + i;
-        interleaved[(size_t)i * 2 + 0] = ((idx % 8u) == 0u) ? 0.30f : 0.25f;
-        interleaved[(size_t)i * 2 + 1] = ((idx % 8u) == 4u) ? -0.55f : -0.50f;
+        interleaved[(size_t)i * 2 + 0] = ExpectedL(startFrame + i);
+        interleaved[(size_t)i * 2 + 1] = ExpectedR(startFrame + i);
     }
 }
 
-static BOOL CheckUnauthorizedClientRejected(void) {
+/// Connects with a bogus credential. The receiver must close without sending its credential.
+static BOOL UnauthorizedClientRejected(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return NO;
 
-    struct timeval tv = { 1, 0 };
+    struct timeval tv = { 2, 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -74,17 +82,15 @@ static BOOL CheckUnauthorizedClientRejected(void) {
     addr.sin_len = sizeof(addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(MDP_LINK_PORT);
-    inet_pton(AF_INET, MDP_LINK_HOST, &addr.sin_addr);
-
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    if (inet_pton(AF_INET, MDP_LINK_HOST, &addr.sin_addr) != 1 ||
+        connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(fd);
         return NO;
     }
 
     uint8_t bogus[32];
     memset(bogus, 0xA5, sizeof(bogus));
-    ssize_t sent = send(fd, bogus, sizeof(bogus), 0);
-    if (sent != (ssize_t)sizeof(bogus)) {
+    if (send(fd, bogus, sizeof(bogus), 0) != (ssize_t)sizeof(bogus)) {
         close(fd);
         return NO;
     }
@@ -92,289 +98,265 @@ static BOOL CheckUnauthorizedClientRejected(void) {
     uint8_t reply[32];
     ssize_t got = recv(fd, reply, sizeof(reply), 0);
     close(fd);
-    // Receiver must close the socket without returning server credential bytes.
-    return (got <= 0);
+    return got <= 0;   // closed (0) or reset; never 32 bytes of server credential
 }
 
-#define FAIL(fmt, ...)                                                        \
+#define FAIL(code, fmt, ...)                                                  \
     do {                                                                      \
-        fprintf(stderr, "FAIL: " fmt "\n", ##__VA_ARGS__);                    \
-        exitCode = 1;                                                         \
-        goto cleanup;                                                         \
+        fprintf(stderr, "FAIL[%d]: " fmt "\n", (code), ##__VA_ARGS__);        \
+        return (code);                                                        \
     } while (0)
 
-int main(void) {
-    int exitCode = 0;
-    char tmpDirBuf[PATH_MAX];
-    char credPath[PATH_MAX];
-    BOOL tmpDirCreated = NO;
+/// Returns 0 on success, otherwise a distinct failure code. credPath is a caller-owned C string
+/// that outlives this call; it is only ever passed to blocks as a plain pointer value.
+static int RunTransportTest(const char *credPath) {
+    struct stat st;
+    MDPLinkReceiver *receiver = [MDPLinkReceiver shared];
+    MDPLinkSender *sender = [MDPLinkSender shared];
+    const char *credPathPtr = credPath;
 
-    @autoreleasepool {
-        NSString *baseTmp = NSTemporaryDirectory();
-        NSString *tpl = [baseTmp stringByAppendingPathComponent:@"autoeq-link-verify.XXXXXX"];
-        const char *tplCStr = tpl.fileSystemRepresentation;
-        if (!tplCStr || strlen(tplCStr) >= sizeof(tmpDirBuf)) {
-            fprintf(stderr, "FAIL: temporary directory template path too long\n");
-            return 1;
-        }
-        strlcpy(tmpDirBuf, tplCStr, sizeof(tmpDirBuf));
-        if (!mkdtemp(tmpDirBuf)) {
-            fprintf(stderr, "FAIL: mkdtemp failed errno=%d\n", errno);
-            return 1;
-        }
-        chmod(tmpDirBuf, 0700);
-        tmpDirCreated = YES;
+    if (lstat(credPathPtr, &st) == 0) {
+        FAIL(10, "credential file existed before receiver start");
+    }
 
-        if (setenv("AUTOEQ_LINK_TEST_DIR", tmpDirBuf, 1) != 0) {
-            FAIL("setenv AUTOEQ_LINK_TEST_DIR failed errno=%d", errno);
-        }
+    // 1. Receiver binds loopback first, then publishes a private 64-byte credential file.
+    if (![receiver start]) {
+        FAIL(11, "receiver failed to start on %s:%d", MDP_LINK_HOST, MDP_LINK_PORT);
+    }
+    if (!receiver.listening) {
+        FAIL(12, "receiver.listening is NO after start");
+    }
+    if (lstat(credPathPtr, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 64) {
+        FAIL(13, "credential file missing or wrong size after receiver start");
+    }
+    if ((st.st_mode & 0077) != 0) {
+        FAIL(14, "credential file permissions too open: %o", (unsigned)(st.st_mode & 0777));
+    }
 
-        int pathLen = snprintf(credPath, sizeof(credPath), "%s/%s", tmpDirBuf, MDP_LINK_CRED_FILE);
-        if (pathLen <= 0 || (size_t)pathLen >= sizeof(credPath)) {
-            FAIL("credential path overflow");
-        }
+    float outBuf[BLOCK_FRAMES * 2];
+    FillSentinel(outBuf, BLOCK_FRAMES * 2, 0.77f);
+    uint32_t preAuth = [receiver readInterleaved:outBuf frames:BLOCK_FRAMES];
+    if (preAuth != 0 || !BufferIsExactSilence(outBuf, BLOCK_FRAMES * 2)) {
+        FAIL(15, "expected silence before peer authentication (got %u frames)", preAuth);
+    }
 
-        struct stat st;
-        if (lstat(credPath, &st) == 0) {
-            FAIL("credential file unexpectedly existed before receiver start");
-        }
+    // 2. Permission isolation: wrong credential must be rejected and never authenticate.
+    if (!UnauthorizedClientRejected()) {
+        FAIL(20, "unauthorized client was not rejected by receiver handshake");
+    }
+    if (receiver.hasPeer) {
+        FAIL(21, "receiver.hasPeer became YES after rejected client");
+    }
 
-        MDPLinkReceiver *receiver = [MDPLinkReceiver shared];
-        MDPLinkSender *sender = [MDPLinkSender shared];
+    // 3. Real sender performs the mutual handshake (async on both sides).
+    [sender start];
+    BOOL authed = WaitUntil(4000, ^BOOL {
+        return sender.connected && receiver.hasPeer;
+    });
+    if (!authed) {
+        FAIL(30, "timeout waiting for authenticated handshake (sender=%d receiver=%d)",
+             (int)sender.connected, (int)receiver.hasPeer);
+    }
 
-        // 1. Start receiver and verify loopback listen + private 64-byte credential file.
-        if (![receiver start]) {
-            FAIL("receiver failed to start on %s:%d", MDP_LINK_HOST, MDP_LINK_PORT);
-        }
-        if (!receiver.listening) {
-            FAIL("receiver.listening is NO after start");
-        }
-        if (lstat(credPath, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 64) {
-            FAIL("credential file missing or wrong size after receiver start");
-        }
+    // 4. Startup prebuffer: audio below targetFrames must stay silent.
+    const uint32_t targetFrames = [MDPLinkReceiver targetFrames];
+    if (targetFrames < 1024 || targetFrames > 8192) {
+        FAIL(31, "unexpected targetFrames=%u", targetFrames);
+    }
 
-        // Unauthenticated state must output exact silence.
-        float outBuf[512 * 2];
-        FillSentinel(outBuf, 512 * 2, 0.77f);
-        uint32_t preAuthFrames = [receiver readInterleaved:outBuf frames:512];
-        if (preAuthFrames != 0 || !BufferIsExactSilence(outBuf, 512 * 2)) {
-            FAIL("expected silence before peer authentication (got %u frames)", preAuthFrames);
+    // Push in BLOCK_FRAMES batches. Total is target + 256, i.e. below the receiver's
+    // "maxLead" (target + one read block), so no leading frames are discarded and every
+    // sample read back can be compared against the known sequence from frame 0.
+    const uint32_t totalPushFrames = targetFrames + 256u;
+    float txChunk[BLOCK_FRAMES * 2];
+
+    FillTestSequence(txChunk, 0, BLOCK_FRAMES);
+    [sender pushInterleaved:txChunk frames:BLOCK_FRAMES channels:2];
+    BOOL gotFirst = WaitUntil(3000, ^BOOL {
+        return receiver.receivedFrames >= BLOCK_FRAMES;
+    });
+    if (!gotFirst) {
+        FAIL(32, "timeout waiting for first %u frames (received=%llu)",
+             BLOCK_FRAMES, (unsigned long long)receiver.receivedFrames);
+    }
+    FillSentinel(outBuf, BLOCK_FRAMES * 2, 0.91f);
+    uint32_t priming = [receiver readInterleaved:outBuf frames:256];
+    if (priming != 0 || !BufferIsExactSilence(outBuf, 256 * 2)) {
+        FAIL(33, "expected priming silence at %u buffered (< target %u), got %u frames",
+             receiver.bufferedFrames, targetFrames, priming);
+    }
+
+    for (uint32_t offset = BLOCK_FRAMES; offset < totalPushFrames; offset += BLOCK_FRAMES) {
+        uint32_t batch = totalPushFrames - offset;
+        if (batch > BLOCK_FRAMES) batch = BLOCK_FRAMES;
+        FillTestSequence(txChunk, offset, batch);
+        [sender pushInterleaved:txChunk frames:batch channels:2];
+    }
+
+    BOOL primed = WaitUntil(4000, ^BOOL {
+        return receiver.receivedFrames >= totalPushFrames && receiver.bufferedFrames >= targetFrames;
+    });
+    if (!primed) {
+        FAIL(34, "timeout waiting for prebuffer (received=%llu buffered=%u target=%u)",
+             (unsigned long long)receiver.receivedFrames, receiver.bufferedFrames, targetFrames);
+    }
+    if (receiver.receivedFrames != totalPushFrames) {
+        FAIL(35, "receivedFrames=%llu != pushed=%u (unexpected loss/duplication)",
+             (unsigned long long)receiver.receivedFrames, totalPushFrames);
+    }
+
+    // 5. Read targetFrames frames in blocks; compare every sample, phase, and amplitude.
+    const uint32_t readBlocks = targetFrames / BLOCK_FRAMES;
+    const uint32_t totalReadFrames = readBlocks * BLOCK_FRAMES;
+    if (readBlocks == 0 || totalReadFrames > totalPushFrames) {
+        FAIL(36, "bad read plan (blocks=%u)", readBlocks);
+    }
+    double sumL2 = 0.0, sumR2 = 0.0;
+    float maxAbsL = 0.0f, maxAbsR = 0.0f;
+    uint32_t lPulses = 0, rPulses = 0;
+
+    for (uint32_t b = 0; b < readBlocks; b++) {
+        FillSentinel(outBuf, BLOCK_FRAMES * 2, 0.0f);
+        uint32_t got = [receiver readInterleaved:outBuf frames:BLOCK_FRAMES];
+        if (got != BLOCK_FRAMES) {
+            FAIL(40, "block %u returned %u frames (expected %u)", b, got, BLOCK_FRAMES);
         }
-
-        // 2. Verify unauthorized client with invalid credential is rejected.
-        if (!CheckUnauthorizedClientRejected()) {
-            FAIL("unauthorized client was not rejected by receiver handshake");
-        }
-        if (receiver.hasPeer) {
-            FAIL("receiver.hasPeer became YES after rejected client");
-        }
-
-        // 3. Start sender and wait for mutual authenticated loopback handshake.
-        [sender start];
-        BOOL authed = WaitUntil(3000, ^BOOL {
-            return sender.connected && receiver.hasPeer;
-        });
-        if (!authed) {
-            FAIL("timeout waiting for authenticated loopback handshake (sender=%d receiver=%d)",
-                 (int)sender.connected, (int)receiver.hasPeer);
-        }
-
-        // 4. Verify startup prebuffering: below targetFrames must remain priming & silent.
-        uint32_t targetFrames = [MDPLinkReceiver targetFrames];
-        if (targetFrames < 1024) {
-            FAIL("unexpected targetFrames=%u", targetFrames);
-        }
-
-        const uint32_t initialFrames = 512;
-        float txChunk[512 * 2];
-        FillTestSequence(txChunk, 0, initialFrames);
-        [sender pushInterleaved:txChunk frames:initialFrames channels:2];
-
-        BOOL gotInitial = WaitUntil(2000, ^BOOL {
-            return receiver.receivedFrames >= initialFrames;
-        });
-        if (!gotInitial) {
-            FAIL("timeout waiting for initial %u frames (received=%llu)",
-                 initialFrames, (unsigned long long)receiver.receivedFrames);
-        }
-
-        FillSentinel(outBuf, 512 * 2, 0.91f);
-        uint32_t primingFrames = [receiver readInterleaved:outBuf frames:256];
-        if (primingFrames != 0 || !BufferIsExactSilence(outBuf, 256 * 2)) {
-            FAIL("expected priming silence while buffered (%u) < targetFrames (%u), got %u frames",
-                 receiver.bufferedFrames, targetFrames, primingFrames);
-        }
-
-        // 5. Push enough known stereo frames to exceed targetFrames (2048 + 512 = 2560).
-        const uint32_t totalPushFrames = targetFrames + 512;
-        for (uint32_t offset = initialFrames; offset < totalPushFrames; offset += 512) {
-            uint32_t batch = totalPushFrames - offset;
-            if (batch > 512) batch = 512;
-            FillTestSequence(txChunk, offset, batch);
-            [sender pushInterleaved:txChunk frames:batch channels:2];
-        }
-
-        BOOL primed = WaitUntil(3000, ^BOOL {
-            return receiver.receivedFrames >= totalPushFrames &&
-                   receiver.bufferedFrames >= targetFrames;
-        });
-        if (!primed) {
-            FAIL("timeout waiting for prebuffer threshold (received=%llu buffered=%u target=%u)",
-                 (unsigned long long)receiver.receivedFrames, receiver.bufferedFrames, targetFrames);
-        }
-
-        // 6. Read 2048 stereo frames (4 x 512) and validate channel pairing, pulses, and amplitude.
-        const uint32_t readBlocks = 4;
-        const uint32_t blockFrames = 512;
-        const uint32_t totalReadFrames = readBlocks * blockFrames;
-        uint32_t lPulseCount = 0;
-        uint32_t rPulseCount = 0;
-        int lPhase = -1;
-        double sumL2 = 0.0;
-        double sumR2 = 0.0;
-        float maxAbsL = 0.0f;
-        float maxAbsR = 0.0f;
-
-        for (uint32_t b = 0; b < readBlocks; b++) {
-            FillSentinel(outBuf, blockFrames * 2, 0.0f);
-            uint32_t got = [receiver readInterleaved:outBuf frames:blockFrames];
-            if (got != blockFrames) {
-                FAIL("block %u returned %u frames (expected %u)", b, got, blockFrames);
+        for (uint32_t i = 0; i < BLOCK_FRAMES; i++) {
+            uint32_t g = b * BLOCK_FRAMES + i;
+            float l = outBuf[(size_t)i * 2 + 0];
+            float r = outBuf[(size_t)i * 2 + 1];
+            if (!isfinite(l) || !isfinite(r)) {
+                FAIL(41, "non-finite sample at frame %u", g);
             }
-            for (uint32_t i = 0; i < blockFrames; i++) {
-                uint32_t globalFrame = b * blockFrames + i;
-                float l = outBuf[(size_t)i * 2 + 0];
-                float r = outBuf[(size_t)i * 2 + 1];
-                if (!isfinite(l) || !isfinite(r)) {
-                    FAIL("non-finite sample at frame %u (L=%f R=%f)", globalFrame, l, r);
-                }
-
-                BOOL isLPulse = (fabsf(l - 0.30f) < 1e-4f);
-                BOOL isLBase  = (fabsf(l - 0.25f) < 1e-4f);
-                BOOL isRPulse = (fabsf(r - (-0.55f)) < 1e-4f);
-                BOOL isRBase  = (fabsf(r - (-0.50f)) < 1e-4f);
-
-                if (!isLPulse && !isLBase) {
-                    FAIL("unexpected L amplitude at frame %u: %f", globalFrame, l);
-                }
-                if (!isRPulse && !isRBase) {
-                    FAIL("unexpected R amplitude at frame %u: %f", globalFrame, r);
-                }
-                if ((l - r) < 0.74f) {
-                    FAIL("stereo channel separation violated at frame %u (L=%f R=%f)", globalFrame, l, r);
-                }
-
-                if (isLPulse) {
-                    lPulseCount++;
-                    int phase = (int)(globalFrame % 8u);
-                    if (lPhase < 0) lPhase = phase;
-                    else if (phase != lPhase) {
-                        FAIL("L pulse phase drift at frame %u (got %d expected %d)", globalFrame, phase, lPhase);
-                    }
-                }
-                if (isRPulse) {
-                    rPulseCount++;
-                    if (lPhase >= 0) {
-                        int expectedRPhase = (lPhase + 4) % 8;
-                        int actualRPhase = (int)(globalFrame % 8u);
-                        if (actualRPhase != expectedRPhase) {
-                            FAIL("R pulse phase mismatch at frame %u (got %d expected %d)",
-                                 globalFrame, actualRPhase, expectedRPhase);
-                        }
-                    }
-                }
-
-                sumL2 += (double)l * (double)l;
-                sumR2 += (double)r * (double)r;
-                if (fabsf(l) > maxAbsL) maxAbsL = fabsf(l);
-                if (fabsf(r) > maxAbsR) maxAbsR = fabsf(r);
+            if (fabsf(l - ExpectedL(g)) > 1e-6f) {
+                FAIL(42, "L mismatch at frame %u: got %f expected %f", g, l, ExpectedL(g));
             }
-        }
-
-        uint32_t expectedPulses = totalReadFrames / 8u;
-        if (lPulseCount != expectedPulses || rPulseCount != expectedPulses) {
-            FAIL("pulse count mismatch (L=%u R=%u expected=%u)",
-                 lPulseCount, rPulseCount, expectedPulses);
-        }
-
-        double rmsL = sqrt(sumL2 / (double)totalReadFrames);
-        double rmsR = sqrt(sumR2 / (double)totalReadFrames);
-        double expRmsL = sqrt((7.0 * 0.25 * 0.25 + 1.0 * 0.30 * 0.30) / 8.0);
-        double expRmsR = sqrt((7.0 * 0.50 * 0.50 + 1.0 * 0.55 * 0.55) / 8.0);
-        if (fabs(rmsL - expRmsL) > 1e-3 || fabs(rmsR - expRmsR) > 1e-3) {
-            FAIL("RMS amplitude mismatch (L=%.5f exp=%.5f, R=%.5f exp=%.5f)",
-                 rmsL, expRmsL, rmsR, expRmsR);
-        }
-        if (fabsf(maxAbsL - 0.30f) > 1e-4f || fabsf(maxAbsR - 0.55f) > 1e-4f) {
-            FAIL("peak amplitude mismatch (L=%.5f R=%.5f)", maxAbsL, maxAbsR);
-        }
-        if (sender.sentFrames < totalPushFrames) {
-            FAIL("sender.sentFrames=%llu < pushed=%u",
-                 (unsigned long long)sender.sentFrames, totalPushFrames);
-        }
-
-        // 7. Disconnect sender and verify receiver immediately mutes and discards stale audio.
-        [sender stop];
-        BOOL disconnected = WaitUntil(2000, ^BOOL {
-            return !sender.connected && !receiver.hasPeer;
-        });
-        if (!disconnected) {
-            FAIL("timeout waiting for disconnect (sender=%d receiver=%d)",
-                 (int)sender.connected, (int)receiver.hasPeer);
-        }
-        if (receiver.bufferedFrames != 0) {
-            FAIL("bufferedFrames=%u non-zero after disconnect", receiver.bufferedFrames);
-        }
-
-        FillSentinel(outBuf, 512 * 2, 0.88f);
-        uint32_t postDiscFrames = [receiver readInterleaved:outBuf frames:512];
-        if (postDiscFrames != 0 || !BufferIsExactSilence(outBuf, 512 * 2)) {
-            FAIL("expected silence after sender disconnect (got %u frames)", postDiscFrames);
-        }
-
-        // Pushing while stopped must be ignored and keep receiver silent.
-        FillTestSequence(txChunk, 0, 512);
-        [sender pushInterleaved:txChunk frames:512 channels:2];
-        usleep(50000);
-        FillSentinel(outBuf, 512 * 2, 0.66f);
-        uint32_t afterDroppedPush = [receiver readInterleaved:outBuf frames:512];
-        if (receiver.hasPeer || afterDroppedPush != 0 || !BufferIsExactSilence(outBuf, 512 * 2)) {
-            FAIL("stopped sender unexpectedly delivered audio");
-        }
-
-        // 8. Stop receiver and verify immediate silence + temporary credential deletion.
-        if (lstat(credPath, &st) != 0) {
-            FAIL("credential file vanished before receiver stop");
-        }
-        [receiver stop];
-
-        FillSentinel(outBuf, 512 * 2, 0.55f);
-        uint32_t postStopFrames = [receiver readInterleaved:outBuf frames:512];
-        if (postStopFrames != 0 || !BufferIsExactSilence(outBuf, 512 * 2)) {
-            FAIL("expected immediate silence after receiver stop (got %u frames)", postStopFrames);
-        }
-
-        BOOL cleaned = WaitUntil(2000, ^BOOL {
-            struct stat checkSt;
-            return !receiver.listening && (lstat(credPath, &checkSt) != 0 && errno == ENOENT);
-        });
-        if (!cleaned) {
-            FAIL("receiver did not stop or delete temporary credential file");
-        }
-
-        printf("PASS: LocalLink offline transport verified (2ch stereo, prebuffer=%u, "
-               "frames=%u, rmsL=%.4f, rmsR=%.4f, disconnect-silence=ok, cred-cleanup=ok)\n",
-               targetFrames, totalReadFrames, rmsL, rmsR);
-
-    cleanup:
-        [sender stop];
-        [receiver stop];
-        (void)WaitUntil(500, ^BOOL { return !receiver.listening && !sender.connected; });
-        if (tmpDirCreated) {
-            unlink(credPath);
-            rmdir(tmpDirBuf);
+            if (fabsf(r - ExpectedR(g)) > 1e-6f) {
+                FAIL(43, "R mismatch at frame %u: got %f expected %f", g, r, ExpectedR(g));
+            }
+            if (l - r < 0.74f) {
+                FAIL(44, "stereo separation violated at frame %u (L=%f R=%f)", g, l, r);
+            }
+            if ((g % 8u) == 0u && fabsf(l - 0.30f) < 1e-6f) lPulses++;
+            if ((g % 8u) == 4u && fabsf(r + 0.55f) < 1e-6f) rPulses++;
+            sumL2 += (double)l * (double)l;
+            sumR2 += (double)r * (double)r;
+            if (fabsf(l) > maxAbsL) maxAbsL = fabsf(l);
+            if (fabsf(r) > maxAbsR) maxAbsR = fabsf(r);
         }
     }
 
-    return exitCode;
+    const uint32_t expectedPulses = totalReadFrames / 8u;
+    if (lPulses != expectedPulses || rPulses != expectedPulses) {
+        FAIL(45, "pulse count mismatch (L=%u R=%u expected=%u)", lPulses, rPulses, expectedPulses);
+    }
+    double rmsL = sqrt(sumL2 / (double)totalReadFrames);
+    double rmsR = sqrt(sumR2 / (double)totalReadFrames);
+    double expRmsL = sqrt((7.0 * 0.25 * 0.25 + 0.30 * 0.30) / 8.0);
+    double expRmsR = sqrt((7.0 * 0.50 * 0.50 + 0.55 * 0.55) / 8.0);
+    if (fabs(rmsL - expRmsL) > 1e-3 || fabs(rmsR - expRmsR) > 1e-3) {
+        FAIL(46, "RMS mismatch (L=%.5f exp=%.5f, R=%.5f exp=%.5f)", rmsL, expRmsL, rmsR, expRmsR);
+    }
+    if (fabsf(maxAbsL - 0.30f) > 1e-5f || fabsf(maxAbsR - 0.55f) > 1e-5f) {
+        FAIL(47, "peak mismatch (L=%.5f R=%.5f)", maxAbsL, maxAbsR);
+    }
+    if (sender.sentFrames < totalPushFrames) {
+        FAIL(48, "sender.sentFrames=%llu < pushed=%u",
+             (unsigned long long)sender.sentFrames, totalPushFrames);
+    }
+
+    // 6. Business disconnect: receiver must go silent and drop stale audio.
+    [sender stop];
+    BOOL disconnected = WaitUntil(3000, ^BOOL {
+        return !sender.connected && !receiver.hasPeer;
+    });
+    if (!disconnected) {
+        FAIL(50, "timeout waiting for disconnect (sender=%d receiver=%d)",
+             (int)sender.connected, (int)receiver.hasPeer);
+    }
+    if (receiver.bufferedFrames != 0) {
+        FAIL(51, "bufferedFrames=%u after disconnect", receiver.bufferedFrames);
+    }
+    FillSentinel(outBuf, BLOCK_FRAMES * 2, 0.88f);
+    uint32_t postDisc = [receiver readInterleaved:outBuf frames:BLOCK_FRAMES];
+    if (postDisc != 0 || !BufferIsExactSilence(outBuf, BLOCK_FRAMES * 2)) {
+        FAIL(52, "expected silence after disconnect (got %u frames)", postDisc);
+    }
+
+    FillTestSequence(txChunk, 0, BLOCK_FRAMES);
+    [sender pushInterleaved:txChunk frames:BLOCK_FRAMES channels:2];   // must be dropped
+    usleep(100000);
+    FillSentinel(outBuf, BLOCK_FRAMES * 2, 0.66f);
+    uint32_t afterDrop = [receiver readInterleaved:outBuf frames:BLOCK_FRAMES];
+    if (receiver.hasPeer || afterDrop != 0 || !BufferIsExactSilence(outBuf, BLOCK_FRAMES * 2)) {
+        FAIL(53, "stopped sender unexpectedly delivered audio");
+    }
+
+    // 7. Receiver stop: immediate silence, listener closed, credential file deleted.
+    if (lstat(credPathPtr, &st) != 0) {
+        FAIL(60, "credential file vanished before receiver stop");
+    }
+    [receiver stop];
+    FillSentinel(outBuf, BLOCK_FRAMES * 2, 0.55f);
+    uint32_t postStop = [receiver readInterleaved:outBuf frames:BLOCK_FRAMES];
+    if (postStop != 0 || !BufferIsExactSilence(outBuf, BLOCK_FRAMES * 2)) {
+        FAIL(61, "expected immediate silence after receiver stop (got %u frames)", postStop);
+    }
+    BOOL cleaned = WaitUntil(3000, ^BOOL {
+        struct stat s2;
+        return !receiver.listening && lstat(credPathPtr, &s2) != 0 && errno == ENOENT;
+    });
+    if (!cleaned) {
+        FAIL(62, "receiver did not stop or delete the temporary credential file");
+    }
+
+    printf("PASS: LocalLink offline transport verified (2ch, prebuffer=%u, frames=%u, "
+           "rmsL=%.4f, rmsR=%.4f, unauthorized-rejected=ok, disconnect-silence=ok, cred-cleanup=ok)\n",
+           targetFrames, totalReadFrames, rmsL, rmsR);
+    return 0;
+}
+
+int main(void) {
+    int code = 0;
+    @autoreleasepool {
+        char tmpDir[PATH_MAX];
+        char credPath[PATH_MAX];
+        tmpDir[0] = '\0';
+        credPath[0] = '\0';
+
+        NSString *tpl = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:@"autoeq-link-verify.XXXXXX"];
+        const char *tplC = tpl.fileSystemRepresentation;
+        if (!tplC || strlen(tplC) >= sizeof(tmpDir)) {
+            fprintf(stderr, "FAIL[1]: temporary directory template invalid\n");
+            return 1;
+        }
+        strlcpy(tmpDir, tplC, sizeof(tmpDir));
+        if (!mkdtemp(tmpDir)) {
+            fprintf(stderr, "FAIL[2]: mkdtemp failed errno=%d\n", errno);
+            return 2;
+        }
+        chmod(tmpDir, 0700);
+
+        int n = snprintf(credPath, sizeof(credPath), "%s/%s", tmpDir, MDP_LINK_CRED_FILE);
+        if (n <= 0 || (size_t)n >= sizeof(credPath)) {
+            fprintf(stderr, "FAIL[3]: credential path overflow\n");
+            code = 3;
+        } else if (setenv("AUTOEQ_LINK_TEST_DIR", tmpDir, 1) != 0) {
+            fprintf(stderr, "FAIL[4]: setenv failed errno=%d\n", errno);
+            code = 4;
+        } else {
+            code = RunTransportTest(credPath);
+        }
+
+        // Unconditional cleanup of everything created above.
+        MDPLinkSender *sender = [MDPLinkSender shared];
+        MDPLinkReceiver *receiver = [MDPLinkReceiver shared];
+        [sender stop];
+        [receiver stop];
+        (void)WaitUntil(1000, ^BOOL { return !receiver.listening && !sender.connected; });
+        unlink(credPath);
+        rmdir(tmpDir);
+    }
+    return code;
 }
