@@ -76,8 +76,13 @@ struct MeasurementHistoryLoadSession: Equatable, Sendable {
 
     @MainActor
     @discardableResult
-    mutating func confirmLoad(player: LocalPlayer, isMeasurementBusy: Bool) -> Bool {
+    mutating func confirmLoad(
+        requestID: UUID? = nil,
+        player: LocalPlayer,
+        isMeasurementBusy: Bool
+    ) -> Bool {
         guard let req = pending else { return false }
+        if let requestID, req.id != requestID { return false }
         pending = nil
         guard !isMeasurementBusy, !player.isBlindSessionActive else {
             notice = "测量或盲听进行中，未载入十段参数。"
@@ -105,9 +110,9 @@ struct MeasurementHistoryLoadSession: Equatable, Sendable {
     static func alertMessage(for req: PendingLoad) -> String {
         let preamp = ParametricEQImport.formatPreampDB(req.localPreampDB)
         let clearNote = req.hasExistingMeasurement
-            ? "确认后将清空本次测量与复测数据"
-            : "确认后将替换当前十段参数并清空本次测量与复测"
-        return "将仅载入「\(req.recordDisplayName)」的十段 EQ 到当前实时输出「\(req.expectedOutputName)」（本机重算前级 \(preamp)）。\n\(clearNote)，不会把历史档案恢复为有效实测，也不会创建持久预设或自动播放。更换音箱或摆位请重新测量。"
+            ? "将清空本次测量与复测，不恢复历史为实测"
+            : "将替换当前十段参数并清空本次测量与复测"
+        return "仅载入「\(req.recordDisplayName)」的十段参数到「\(req.expectedOutputName)」（本机前级 \(preamp)）。\(clearNote)，不创建预设或自动播放。更换音箱或摆位请重新测量。"
     }
 }
 
@@ -116,6 +121,7 @@ struct MeasurementHistoryView: View {
         let takes: [SpeakerTake]
         let targetProfile: TargetProfile
         let gains: [Float]
+        let repeatMeasurement: SpeakerTake?
         let verification: Verification?
         let spatial: SpeakerProbe.SpatialReport?
     }
@@ -131,7 +137,6 @@ struct MeasurementHistoryView: View {
     @State private var lastSavedRecordID: UUID?
     @State private var lastSavedFingerprint: SessionFingerprint?
     @State private var deletingRecord: MeasurementRecord?
-    @State private var isStoreReadOnly = false
 
     init(
         player: LocalPlayer,
@@ -161,9 +166,7 @@ struct MeasurementHistoryView: View {
 
     private var isLocked: Bool { isMeasurementBusy || player.isBlindSessionActive }
     private var isFullCapacity: Bool { store.records.count >= MeasurementHistoryStore.maxCount }
-    private var isReadOnlyFailure: Bool {
-        isStoreReadOnly || (store.records.isEmpty && store.errorMessage?.contains("已保留原文件") == true)
-    }
+    private var isReadOnlyFailure: Bool { store.isReadOnly }
 
     private var currentFingerprint: SessionFingerprint? {
         guard player.hasMeasuredAutoTuneData else { return nil }
@@ -171,6 +174,7 @@ struct MeasurementHistoryView: View {
             takes: player.takes,
             targetProfile: player.targetProfile,
             gains: player.gains,
+            repeatMeasurement: player.repeatMeasurement,
             verification: player.verification,
             spatial: player.spatial
         )
@@ -213,7 +217,7 @@ struct MeasurementHistoryView: View {
             }
             Button("取消", role: .cancel) {}
         } message: { record in
-            Text("删除后无法恢复「\(record.displayName)」（\(record.pointCount) 点\(record.verificationPoint != nil ? " · 含复测" : "")）。本机预设不受影响。")
+            Text("删除后无法恢复「\(record.displayName)」（\(MeasurementHistoryFormat.tags(pointCount: record.pointCount, hasRepeat: record.repeatPoint != nil, hasVerification: record.verificationPoint != nil))）。本机预设不受影响。")
         }
     }
 
@@ -237,7 +241,7 @@ struct MeasurementHistoryView: View {
                     Text("当前无待保存测量")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
-                    Text("完成主听音位测量后可在此显式保存档案；离线或无输出设备时仍可浏览、导出与删除旧档。")
+                    Text("完成主听位测量后可在此保存；离线仍可浏览、导出或删除旧档。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -248,29 +252,32 @@ struct MeasurementHistoryView: View {
             Text("本次测量")
         } footer: {
             if player.hasMeasuredAutoTuneData {
-                Text("仅存本机只读档案（测点、曲线、十段方案与可选复测），不保存设备名称、设备 ID 或录音，不自动保存。")
+                Text("仅存本机只读档案（测点、十段方案与可选对照/复测），不保存设备信息或录音。")
             }
         }
         .listRowBackground(Color.white.opacity(0.06))
     }
 
     private var currentMeasurementSummary: some View {
-        let pointText = "\(player.takes.count) 点测量"
-        let verifyText = player.verification != nil ? "含主听位复测" : "无复测"
+        let summaryText = MeasurementHistoryFormat.tags(
+            pointCount: player.takes.count,
+            hasRepeat: player.repeatMeasurement != nil,
+            hasVerification: player.verification != nil
+        )
         let statusText = isCurrentSessionSaved ? "已保存" : "未保存"
         let statusColor = isCurrentSessionSaved ? StudioTheme.accent : StudioTheme.amber
 
         return VStack(alignment: .leading, spacing: 4) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    Text("\(pointText) · \(verifyText)")
+                    Text(summaryText)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                     Spacer(minLength: 6)
                     statusBadge(statusText, color: statusColor)
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(pointText) · \(verifyText)")
+                    Text(summaryText)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -390,7 +397,7 @@ struct MeasurementHistoryView: View {
         } header: {
             Text("历史档案 · \(store.records.count) / \(MeasurementHistoryStore.maxCount)")
         } footer: {
-            Text("按保存时间倒序排列。仅浏览历史不改动当前播放器；左滑可删除（需二次确认），进入详情可匿名导出或显式载入十段参数。")
+            Text("按保存时间倒序排列；浏览不改动播放器，左滑可删除。")
         }
         .listRowBackground(Color.white.opacity(0.06))
     }
@@ -436,7 +443,12 @@ struct MeasurementHistoryView: View {
                 recordName = ""
                 lastSavedRecordID = record.id
                 lastSavedFingerprint = fingerprint
-                savedBanner = "已保存「\(record.displayName)」（\(record.pointCount) 点\(record.verificationPoint != nil ? " · 含复测" : "")）。"
+                let summary = MeasurementHistoryFormat.tags(
+                    pointCount: record.pointCount,
+                    hasRepeat: record.repeatPoint != nil,
+                    hasVerification: record.verificationPoint != nil
+                )
+                savedBanner = "已保存「\(record.displayName)」（\(summary)）。"
             } else {
                 actionError = store.errorMessage ?? "保存测量历史失败。"
             }
@@ -449,7 +461,6 @@ struct MeasurementHistoryView: View {
         savedBanner = nil
         actionError = nil
         let ok = store.load()
-        isStoreReadOnly = !ok
         if ok {
             savedBanner = store.records.isEmpty
                 ? "已重新加载，当前暂无历史记录。"
@@ -476,30 +487,20 @@ private struct MeasurementHistoryRow: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
-        let hasVerification = record.verificationPoint != nil
-        let verifyLabel = hasVerification ? "含复测" : "无复测"
-        let verifyColor = hasVerification ? StudioTheme.sky : StudioTheme.muted
+        let tags = MeasurementHistoryFormat.tags(
+            pointCount: record.pointCount,
+            hasRepeat: record.repeatPoint != nil,
+            hasVerification: record.verificationPoint != nil
+        )
 
         VStack(alignment: .leading, spacing: 4) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
-                    Text(record.displayName)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
-                    Spacer(minLength: 4)
-                    badge(verifyLabel, color: verifyColor)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(record.displayName)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    badge(verifyLabel, color: verifyColor)
-                }
-            }
+            Text(record.displayName)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .fixedSize(horizontal: false, vertical: true)
 
-            Text("\(record.pointCount) 点 · \(record.targetProfile.slope.shortLabel) · \(MeasurementHistoryFormat.sampleRate(record.sampleRate))")
+            Text("\(tags) · \(record.targetProfile.slope.shortLabel) · \(MeasurementHistoryFormat.sampleRate(record.sampleRate))")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -512,16 +513,6 @@ private struct MeasurementHistoryRow: View {
         }
         .padding(.vertical, 3)
         .frame(minHeight: 44, alignment: .leading)
-    }
-
-    private func badge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.14), in: Capsule())
-            .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -537,6 +528,7 @@ private struct MeasurementHistoryDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var loadSession = MeasurementHistoryLoadSession()
+    @State private var isLoadAlertPresented = false
     @State private var confirmDelete = false
     @State private var deleteError: String?
 
@@ -563,6 +555,7 @@ private struct MeasurementHistoryDetailView: View {
                         profile: record.targetProfile,
                         currentGains: record.gains,
                         residualProposal: nil,
+                        repeatability: record.repeatability,
                         onApplyRefinement: nil
                     )
 
@@ -589,31 +582,40 @@ private struct MeasurementHistoryDetailView: View {
                 currentOutputID: nextID,
                 currentOutputName: player.output?.name
             )
+            if loadSession.pending == nil {
+                isLoadAlertPresented = false
+            }
         }
         .onChange(of: isLocked) { _, locked in
             loadSession.invalidateIfLocked(locked)
+            if loadSession.pending == nil {
+                isLoadAlertPresented = false
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background {
+                isLoadAlertPresented = false
                 loadSession.cancel(clearNotice: false)
             }
         }
         .onDisappear {
+            isLoadAlertPresented = false
             loadSession.cancel(clearNotice: false)
         }
         .alert(
             loadSession.pending.map(MeasurementHistoryLoadSession.alertTitle(for:)) ?? "确认载入十段参数？",
-            isPresented: Binding(
-                get: { loadSession.pending != nil },
-                set: { if !$0 { loadSession.cancel(clearNotice: false) } }
-            ),
+            isPresented: $isLoadAlertPresented,
             presenting: loadSession.pending
-        ) { _ in
+        ) { req in
             Button("取消", role: .cancel) {
                 loadSession.cancel(clearNotice: false)
             }
             Button("确认载入十段参数", role: .destructive) {
-                if loadSession.confirmLoad(player: player, isMeasurementBusy: isMeasurementBusy) {
+                if loadSession.confirmLoad(
+                    requestID: req.id,
+                    player: player,
+                    isMeasurementBusy: isMeasurementBusy
+                ) {
                     onLoadedParameters()
                 }
             }
@@ -650,23 +652,17 @@ private struct MeasurementHistoryDetailView: View {
     }
 
     private var archiveOverviewCard: some View {
-        let verifyLabel = record.verificationPoint != nil ? "含主听位复测" : "无复测"
         let positionList = record.points.map(\.position.title).joined(separator: "、")
+        let extras = [
+            record.repeatPoint != nil ? "原声再测" : nil,
+            record.verificationPoint != nil ? "带 EQ 复测" : nil,
+        ].compactMap { $0 }
+        let scopeValue = extras.isEmpty ? positionList : "\(positionList) · \(extras.joined(separator: "、"))"
         let volumeText = "\(Int((record.systemVolume * 100).rounded()))%"
         let targetText = "\(record.targetProfile.slope.shortLabel) · 低架 \(record.targetProfile.bassShelf.shortLabel) · \(record.targetProfile.strength.shortLabel)"
 
         return VStack(alignment: .leading, spacing: 10) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    readOnlyBadge
-                    Spacer(minLength: 4)
-                    telemetryTag("\(record.pointCount) 点 · \(verifyLabel)")
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    readOnlyBadge
-                    telemetryTag("\(record.pointCount) 点 · \(verifyLabel)")
-                }
-            }
+            readOnlyBadge
 
             Text(record.displayName)
                 .font(.headline)
@@ -675,21 +671,22 @@ private struct MeasurementHistoryDetailView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 detailMetaRow(label: "保存日期", value: record.savedAt.formatted(date: .abbreviated, time: .shortened))
-                detailMetaRow(label: "采样率与音量", value: "\(MeasurementHistoryFormat.sampleRate(record.sampleRate)) · 音量 \(volumeText)")
+                detailMetaRow(label: "测量条件", value: "\(MeasurementHistoryFormat.sampleRate(record.sampleRate)) · 音量 \(volumeText) · 前级 \(ParametricEQImport.formatPreampDB(record.preampDB))")
                 detailMetaRow(label: "目标曲线", value: targetText)
-                detailMetaRow(label: "记录测点", value: positionList)
-                detailMetaRow(label: "档案前级", value: ParametricEQImport.formatPreampDB(record.preampDB))
+                detailMetaRow(label: "档案内容", value: scopeValue)
             }
 
             Divider().overlay(StudioTheme.divider)
 
             Button {
                 deleteError = nil
-                _ = loadSession.prepareLoad(
+                if loadSession.prepareLoad(
                     record: record,
                     player: player,
                     isMeasurementBusy: isMeasurementBusy
-                )
+                ) != nil {
+                    isLoadAlertPresented = true
+                }
             } label: {
                 Label("载入十段参数", systemImage: "slider.horizontal.3")
             }
@@ -713,7 +710,7 @@ private struct MeasurementHistoryDetailView: View {
     }
 
     private var readOnlyBadge: some View {
-        Label("历史记录 · 只读", systemImage: "clock.arrow.circlepath")
+        Label("历史档案 · 只读", systemImage: "clock.arrow.circlepath")
             .font(.caption.weight(.semibold))
             .foregroundStyle(StudioTheme.accent)
             .padding(.horizontal, 10)
@@ -727,16 +724,6 @@ private struct MeasurementHistoryDetailView: View {
             .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func telemetryTag(_ text: String) -> some View {
-        Text(text)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(record.verificationPoint != nil ? StudioTheme.sky : StudioTheme.muted)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(StudioTheme.field, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .fixedSize(horizontal: true, vertical: false)
-    }
-
     @ViewBuilder
     private var loadStatusCaption: some View {
         if isLocked {
@@ -745,12 +732,12 @@ private struct MeasurementHistoryDetailView: View {
                 .foregroundStyle(StudioTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
         } else if let output = player.output {
-            Text("仅载入十段 EQ 到「\(output.name)」（本机重算前级），将清空本次测量与复测，不恢复为实测、不自动播放。")
+            Text("仅载入十段参数到「\(output.name)」，将清空本次测量且不恢复为实测。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            Text("当前未连接音频输出，仅可离线浏览与匿名导出；连接输出后再载入十段参数。")
+            Text("未连接音频输出；可离线浏览或导出，连接后再载入参数。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
@@ -798,9 +785,17 @@ private struct MeasurementHistoryDetailView: View {
                     sharedCount: nil
                 )
             }
+            if let repPoint = record.repeatPoint {
+                MeasurementPointSummaryBlock(
+                    title: "主听位原声再测",
+                    relativeDB: repPoint.relativeDB,
+                    trusted: repPoint.trusted,
+                    sharedCount: record.repeatability?.included.count
+                )
+            }
             if let verPoint = record.verificationPoint {
                 MeasurementPointSummaryBlock(
-                    title: "主听位复测",
+                    title: "主听位带 EQ 复测",
                     relativeDB: verPoint.relativeDB,
                     trusted: verPoint.trusted,
                     sharedCount: record.verification?.included.count
@@ -872,7 +867,7 @@ private struct MeasurementPointSummaryBlock: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            DisclosureGroup("查看\(title)十段明细") {
+            DisclosureGroup("十段明细") {
                 LazyVGrid(columns: columns, spacing: 6) {
                     ForEach(0..<count, id: \.self) { index in
                         bandCell(index: index)
@@ -923,6 +918,13 @@ private struct MeasurementPointSummaryBlock: View {
 }
 
 private enum MeasurementHistoryFormat {
+    static func tags(pointCount: Int, hasRepeat: Bool, hasVerification: Bool) -> String {
+        var parts = ["\(pointCount) 点"]
+        if hasRepeat { parts.append("含原声再测") }
+        if hasVerification { parts.append("含复测") }
+        return parts.joined(separator: " · ")
+    }
+
     static func sampleRate(_ rate: Int) -> String {
         String(format: "%.1f kHz", Double(rate) / 1000.0)
     }

@@ -517,6 +517,7 @@ private struct PreviewHistoryView: View {
     private static let sampleRecord: MeasurementRecord = {
         let profile = TargetProfile(slope: .standard, bassShelf: .mild, strength: .standard)
         let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let poorRepeat = [true, false, false, false, false, false, false, false, false, false]
         let poorLeft = [true, false, false, false, false, false, false, false, false, true]
         let poorRight = [Bool](repeating: false, count: 10)
         let poorVerify = [true, false, false, false, false, false, false, false, false, false]
@@ -525,6 +526,16 @@ private struct PreviewHistoryView: View {
             report: SpeakerProbe.makeReport(
                 measured: [-35, -34, -26, -27, -30, -30, -30.5, -33, -35, -38],
                 poor: poorMain,
+                profile: profile,
+                sampleRate: 48_000
+            ),
+            systemVolume: 0.5,
+            rate: 48_000
+        )
+        let repeatMain = SpeakerTake(
+            report: SpeakerProbe.makeReport(
+                measured: [-35, -34.2, -25.8, -27.2, -29.9, -30.1, -30.4, -33.2, -34.8, -38],
+                poor: poorRepeat,
                 profile: profile,
                 sampleRate: 48_000
             ),
@@ -563,7 +574,12 @@ private struct PreviewHistoryView: View {
         )
 
         guard let spatial = SpeakerProbe.combine(takes: [main, left, right], profile: profile),
-              let verification = Verification(reference: main, measured: after, targetDB: spatial.report.targetDB) else {
+              let verification = Verification(
+                reference: main,
+                measured: after,
+                targetDB: spatial.report.targetDB,
+                repeated: repeatMain
+              ) else {
             preconditionFailure("Synthetic history sample must combine and verify cleanly")
         }
         do {
@@ -574,7 +590,8 @@ private struct PreviewHistoryView: View {
                 targetProfile: profile,
                 gains: spatial.report.gains,
                 verification: verification,
-                name: "合成样例 · 3 点复测",
+                repeatMeasurement: repeatMain,
+                name: "合成样例 · 3 点对照复测",
                 savedAt: Date(timeIntervalSince1970: 1_760_100_000)
             )
         } catch {

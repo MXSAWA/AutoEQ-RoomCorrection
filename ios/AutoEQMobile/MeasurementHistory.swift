@@ -1,5 +1,8 @@
 import Combine
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#endif
 
 enum MeasurementHistoryError: LocalizedError, Equatable, Sendable {
     case blindSessionActive
@@ -51,6 +54,11 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         let trusted: [Bool]
     }
 
+    struct RepeatPoint: Codable, Equatable, Sendable {
+        let relativeDB: [Double]
+        let trusted: [Bool]
+    }
+
     static let bandCount = SpeakerProbe.bands.count
     static let maxNameLength = 40
     static let maxPointCount = 3
@@ -81,6 +89,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
     let gains: [Float]
     let predictedRelativeDB: [Double]
     let preampDB: Float
+    let repeatPoint: RepeatPoint?
     let verificationPoint: VerificationPoint?
 
     private enum CodingKeys: String, CodingKey {
@@ -100,6 +109,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         case gains
         case predictedRelativeDB
         case preampDB
+        case repeatPoint
         case verificationPoint
     }
 
@@ -120,6 +130,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         gains: [Float],
         predictedRelativeDB: [Double],
         preampDB: Float,
+        repeatPoint: RepeatPoint?,
         verificationPoint: VerificationPoint?
     ) {
         self.id = id
@@ -138,6 +149,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         self.gains = gains
         self.predictedRelativeDB = predictedRelativeDB
         self.preampDB = preampDB
+        self.repeatPoint = repeatPoint
         self.verificationPoint = verificationPoint
     }
 
@@ -159,6 +171,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         gains = try c.decode([Float].self, forKey: .gains)
         predictedRelativeDB = try c.decode([Double].self, forKey: .predictedRelativeDB)
         preampDB = try c.decode(Float.self, forKey: .preampDB)
+        repeatPoint = try c.decodeIfPresent(RepeatPoint.self, forKey: .repeatPoint)
         verificationPoint = try c.decodeIfPresent(VerificationPoint.self, forKey: .verificationPoint)
         try validate()
     }
@@ -211,9 +224,8 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         )
     }
 
-    /// 按原始主听位（points[0]）与保存的复测曲线重建共同可信频段复测指标。
-    var verification: Verification? {
-        guard let main = points.first, let verified = verificationPoint else { return nil }
+    private var mainTake: SpeakerTake? {
+        guard let main = points.first else { return nil }
         let zeroGains = Array(repeating: Float(0), count: Self.bandCount)
         let refReport = SpeakerProbe.Report(
             relativeDB: main.relativeDB,
@@ -221,15 +233,44 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
             trusted: main.trusted,
             gains: zeroGains
         )
+        return SpeakerTake(report: refReport, systemVolume: systemVolume, rate: sampleRate)
+    }
+
+    private var repeatedTake: SpeakerTake? {
+        guard let rep = repeatPoint else { return nil }
+        let zeroGains = Array(repeating: Float(0), count: Self.bandCount)
+        let repReport = SpeakerProbe.Report(
+            relativeDB: rep.relativeDB,
+            targetDB: targetDB,
+            trusted: rep.trusted,
+            gains: zeroGains
+        )
+        return SpeakerTake(report: repReport, systemVolume: systemVolume, rate: sampleRate)
+    }
+
+    /// 按原始主听位（points[0]）与保存的原声再测重建同位重复波动，不依赖当前播放器。
+    var repeatability: SpeakerTake.Repeatability? {
+        guard let main = mainTake, let repeated = repeatedTake else { return nil }
+        return SpeakerTake.Repeatability(reference: main, repeated: repeated)
+    }
+
+    /// 按原始主听位（points[0]）、保存的复测曲线与可选原声再测重建共同可信频段复测指标。
+    var verification: Verification? {
+        guard let main = mainTake, let verified = verificationPoint else { return nil }
+        let zeroGains = Array(repeating: Float(0), count: Self.bandCount)
         let measReport = SpeakerProbe.Report(
             relativeDB: verified.relativeDB,
             targetDB: targetDB,
             trusted: verified.trusted,
             gains: zeroGains
         )
-        let refTake = SpeakerTake(report: refReport, systemVolume: systemVolume, rate: sampleRate)
         let measTake = SpeakerTake(report: measReport, systemVolume: systemVolume, rate: sampleRate)
-        return Verification(reference: refTake, measured: measTake, targetDB: targetDB)
+        return Verification(
+            reference: main,
+            measured: measTake,
+            targetDB: targetDB,
+            repeated: repeatedTake
+        )
     }
 
     var acousticSummary: AcousticSummary {
@@ -237,7 +278,8 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
             report: report,
             verification: verification,
             predictedDB: predictedRelativeDB,
-            spatial: spatialReport
+            spatial: spatialReport,
+            repeatability: repeatability
         )
     }
 
@@ -276,6 +318,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
             targetProfile: player.targetProfile,
             gains: player.gains,
             verification: player.verification,
+            repeatMeasurement: player.repeatMeasurement,
             name: name,
             savedAt: savedAt,
             id: id
@@ -290,6 +333,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         targetProfile: TargetProfile,
         gains: [Float],
         verification: Verification?,
+        repeatMeasurement: SpeakerTake? = nil,
         name: String? = nil,
         savedAt: Date = Date(),
         id: UUID = UUID()
@@ -353,6 +397,28 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         let cleanGains = gains.map { $0 == 0 ? 0 : $0 }
         let cleanSuggestedGains = activeReport.gains.map { $0 == 0 ? 0 : $0 }
 
+        var repPoint: RepeatPoint?
+        if let repeatMeasurement {
+            try validateTake(repeatMeasurement)
+            guard repeatMeasurement.rate == mainTake.rate else {
+                throw MeasurementHistoryError.invalidMeasurement("原声再测采样率与主听位不一致。")
+            }
+            guard abs(repeatMeasurement.systemVolume - mainTake.systemVolume) < volumeTolerance else {
+                throw MeasurementHistoryError.invalidMeasurement("原声再测系统音量与主听位差异过大。")
+            }
+            let sharedRepeat = (0..<bandCount).filter {
+                mainTake.report.trusted[$0] && repeatMeasurement.report.trusted[$0]
+            }
+            guard sharedRepeat.count >= minSharedVerificationBands,
+                  SpeakerTake.Repeatability(reference: mainTake, repeated: repeatMeasurement) != nil else {
+                throw MeasurementHistoryError.invalidMeasurement("原声再测与主听位共同可信频段不足 6 段或波动指标无效。")
+            }
+            repPoint = RepeatPoint(
+                relativeDB: repeatMeasurement.report.relativeDB,
+                trusted: repeatMeasurement.report.trusted
+            )
+        }
+
         var verPoint: VerificationPoint?
         if let verification {
             try validateTake(verification.reference)
@@ -383,6 +449,22 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
                   verification.beforeRMS.isFinite,
                   verification.afterRMS.isFinite else {
                 throw MeasurementHistoryError.invalidMeasurement("复测共同可信频段或误差指标无效。")
+            }
+            if let verRep = verification.repeatability {
+                guard let repeatMeasurement else {
+                    throw MeasurementHistoryError.invalidMeasurement("复测包含原声对照，但缺少主听位原声再测数据。")
+                }
+                try validateTake(verRep.repeated)
+                guard verRep.repeated.rate == mainTake.rate,
+                      abs(verRep.repeated.systemVolume - mainTake.systemVolume) < volumeTolerance,
+                      verRep.repeated.report.relativeDB == repeatMeasurement.report.relativeDB,
+                      verRep.repeated.report.trusted == repeatMeasurement.report.trusted else {
+                    throw MeasurementHistoryError.invalidMeasurement("复测原声对照与主听位原声再测不一致。")
+                }
+                let expectedTriple = expectedIncluded.filter { repeatMeasurement.report.trusted[$0] }
+                guard verRep.included == expectedTriple else {
+                    throw MeasurementHistoryError.invalidMeasurement("复测三者共同可信频段不一致。")
+                }
             }
             verPoint = VerificationPoint(
                 relativeDB: verification.measured.report.relativeDB,
@@ -422,6 +504,7 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
             gains: cleanGains,
             predictedRelativeDB: fullPredicted,
             preampDB: fullPreamp,
+            repeatPoint: repPoint,
             verificationPoint: verPoint
         )
         try record.validate()
@@ -477,6 +560,20 @@ struct MeasurementRecord: Codable, Identifiable, Equatable, Sendable {
         try Self.validateDoubleArray(predictedRelativeDB, range: Self.predictedDBRange, label: "预估频响")
         guard preampDB.isFinite && Self.preampRange.contains(preampDB) else {
             throw MeasurementHistoryError.invalidMeasurement("前级衰减数值无效。")
+        }
+        if let rep = repeatPoint {
+            try Self.validateDoubleArray(rep.relativeDB, range: Self.relativeDBRange, label: "原声再测频响")
+            guard rep.trusted.count == Self.bandCount else {
+                throw MeasurementHistoryError.invalidMeasurement("原声再测可信掩码长度无效。")
+            }
+            let mainTrusted = points[0].trusted
+            let sharedCount = (0..<Self.bandCount).filter { mainTrusted[$0] && rep.trusted[$0] }.count
+            guard sharedCount >= Self.minSharedVerificationBands else {
+                throw MeasurementHistoryError.invalidMeasurement("原声再测与主听位共同可信频段不足 6 段。")
+            }
+            guard let rebuiltRep = repeatability, rebuiltRep.rmsDB.isFinite else {
+                throw MeasurementHistoryError.invalidMeasurement("原声再测波动指标无法重建。")
+            }
         }
         if let ver = verificationPoint {
             try Self.validateDoubleArray(ver.relativeDB, range: Self.relativeDBRange, label: "复测频响")
@@ -549,87 +646,108 @@ final class MeasurementHistoryStore: ObservableObject {
         var records: [MeasurementRecord]
     }
 
+    private enum DiskReadResult: Equatable {
+        case missing
+        case data(Data)
+        case oversize
+        case unreadable
+    }
+
     @Published private(set) var records: [MeasurementRecord] = []
     @Published private(set) var errorMessage: String?
+    @Published private(set) var isReadOnly: Bool = false
 
     static let schemaVersion = 1
     static let maxCount = 24
     static let maxBytes = 512 * 1024
     static let fileName = "MeasurementHistory.json"
 
-    private let directoryURL: URL
-    private let fileURL: URL
-    private var loadFailed = false
+    private let directoryURL: URL?
+    private let fileURL: URL?
+    private var lastDiskData: Data?
 
     init(directory: URL? = nil) {
-        let base = directory ?? FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?.appendingPathComponent("AutoEQ", isDirectory: true)
-            ?? FileManager.default.temporaryDirectory.appendingPathComponent("AutoEQ", isDirectory: true)
+        let base: URL?
+        if let directory {
+            base = directory
+        } else {
+            base = FileManager.default
+                .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+                .first?.appendingPathComponent("AutoEQ", isDirectory: true)
+        }
         directoryURL = base
-        fileURL = base.appendingPathComponent(Self.fileName)
+        fileURL = base?.appendingPathComponent(Self.fileName)
         load()
     }
 
     @discardableResult
     func load() -> Bool {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            loadFailed = false
+        guard let fileURL else {
+            isReadOnly = true
+            lastDiskData = nil
+            records = []
+            errorMessage = "无法定位应用存储目录，测量历史当前处于只读保护状态，未写入临时目录。"
+            return false
+        }
+
+        switch Self.readBoundedFile(at: fileURL) {
+        case .missing:
+            isReadOnly = false
+            lastDiskData = nil
             records = []
             errorMessage = nil
             return true
-        }
 
-        let data: Data
-        do {
-            let handle = try FileHandle(forReadingFrom: fileURL)
-            defer { try? handle.close() }
-            data = try handle.read(upToCount: Self.maxBytes + 1) ?? Data()
-        } catch {
-            loadFailed = true
+        case .unreadable:
+            isReadOnly = true
+            lastDiskData = nil
             records = []
             errorMessage = "无法读取测量历史文件（可能受设备锁定保护或权限限制），已保留原文件且暂不允许修改，解锁后可重试加载。"
             return false
-        }
 
-        guard data.count <= Self.maxBytes else {
-            loadFailed = true
+        case .oversize:
+            isReadOnly = true
+            lastDiskData = nil
             records = []
             errorMessage = "测量历史文件超过 512 KiB 上限，已保留原文件且暂不允许修改，请排查异常文件后重试。"
             return false
-        }
 
-        if let header = try? JSONDecoder().decode(VersionHeader.self, from: data),
-           header.version != Self.schemaVersion {
-            loadFailed = true
-            records = []
-            errorMessage = "测量历史文件版本不受支持（v\(header.version)），已保留原文件且暂不允许覆盖，请更新应用后重试。"
-            return false
-        }
-
-        do {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            let envelope = try decoder.decode(Envelope.self, from: data)
-            guard envelope.version == Self.schemaVersion,
-                  Self.isValidList(envelope.records) else {
-                throw CocoaError(.fileReadCorruptFile)
+        case .data(let data):
+            if let header = try? JSONDecoder().decode(VersionHeader.self, from: data),
+               header.version != Self.schemaVersion {
+                isReadOnly = true
+                lastDiskData = nil
+                records = []
+                errorMessage = "测量历史文件版本不受支持（v\(header.version)），已保留原文件且暂不允许覆盖，请更新应用后重试。"
+                return false
             }
-            loadFailed = false
-            records = Self.sortedNewestFirst(envelope.records)
-            errorMessage = nil
-            return true
-        } catch {
-            loadFailed = true
-            records = []
-            errorMessage = "测量历史文件已损坏或内容无效，已保留原文件且暂不允许修改，清理异常文件后可重新保存。"
-            return false
+
+            do {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                let envelope = try decoder.decode(Envelope.self, from: data)
+                guard envelope.version == Self.schemaVersion,
+                      Self.isValidList(envelope.records) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                isReadOnly = false
+                lastDiskData = data
+                records = Self.sortedNewestFirst(envelope.records)
+                errorMessage = nil
+                return true
+            } catch {
+                isReadOnly = true
+                lastDiskData = nil
+                records = []
+                errorMessage = "测量历史文件已损坏或内容无效，已保留原文件且暂不允许修改，清理异常文件后可重新保存。"
+                return false
+            }
         }
     }
 
     @discardableResult
     func add(_ record: MeasurementRecord) -> Bool {
-        guard !loadFailed else {
+        guard !isReadOnly else {
             errorMessage = errorMessage ?? "测量历史文件当前不可用，已保留原文件且暂不允许写入，请重新加载后重试。"
             return false
         }
@@ -653,7 +771,7 @@ final class MeasurementHistoryStore: ObservableObject {
 
     @discardableResult
     func delete(id: UUID) -> Bool {
-        guard !loadFailed else {
+        guard !isReadOnly else {
             errorMessage = errorMessage ?? "测量历史文件当前不可用，为避免数据丢失，已禁止修改。"
             return false
         }
@@ -666,10 +784,36 @@ final class MeasurementHistoryStore: ObservableObject {
     }
 
     private func commit(_ list: [MeasurementRecord]) -> Bool {
+        guard !isReadOnly, let directoryURL, let fileURL else {
+            errorMessage = errorMessage ?? "测量历史文件当前处于只读保护状态，请重新加载后再试。"
+            return false
+        }
         guard Self.isValidList(list) else {
             errorMessage = "测量历史数据无效，未写入文件。"
             return false
         }
+
+        let currentDisk = Self.readBoundedFile(at: fileURL)
+        let diskMatches: Bool
+        switch (lastDiskData, currentDisk) {
+        case (.none, .missing):
+            diskMatches = true
+        case (.some(let expected), .data(let actual)):
+            diskMatches = (actual == expected)
+        default:
+            diskMatches = false
+        }
+        guard diskMatches else {
+            isReadOnly = true
+            switch currentDisk {
+            case .unreadable, .oversize:
+                errorMessage = "测量历史文件已在外部变更或当前不可读，已拒绝写入并保留原文件，请重新加载后再试。"
+            case .missing, .data:
+                errorMessage = "测量历史文件已在外部发生变更，为避免覆盖已拒绝本次写入并保留原文件，请重新加载后再试。"
+            }
+            return false
+        }
+
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -684,6 +828,7 @@ final class MeasurementHistoryStore: ObservableObject {
             #else
             try data.write(to: fileURL, options: .atomic)
             #endif
+            lastDiskData = data
             records = list
             errorMessage = nil
             return true
@@ -691,6 +836,53 @@ final class MeasurementHistoryStore: ObservableObject {
             errorMessage = "保存测量历史失败，请检查存储空间后重试。"
             return false
         }
+    }
+
+    private static func readBoundedFile(at url: URL) -> DiskReadResult {
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
+            return isNoSuchFileError(error) ? .missing : .unreadable
+        }
+        defer { try? handle.close() }
+        do {
+            var buffer = Data()
+            let limit = maxBytes + 1
+            while buffer.count < limit {
+                guard let chunk = try handle.read(upToCount: limit - buffer.count), !chunk.isEmpty else {
+                    break
+                }
+                buffer.append(chunk)
+            }
+            if buffer.count > maxBytes {
+                return .oversize
+            }
+            return .data(buffer)
+        } catch {
+            return .unreadable
+        }
+    }
+
+    private static func isNoSuchFileError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain {
+            #if canImport(Darwin)
+            return underlying.code == Int(ENOENT)
+            #else
+            return underlying.code == 2
+            #endif
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            #if canImport(Darwin)
+            return nsError.code == Int(ENOENT)
+            #else
+            return nsError.code == 2
+            #endif
+        }
+        return nsError.domain == NSCocoaErrorDomain
+            && nsError.code == CocoaError.fileReadNoSuchFile.rawValue
     }
 
     private static func isValidList(_ list: [MeasurementRecord]) -> Bool {
