@@ -5,13 +5,14 @@
 ## 双版本互斥与适用边界
 
 - **双版本互斥**：标准版（`ios/AutoEQMobile.xcodeproj`，面向 iOS 17+，不嵌入媒体设备扩展）与本目录的原生媒体输出版（`AutoEQOutput`，面向 iOS 27+）使用相同的主应用 Bundle Identifier（`com.mxsawa.AutoEQMobile`）。**同一台 iPhone 上不可同时安装两个版本**，安装其中一版会覆盖另一版；如需并行自测，请自行改用不同的主应用 Bundle ID、扩展 Bundle ID、协议标识和 App Group。
-- **不修改标准版**：标准版工程及标准版 Build 11 不会嵌入 `AutoEQMediaDevice.appex`，模拟器测试流程保持不变。
-- **不支持免签**：未签名 IPA（`AutoEQ-iOS27-unsigned.ipa`）仅用于只读 CI 验包与结构核对，不能直接安装到真机，也不能直接上传 TestFlight 或 App Store。真机安装必须由拥有对应能力的 Apple 开发者团队完成签名，请勿尝试规避或伪造 Apple 权限。
+- **不修改标准版**：标准版工程及标准版 Build 12 不会嵌入 `AutoEQMediaDevice.appex`，**不能自动接管其他 App 的音频输出，也不含 Media Device Extension 权限**，模拟器测试流程保持不变。
+- **不支持免签（未签名不等于真机测过）**：未签名 IPA（`AutoEQ-iOS27-unsigned.ipa`）仅用于只读 CI 验包与结构核对，不能直接安装到真机，也不代表已完成真机验收。真机安装必须由拥有对应能力的 Apple 开发者团队完成签名，请勿尝试规避或伪造 Apple 权限。
+- **双端文件互通（共享 Build 12 工作台）**：两版均支持电脑与手机文件互通（仅适合同一台音箱与摆位）——电脑可从手机方案转换保存 `ParametricEQ.txt`，供手机预设库预览并确认载入且重算前级；手机可在报告保存匿名十段 `AutoEQ-Mobile.json`（存在复测时附带 `verifiedDB`/`verifiedTrusted`，多点且有复测时额外保留原始主听位 `mainDB`/`mainTrusted` 与区域平均 `relativeDB`/`trusted`，不含延时、声像、独立声道或录音标识）供电脑对比入口读取，详见 [ios/README.md](../README.md)。
 - **并非所有 App 全局可用**：iOS 27 的 Media Device Extension 路由由系统控制。例如播放源当前存在视频画面输出（如带循环视频/Canvas 的音轨或视频应用）时，系统可能在激活阶段尝试切向 AirPlay 并回退到本地扬声器；同时各播放应用自身的路由策略也会影响实际可用性。
 
 ## 标识符、协议与权限配置
 
-两个 target 版本号一致（`MARKETING_VERSION = 0.2.0`，`CURRENT_PROJECT_VERSION = 11`，Swift 5，仅 iPhone，`CODE_SIGN_STYLE = Automatic` 且不预填 `DEVELOPMENT_TEAM`）：
+两个 target 版本号一致（`MARKETING_VERSION = 0.2.0`，`CURRENT_PROJECT_VERSION = 12`，Swift 5，仅 iPhone，`CODE_SIGN_STYLE = Automatic` 且不预填 `DEVELOPMENT_TEAM`）：
 
 | 项目 | 配置值 | 说明 |
 | --- | --- | --- |
@@ -48,7 +49,7 @@
    ```bash
    bash ios/MediaOutput/build-device.sh
    ```
-   依次执行：检查 Xcode 27 / iPhoneOS 27+ SDK → 运行离线回环测试 → 生成 `AutoEQOutput.xcodeproj` → 以 `Release`、`generic/platform=iOS`、`CODE_SIGNING_ALLOWED=NO`、`CODE_SIGNING_REQUIRED=NO` 编译 → 校验 `AutoEQOutput.app`、`Assets.car`/AppIcon、`UIBackgroundModes: audio`、`Extensions/AutoEQMediaDevice.appex`、双方 Bundle ID、版本号（`0.2.0` / `11`）与仅 iPhone 设备类型（`UIDeviceFamily = [1]`）、扩展点、协议标识以及无 `.h`/`.entitlements` 泄露 → 打包输出到 `$RUNNER_TEMP/AutoEQ-iOS27-unsigned.ipa`（本机未设置 `RUNNER_TEMP` 时输出到 `ios/MediaOutput/.build/AutoEQ-iOS27-unsigned.ipa`）。
+   依次执行：检查 Xcode 27 / iPhoneOS 27+ SDK → 运行离线回环测试 → 生成 `AutoEQOutput.xcodeproj` → 以 `Release`、`generic/platform=iOS`、`CODE_SIGNING_ALLOWED=NO`、`CODE_SIGNING_REQUIRED=NO` 编译 → 校验 `AutoEQOutput.app`、`Assets.car`/AppIcon、`UIBackgroundModes: audio`、`Extensions/AutoEQMediaDevice.appex`、双方 Bundle ID、版本号（`0.2.0` / `12`）与仅 iPhone 设备类型（`UIDeviceFamily = [1]`）、扩展点、协议标识以及无 `.h`/`.entitlements` 泄露 → 打包输出到 `$RUNNER_TEMP/AutoEQ-iOS27-unsigned.ipa`（本机未设置 `RUNNER_TEMP` 时输出到 `ios/MediaOutput/.build/AutoEQ-iOS27-unsigned.ipa`）。
 
 ## CI 双工程源码包（Mac 直接打开）
 

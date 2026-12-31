@@ -8,7 +8,26 @@ struct AcousticSummary: Equatable, Sendable {
         let range: String
         let originalRMS: Double?
         let predictedRMS: Double?
+        let verifiedBeforeRMS: Double?
         let verifiedRMS: Double?
+    }
+
+    struct VerificationGuidance: Equatable, Sendable {
+        enum Status: Equatable, Sendable {
+            case improved
+            case unchanged
+            case divergent
+            case worsened
+        }
+
+        let status: Status
+        let badgeText: String
+        let scopeNote: String
+        let nextStep: String
+        let commonBandCount: Int
+        let totalBandCount: Int
+        let pointCount: Int
+        let trustMasksDiffer: Bool
     }
 
     let ratingLabel: String
@@ -16,6 +35,7 @@ struct AcousticSummary: Equatable, Sendable {
     let tips: [String]
     let bandMetrics: [BandMetric]
     let lowPeakExcessDB: Double?
+    let verificationGuidance: VerificationGuidance?
 
     init(report: SpeakerProbe.Report,
          verification: Verification? = nil,
@@ -30,38 +50,46 @@ struct AcousticSummary: Equatable, Sendable {
             hz >= 1000 ? "\(Int(hz / 1000)) kHz" : "\(Int(hz)) Hz"
         }
 
-        func rms(of values: [Double], over indices: [Int]) -> Double? {
+        func rms(of values: [Double], against target: [Double], over indices: [Int]) -> Double? {
             guard !indices.isEmpty else { return nil }
             let sq = indices.reduce(0.0) { acc, i in
-                guard values.indices.contains(i), report.targetDB.indices.contains(i) else { return acc }
-                let d = values[i] - report.targetDB[i]
+                guard values.indices.contains(i), target.indices.contains(i) else { return acc }
+                let d = values[i] - target[i]
                 return acc + d * d
             }
             return sqrt(sq / Double(indices.count))
         }
+
+        let allRange = Array(0..<count)
+        let lowAll = allRange.filter { bands[$0] <= 250 }
+        let midAll = allRange.filter { bands[$0] >= 500 && bands[$0] <= 2000 }
+        let highAll = allRange.filter { bands[$0] >= 4000 }
 
         let lowIndices = valid.filter { bands[$0] <= 250 }
         let midIndices = valid.filter { bands[$0] >= 500 && bands[$0] <= 2000 }
         let highIndices = valid.filter { bands[$0] >= 4000 }
 
         let verifiedSet = Set(verification?.included ?? [])
-        let verifiedValues = verification?.measured.report.relativeDB
+        let verRefValues = verification?.reference.report.relativeDB
+        let verMeasValues = verification?.measured.report.relativeDB
+        let verTarget = verification?.targetDB ?? report.targetDB
 
-        let segments: [(id: String, title: String, range: String, indices: [Int])] = [
-            ("all", "全段", "31–16k", valid),
-            ("low", "低频", "31–250", lowIndices),
-            ("mid", "中频", "500–2k", midIndices),
-            ("high", "高频", "4k–16k", highIndices),
+        let segments: [(id: String, title: String, range: String, reportIndices: [Int], allIndices: [Int])] = [
+            ("all", "全段", "31–16k", valid, allRange),
+            ("low", "低频", "31–250", lowIndices, lowAll),
+            ("mid", "中频", "500–2k", midIndices, midAll),
+            ("high", "高频", "4k–16k", highIndices, highAll),
         ]
         self.bandMetrics = segments.map { seg in
-            let vIdx = seg.indices.filter { verifiedSet.contains($0) }
+            let vIdx = seg.allIndices.filter { verifiedSet.contains($0) }
             return BandMetric(
                 id: seg.id,
                 title: seg.title,
                 range: seg.range,
-                originalRMS: rms(of: report.relativeDB, over: seg.indices),
-                predictedRMS: predictedDB.flatMap { rms(of: $0, over: seg.indices) },
-                verifiedRMS: verifiedValues.flatMap { rms(of: $0, over: vIdx) }
+                originalRMS: rms(of: report.relativeDB, against: report.targetDB, over: seg.reportIndices),
+                predictedRMS: predictedDB.flatMap { rms(of: $0, against: report.targetDB, over: seg.reportIndices) },
+                verifiedBeforeRMS: verRefValues.flatMap { rms(of: $0, against: verTarget, over: vIdx) },
+                verifiedRMS: verMeasValues.flatMap { rms(of: $0, against: verTarget, over: vIdx) }
             )
         }
 
@@ -113,30 +141,99 @@ struct AcousticSummary: Equatable, Sendable {
             notes.append("监听建议：可切至「监听与盲听」使用中高频和弦与宽带粉噪，在原声与校正间核对高频衰减。")
         }
 
-        if let verification {
-            let delta = verification.beforeDB - verification.afterDB
-            if delta >= 0.3 {
-                let pct = verification.beforeDB > 0.1 ? Int(((delta / verification.beforeDB) * 100).rounded()) : 0
-                notes.append(String(format: "复测校验：共同稳定 %d 段平均偏差由 %.1f 降至 %.1f dB（改善约 %d%%，RMS %.2f → %.2f dB）。",
-                                    verification.included.count, verification.beforeDB, verification.afterDB,
-                                    max(pct, 1), verification.beforeRMS, verification.afterRMS))
-            } else if delta > -0.2 {
-                notes.append(String(format: "复测校验：偏差变化较小（%.1f → %.1f dB，RMS %.2f → %.2f dB），请核对摆位与系统音量是否与初测一致。",
-                                    verification.beforeDB, verification.afterDB,
-                                    verification.beforeRMS, verification.afterRMS))
-            } else {
-                notes.append(String(format: "复测提示：实测偏差未下降（%.1f → %.1f dB），建议保持位置不变重测或在盲听中核对原声。",
-                                    verification.beforeDB, verification.afterDB))
-            }
+        let guidance = verification.map {
+            Self.verificationGuidance(for: $0, pointCount: spatial?.pointCount ?? 1)
         }
 
-        if notes.isEmpty {
-            notes.append("建议前往「监听与盲听」使用参考信号或熟悉曲目，在原声、仅低频与完整方案间对比确认。")
+        if notes.isEmpty && guidance == nil {
+            notes.append("建议前往「试听」使用参考信号或熟悉曲目，在原声、仅低频与完整方案间做等响对比确认。")
         }
 
         self.ratingLabel = rating
         self.headline = title
         self.tips = Array(notes.prefix(3))
+        self.verificationGuidance = guidance
+    }
+
+    /// 复用 Verification 的 MAE、RMS 与共同可信频段，生成可测试的复测结论、范围说明与可执行下一步。
+    static func verificationGuidance(for verification: Verification,
+                                     pointCount: Int = 1) -> VerificationGuidance {
+        let totalCount = SpeakerProbe.bands.count
+        let commonCount = verification.included.count
+        let points = max(1, pointCount)
+        let masksDiffer = verification.reference.report.trusted != verification.measured.report.trusted
+
+        let maeBefore = verification.beforeDB
+        let maeAfter = verification.afterDB
+        let rmsBefore = verification.beforeRMS
+        let rmsAfter = verification.afterRMS
+        let maeDelta = maeBefore - maeAfter
+        let rmsDelta = rmsBefore - rmsAfter
+
+        let status: VerificationGuidance.Status
+        if !maeDelta.isFinite || !rmsDelta.isFinite {
+            status = .unchanged
+        } else if maeDelta >= 0.3 && rmsDelta >= 0.3 {
+            status = .improved
+        } else if (maeDelta >= 0.3 && rmsDelta <= 0.0) || (rmsDelta >= 0.3 && maeDelta <= 0.0) {
+            status = .divergent
+        } else if maeDelta <= -0.2 || rmsDelta <= -0.2 {
+            status = .worsened
+        } else {
+            status = .unchanged
+        }
+
+        let badgeText: String
+        switch status {
+        case .improved:
+            if maeBefore >= 0.5 {
+                let pct = Int(((maeDelta / maeBefore) * 100).rounded())
+                if pct >= 1 {
+                    badgeText = "偏差降低 \(min(pct, 100))%"
+                } else {
+                    badgeText = String(format: "偏差降低 %.1f dB", maeDelta)
+                }
+            } else {
+                badgeText = String(format: "偏差降低 %.1f dB", maeDelta)
+            }
+        case .unchanged:
+            badgeText = "偏差无明显变化"
+        case .divergent:
+            badgeText = "指标分歧"
+        case .worsened:
+            if maeDelta <= -0.2 {
+                badgeText = String(format: "偏差增大 +%.1f dB", -maeDelta)
+            } else {
+                badgeText = String(format: "RMS 增大 +%.2f dB", -rmsDelta)
+            }
+        }
+
+        let scopeNote: String = points > 1
+            ? "仅对比主听位复测前后共同可信 \(commonCount)/\(totalCount) 段相对目标误差，不推及 \(points) 点全区，非音质评分。"
+            : "仅对比主听位复测前后共同可信 \(commonCount)/\(totalCount) 段相对目标误差，非音质评分。"
+
+        let nextStep: String
+        switch status {
+        case .improved:
+            nextStep = "主听位实测误差已降，建议到「试听」做等响 A/B 确认听感。"
+        case .unchanged:
+            nextStep = "主听位误差变化较小，请放回主听位并核对同一音量与朝向后重测，勿盲目叠加。"
+        case .divergent:
+            nextStep = "MAE 与 RMS 方向不一致，请放回主听位并核对同一音量与朝向后重测，勿盲目叠加。"
+        case .worsened:
+            nextStep = "主听位误差增大，请先关闭外部 EQ、放回主听位并核对同一音量后重测，勿盲目叠加。"
+        }
+
+        return VerificationGuidance(
+            status: status,
+            badgeText: badgeText,
+            scopeNote: scopeNote,
+            nextStep: nextStep,
+            commonBandCount: commonCount,
+            totalBandCount: totalCount,
+            pointCount: points,
+            trustMasksDiffer: masksDiffer
+        )
     }
 
     /// 导出可归档及可导入音箱 App / Equalizer APO 的声学摘要与十段 EQ 配置。
@@ -166,23 +263,62 @@ struct AcousticSummary: Equatable, Sendable {
         if let report {
             let summary = AcousticSummary(report: report, verification: verification, predictedDB: predictedDB, spatial: spatial)
             lines.append("声学结论：[\(summary.ratingLabel)] \(summary.headline)")
-            let rmsLine = summary.bandMetrics.compactMap { m -> String? in
-                guard let orig = m.originalRMS else { return nil }
-                if let ver = m.verifiedRMS {
-                    return String(format: "%@ %.2f→%.2f dB", m.title, orig, ver)
-                } else if let pred = m.predictedRMS {
-                    return String(format: "%@ %.2f→%.2f dB(预估)", m.title, orig, pred)
+            let isMultiPoint = (spatial?.pointCount ?? 1) > 1
+            if verification != nil {
+                if isMultiPoint {
+                    let areaLine = summary.bandMetrics.compactMap { m -> String? in
+                        guard let orig = m.originalRMS else { return nil }
+                        if let pred = m.predictedRMS {
+                            return String(format: "%@ %.2f→%.2f dB(预估)", m.title, orig, pred)
+                        }
+                        return String(format: "%@ %.2f dB", m.title, orig)
+                    }.joined(separator: " · ")
+                    if !areaLine.isEmpty {
+                        lines.append("分段 RMS 偏差（\(spatial?.pointCount ?? 1) 点区域平均）：\(areaLine)")
+                    }
+                    let mainLine = summary.bandMetrics.compactMap { m -> String? in
+                        guard let before = m.verifiedBeforeRMS, let after = m.verifiedRMS else { return nil }
+                        return String(format: "%@ %.2f→%.2f dB", m.title, before, after)
+                    }.joined(separator: " · ")
+                    if !mainLine.isEmpty {
+                        lines.append("主听位复测分段 RMS（共同可信段）：\(mainLine)")
+                    }
+                } else {
+                    let verLine = summary.bandMetrics.compactMap { m -> String? in
+                        if let before = m.verifiedBeforeRMS, let after = m.verifiedRMS {
+                            return String(format: "%@ %.2f→%.2f dB", m.title, before, after)
+                        }
+                        guard let orig = m.originalRMS else { return nil }
+                        if let pred = m.predictedRMS {
+                            return String(format: "%@ %.2f→%.2f dB(预估)", m.title, orig, pred)
+                        }
+                        return String(format: "%@ %.2f dB", m.title, orig)
+                    }.joined(separator: " · ")
+                    if !verLine.isEmpty {
+                        lines.append("分段 RMS 偏差（主听位复测前→后）：\(verLine)")
+                    }
                 }
-                return String(format: "%@ %.2f dB", m.title, orig)
-            }.joined(separator: " · ")
-            if !rmsLine.isEmpty {
-                lines.append("分段 RMS 偏差：\(rmsLine)")
+            } else {
+                let rmsLine = summary.bandMetrics.compactMap { m -> String? in
+                    guard let orig = m.originalRMS else { return nil }
+                    if let pred = m.predictedRMS {
+                        return String(format: "%@ %.2f→%.2f dB(预估)", m.title, orig, pred)
+                    }
+                    return String(format: "%@ %.2f dB", m.title, orig)
+                }.joined(separator: " · ")
+                if !rmsLine.isEmpty {
+                    lines.append("分段 RMS 偏差：\(rmsLine)")
+                }
             }
-            if let verification {
-                lines.append(String(format: "复测校验：MAE %.1f → %.1f dB · RMS %.2f → %.2f dB（共同稳定 %d 段）",
+            if let verification, let guidance = summary.verificationGuidance {
+                let scopeSuffix = guidance.pointCount > 1
+                    ? "仅主听位共同可信 \(guidance.commonBandCount)/\(guidance.totalBandCount) 段，不推及 \(guidance.pointCount) 点全区"
+                    : "主听位共同可信 \(guidance.commonBandCount)/\(guidance.totalBandCount) 段"
+                lines.append(String(format: "主听位复测校验：MAE %.1f → %.1f dB · RMS %.2f → %.2f dB（%@）",
                                     verification.beforeDB, verification.afterDB,
                                     verification.beforeRMS, verification.afterRMS,
-                                    verification.included.count))
+                                    scopeSuffix))
+                lines.append("复测建议：\(guidance.nextStep)")
             }
         }
         lines.append(String(format: "前级衰减余量 (Preamp)：%.1f dB", safePreamp))
@@ -277,7 +413,9 @@ struct AcousticSummary: Equatable, Sendable {
         parametricEQPayload(gains: gains, referenceSampleRate: referenceSampleRate)?.text
     }
 
-    /// 导出可移植的匿名曲线快照 JSON（对标桌面端 archive：不含原始录音与设备标识）。
+    /// 导出可移植的匿名曲线快照 JSON（对标桌面端 archive：不含原始录音、姓名、设备名、标识或密钥）。
+    /// 仅复测存在时附带 verifiedDB 与十个布尔的 verifiedTrusted；当 pointCount > 1 且存在复测时，
+    /// 额外附带原始主听位十段 mainDB 与 mainTrusted（此前 relativeDB/trusted 仍为区域平均），其他情况省略。
     static func exportSnapshotJSON(report: SpeakerProbe.Report,
                                    gains: [Float],
                                    preampDB: Float,
@@ -298,12 +436,18 @@ struct AcousticSummary: Equatable, Sendable {
             let trusted: [Bool]
             let gainsDB: [Float]
             let predictedDB: [Double]?
+            let mainDB: [Double]?
+            let mainTrusted: [Bool]?
             let verifiedDB: [Double]?
+            let verifiedTrusted: [Bool]?
         }
+        let bandCount = SpeakerProbe.bands.count
+        let effectivePoints = max(1, pointCount)
+        let includeMainRef = effectivePoints > 1 && verification != nil
         let payload = Payload(
             format: "AutoEQ.mobile.snapshot.1",
             bandsHz: SpeakerProbe.bands,
-            pointCount: max(1, pointCount),
+            pointCount: effectivePoints,
             targetSlopeDBPerOct: profile.slope.dbPerOctave,
             bassShelfDB: profile.bassShelf.db,
             strength: profile.strength.factor,
@@ -311,9 +455,16 @@ struct AcousticSummary: Equatable, Sendable {
             relativeDB: report.relativeDB.map { ($0 * 100).rounded() / 100 },
             targetDB: report.targetDB.map { ($0 * 100).rounded() / 100 },
             trusted: report.trusted,
-            gainsDB: gains.prefix(SpeakerProbe.bands.count).map { $0.isFinite ? min(6, max(-6, $0)) : 0 },
+            gainsDB: gains.prefix(bandCount).map { $0.isFinite ? min(6, max(-6, $0)) : 0 },
             predictedDB: predictedDB?.map { ($0 * 100).rounded() / 100 },
-            verifiedDB: verification?.measured.report.relativeDB.map { ($0 * 100).rounded() / 100 }
+            mainDB: includeMainRef
+                ? verification.map { $0.reference.report.relativeDB.prefix(bandCount).map { ($0 * 100).rounded() / 100 } }
+                : nil,
+            mainTrusted: includeMainRef
+                ? verification.map { Array($0.reference.report.trusted.prefix(bandCount)) }
+                : nil,
+            verifiedDB: verification.map { $0.measured.report.relativeDB.prefix(bandCount).map { ($0 * 100).rounded() / 100 } },
+            verifiedTrusted: verification.map { Array($0.measured.report.trusted.prefix(bandCount)) }
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]

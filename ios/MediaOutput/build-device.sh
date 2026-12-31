@@ -161,7 +161,7 @@ expect(app.get("CFBundleIdentifier") == "com.mxsawa.AutoEQMobile",
        f"unexpected app bundle id: {app.get('CFBundleIdentifier')!r}")
 expect(app.get("CFBundleShortVersionString") == "0.2.0",
        f"unexpected app short version: {app.get('CFBundleShortVersionString')!r}")
-expect(str(app.get("CFBundleVersion")) == "11",
+expect(str(app.get("CFBundleVersion")) == "12",
        f"unexpected app build version: {app.get('CFBundleVersion')!r}")
 
 app_family = app.get("UIDeviceFamily")
@@ -206,7 +206,7 @@ for item in exported:
             break
 expect(proto_ok, f"extension missing expected protocol declaration: {exported!r}")
 
-print("PASS: Verified AutoEQOutput.app (0.2.0/11, UIDeviceFamily=[1], AppIcon, audio bg) + Extensions/AutoEQMediaDevice.appex (0.2.0/11, UIDeviceFamily=[1], media-device-protocol.com.mxsawa.autoeq)")
+print("PASS: Verified AutoEQOutput.app (0.2.0/12, UIDeviceFamily=[1], AppIcon, audio bg) + Extensions/AutoEQMediaDevice.appex (0.2.0/12, UIDeviceFamily=[1], media-device-protocol.com.mxsawa.autoeq)")
 PY
 }
 

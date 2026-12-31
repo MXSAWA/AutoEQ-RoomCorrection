@@ -1,4 +1,5 @@
 import AVFoundation
+import UniformTypeIdentifiers
 import XCTest
 @testable import AutoEQMobile
 
@@ -948,5 +949,376 @@ final class AutoTuneRecomputeAndRetestStateTests: XCTestCase {
         XCTAssertEqual(player.gains, expectedCombined.report.gains)
         XCTAssertEqual(player.auditionMode, .full)
         XCTAssertTrue(player.canStartVerification)
+    }
+}
+
+final class SnapshotExportAndVerificationGuidanceTests: XCTestCase {
+    private let allTrusted = [Bool](repeating: false, count: 10)
+
+    private func makeTake(offsets: [Double],
+                          poor: [Bool]? = nil,
+                          volume: Float = 0.35,
+                          rate: Int = 48_000) -> SpeakerTake {
+        let target = TargetProfile.default.targetDB(for: SpeakerProbe.bands)
+        let measured = SpeakerProbe.bands.indices.map { target[$0] + offsets[$0] - 30.0 }
+        let report = SpeakerProbe.makeReport(
+            measured: measured,
+            poor: poor ?? allTrusted,
+            sampleRate: Double(rate)
+        )
+        return SpeakerTake(report: report, systemVolume: volume, rate: rate)
+    }
+
+    private func parseJSONObject(_ text: String,
+                                 file: StaticString = #filePath,
+                                 line: UInt = #line) throws -> [String: Any] {
+        let data = try XCTUnwrap(text.data(using: .utf8), file: file, line: line)
+        let obj = try JSONSerialization.jsonObject(with: data)
+        return try XCTUnwrap(obj as? [String: Any], file: file, line: line)
+    }
+
+    func testSnapshotJSONWithoutVerificationOmitsVerifiedFieldsAndPreservesPrivacy() throws {
+        let poorBefore = [true, false, false, false, false, false, false, false, false, false]
+        let take = makeTake(offsets: [0, -2.0, 4.5, 1.5, 0, 0, 0, -1.5, -2.5, -4.0], poor: poorBefore)
+        let predicted = EQPlan(gains: take.report.gains, sampleRate: 48_000).predictedRelativeDB(from: take.report)
+
+        let json = try XCTUnwrap(AcousticSummary.exportSnapshotJSON(
+            report: take.report,
+            gains: take.report.gains,
+            preampDB: -1.4,
+            profile: .default,
+            pointCount: 2,
+            predictedDB: predicted,
+            verification: nil
+        ))
+        let dict = try parseJSONObject(json)
+
+        XCTAssertEqual(dict["format"] as? String, "AutoEQ.mobile.snapshot.1")
+        XCTAssertEqual(dict["pointCount"] as? Int, 2)
+        XCTAssertEqual((dict["bandsHz"] as? [Double])?.count, 10)
+        XCTAssertEqual(dict["trusted"] as? [Bool], take.report.trusted)
+        XCTAssertNotNil(dict["predictedDB"] as? [Double])
+        XCTAssertNil(dict["mainDB"], "无复测时必须省略 mainDB")
+        XCTAssertNil(dict["mainTrusted"], "无复测时必须省略 mainTrusted")
+        XCTAssertNil(dict["verifiedDB"], "无复测时必须省略 verifiedDB")
+        XCTAssertNil(dict["verifiedTrusted"], "无复测时必须省略 verifiedTrusted")
+        XCTAssertFalse(json.contains("\"mainDB\""))
+        XCTAssertFalse(json.contains("\"mainTrusted\""))
+        XCTAssertFalse(json.contains("\"verifiedDB\""))
+        XCTAssertFalse(json.contains("\"verifiedTrusted\""))
+
+        let forbiddenTokens = [
+            "speakerName", "deviceName", "deviceID", "uuid", "token", "secret",
+            "privateKey", "samples", "rawAudio", "pcm", "iPhone", "书房音箱"
+        ]
+        for token in forbiddenTokens {
+            XCTAssertFalse(json.contains(token), "匿名快照不得包含敏感或录音字段：\(token)")
+        }
+    }
+
+    func testSnapshotJSONWithVerificationExportsTenBoolVerifiedTrustedUnderDifferingMasks() throws {
+        // 初测跳过 31 Hz；复测跳过 8 kHz 与 16 kHz，共同可信 7 段（63 Hz–4 kHz）
+        let poorBefore = [true, false, false, false, false, false, false, false, false, false]
+        let poorAfter = [false, false, false, false, false, false, false, false, true, true]
+        let before = makeTake(offsets: [0, -1.5, 4.5, 1.5, 0, 0, 0, -2.0, -1.5, -3.0], poor: poorBefore)
+        let after = makeTake(offsets: [0, -0.5, 0.8, 0.3, 0, 0, 0, -0.5, -1.0, -2.5], poor: poorAfter)
+        let verification = try XCTUnwrap(Verification(reference: before, measured: after))
+        XCTAssertEqual(verification.included.count, 7)
+
+        let json = try XCTUnwrap(AcousticSummary.exportSnapshotJSON(
+            report: before.report,
+            gains: before.report.gains,
+            preampDB: -1.2,
+            profile: .default,
+            pointCount: 1,
+            predictedDB: nil,
+            verification: verification
+        ))
+        let dict = try parseJSONObject(json)
+
+        XCTAssertEqual(dict["format"] as? String, "AutoEQ.mobile.snapshot.1")
+        XCTAssertEqual(dict["trusted"] as? [Bool], before.report.trusted)
+        let verifiedDB = try XCTUnwrap(dict["verifiedDB"] as? [Double])
+        let verifiedTrusted = try XCTUnwrap(dict["verifiedTrusted"] as? [Bool])
+        XCTAssertEqual(verifiedDB.count, 10)
+        XCTAssertEqual(verifiedTrusted.count, 10)
+        XCTAssertEqual(verifiedTrusted, after.report.trusted, "verifiedTrusted 必须来自复测报告的可信掩码")
+        XCTAssertNotEqual(verifiedTrusted, before.report.trusted)
+        XCTAssertNil(dict["mainDB"], "单点（pointCount == 1）时必须省略 mainDB")
+        XCTAssertNil(dict["mainTrusted"], "单点（pointCount == 1）时必须省略 mainTrusted")
+
+        XCTAssertEqual(MeasurementSnapshotDocument.readableContentTypes, [.json])
+        XCTAssertEqual(MeasurementSnapshotDocument.writableContentTypes, [.json])
+        XCTAssertEqual(MeasurementSnapshotFeedback.defaultFilename, "AutoEQ-Mobile.json")
+    }
+
+    func testSnapshotExportFreezingAndChineseFeedbackBranches() throws {
+        let before = makeTake(offsets: [0, -1.0, 4.0, 1.0, 0, 0, 0, -1.5, -1.0, -2.0])
+        let after = makeTake(offsets: [0, -0.4, 0.8, 0.3, 0, 0, 0, -0.4, -0.3, -1.0])
+        let verification = try XCTUnwrap(Verification(reference: before, measured: after))
+
+        let frozenWithoutVer = try XCTUnwrap(MeasurementSnapshotExport.make(
+            report: before.report,
+            gains: before.report.gains,
+            preampDB: -1.0,
+            verification: nil
+        ))
+        let frozenWithVer = try XCTUnwrap(MeasurementSnapshotExport.make(
+            report: before.report,
+            gains: before.report.gains,
+            preampDB: -1.0,
+            verification: verification
+        ))
+        XCTAssertFalse(frozenWithoutVer.includesVerification)
+        XCTAssertTrue(frozenWithVer.includesVerification)
+        XCTAssertEqual(frozenWithoutVer.document.text, frozenWithoutVer.jsonText)
+        XCTAssertEqual(frozenWithVer.document.text, frozenWithVer.jsonText)
+        XCTAssertFalse(frozenWithoutVer.jsonText.contains("verifiedTrusted"))
+        XCTAssertTrue(frozenWithVer.jsonText.contains("verifiedTrusted"))
+
+        let url = URL(fileURLWithPath: "/tmp/AutoEQ-Mobile.json")
+        let savedWithVer = MeasurementSnapshotFeedback.from(result: .success(url), snapshot: frozenWithVer)
+        XCTAssertEqual(savedWithVer, .saved(fileName: "AutoEQ-Mobile.json", includesVerification: true))
+        XCTAssertTrue(savedWithVer.text.contains("AutoEQ-Mobile.json"))
+        XCTAssertTrue(savedWithVer.text.contains("复测"))
+        XCTAssertTrue(savedWithVer.text.contains("电脑端对比"))
+        XCTAssertTrue(savedWithVer.text.contains("十段相对响应"))
+        XCTAssertTrue(savedWithVer.text.contains("不是可恢复的工程"))
+
+        let savedNoVer = MeasurementSnapshotFeedback.from(result: .success(url), snapshot: frozenWithoutVer)
+        XCTAssertEqual(savedNoVer, .saved(fileName: "AutoEQ-Mobile.json", includesVerification: false))
+        XCTAssertFalse(savedNoVer.text.contains("复测"))
+        XCTAssertTrue(savedNoVer.text.contains("不是可恢复的工程"))
+
+        let missingSnapshot = MeasurementSnapshotFeedback.from(result: .success(url), snapshot: nil)
+        XCTAssertTrue(missingSnapshot.text.contains("失败"))
+
+        let userCancelled = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+        XCTAssertEqual(MeasurementSnapshotFeedback.from(result: .failure(userCancelled), snapshot: frozenWithVer), .cancelled)
+        XCTAssertTrue(MeasurementSnapshotFeedback.cancelled.text.contains("取消"))
+
+        let diskFull = NSError(domain: "SnapshotTests", code: 28, userInfo: [NSLocalizedDescriptionKey: "磁盘空间不足"])
+        let failed = MeasurementSnapshotFeedback.from(result: .failure(diskFull), snapshot: frozenWithVer)
+        XCTAssertEqual(failed, .failed("磁盘空间不足"))
+        XCTAssertTrue(failed.text.contains("保存快照失败"))
+        XCTAssertTrue(failed.text.contains("磁盘空间不足"))
+    }
+
+    func testVerificationGuidanceOutcomesMasksAndMultiPointScope() throws {
+        // 无复测时 verificationGuidance 必须为 nil
+        let baseBefore = makeTake(offsets: [0, 2.0, 2.0, 2.0, 0, 0, 0, 2.0, 2.0, 2.0])
+        let noVerSummary = AcousticSummary(report: baseBefore.report, verification: nil)
+        XCTAssertNil(noVerSummary.verificationGuidance)
+
+        // 1) MAE 与 RMS 均明显改善（>= 0.3 dB）：建议等响 A/B，不断言更好听
+        let improvedAfter = makeTake(offsets: [0, 0.5, 0.5, 0.5, 0, 0, 0, 0.5, 0.5, 0.5])
+        let improvedVer = try XCTUnwrap(Verification(reference: baseBefore, measured: improvedAfter))
+        let improved = AcousticSummary.verificationGuidance(for: improvedVer, pointCount: 1)
+        XCTAssertEqual(improved.status, .improved)
+        XCTAssertTrue(improved.badgeText.contains("降低"))
+        XCTAssertTrue(improved.nextStep.contains("等响 A/B"))
+        XCTAssertFalse(improved.nextStep.contains("更好听"))
+        XCTAssertFalse(improved.scopeNote.contains("更好听"))
+
+        // 2) 小差异（MAE/RMS 变化 < 0.3 dB）：不得误判为明显改善
+        let tinyAfter = makeTake(offsets: [0, 1.8, 1.8, 1.8, 0, 0, 0, 1.8, 1.8, 1.8])
+        let tinyVer = try XCTUnwrap(Verification(reference: baseBefore, measured: tinyAfter))
+        let unchanged = AcousticSummary.verificationGuidance(for: tinyVer, pointCount: 1)
+        XCTAssertEqual(unchanged.status, .unchanged)
+        XCTAssertTrue(unchanged.nextStep.contains("主听位"))
+        XCTAssertTrue(unchanged.nextStep.contains("音量"))
+        XCTAssertTrue(unchanged.nextStep.contains("勿盲目叠加"))
+
+        // 3) 指标分歧：MAE 下降（1.20 -> 0.70 dB），但 RMS 上升（1.55 -> 1.90 dB）
+        let divergentAfter = makeTake(offsets: [0, 0.2, 6.0, 0.2, 0, 0, 0, 0.2, 0.2, 0.2])
+        let divergentVer = try XCTUnwrap(Verification(reference: baseBefore, measured: divergentAfter))
+        XCTAssertGreaterThan(divergentVer.beforeDB - divergentVer.afterDB, 0.3)
+        XCTAssertLessThan(divergentVer.beforeRMS - divergentVer.afterRMS, -0.2)
+        let divergent = AcousticSummary.verificationGuidance(for: divergentVer, pointCount: 1)
+        XCTAssertEqual(divergent.status, .divergent)
+        XCTAssertTrue(divergent.badgeText.contains("分歧"))
+        XCTAssertTrue(divergent.nextStep.contains("主听位"))
+        XCTAssertTrue(divergent.nextStep.contains("音量"))
+        XCTAssertTrue(divergent.nextStep.contains("勿盲目叠加"))
+
+        // 4) 变差：MAE 与 RMS 均增大
+        let worsenedAfter = makeTake(offsets: [0, 3.2, 3.2, 3.2, 0, 0, 0, 3.2, 3.2, 3.2])
+        let worsenedVer = try XCTUnwrap(Verification(reference: baseBefore, measured: worsenedAfter))
+        let worsened = AcousticSummary.verificationGuidance(for: worsenedVer, pointCount: 1)
+        XCTAssertEqual(worsened.status, .worsened)
+        XCTAssertTrue(worsened.badgeText.contains("增大"))
+        XCTAssertTrue(worsened.nextStep.contains("主听位"))
+        XCTAssertTrue(worsened.nextStep.contains("音量"))
+        XCTAssertTrue(worsened.nextStep.contains("勿盲目叠加"))
+
+        // 5) 多点方案 + 主听位复测 + 不同可信掩码：仅说主听位、不推及全区
+        let poorA = [true, false, false, false, false, false, false, false, false, false]
+        let poorB = [false, false, false, false, false, false, false, false, true, true]
+        let refMasked = makeTake(offsets: [0, 2.0, 3.0, 2.0, 0, 0, 0, 2.0, 2.0, 2.0], poor: poorA)
+        let measMasked = makeTake(offsets: [0, 0.6, 0.8, 0.6, 0, 0, 0, 0.6, 0.6, 0.6], poor: poorB)
+        let maskedVer = try XCTUnwrap(Verification(reference: refMasked, measured: measMasked))
+        let multiPoint = AcousticSummary.verificationGuidance(for: maskedVer, pointCount: 3)
+        XCTAssertEqual(multiPoint.commonBandCount, 7)
+        XCTAssertEqual(multiPoint.totalBandCount, 10)
+        XCTAssertEqual(multiPoint.pointCount, 3)
+        XCTAssertTrue(multiPoint.trustMasksDiffer)
+        XCTAssertTrue(multiPoint.scopeNote.contains("3 点"))
+        XCTAssertTrue(multiPoint.scopeNote.contains("主听位"))
+        XCTAssertTrue(multiPoint.scopeNote.contains("7/10"))
+        XCTAssertTrue(multiPoint.scopeNote.contains("不推及 3 点全区"))
+
+        let spatial = try XCTUnwrap(SpeakerProbe.combine(takes: [refMasked, refMasked, refMasked]))
+        let summaryWithSpatial = AcousticSummary(report: refMasked.report,
+                                                 verification: maskedVer,
+                                                 spatial: spatial)
+        XCTAssertEqual(summaryWithSpatial.verificationGuidance, multiPoint)
+    }
+
+    @MainActor
+    func testMultiPointLocalPlayerVerifyUsesOriginalMainReferenceCurrentTargetAndRetainsBothInSnapshot() throws {
+        let bt = LocalPlayer.Output(id: "bt-mp", name: "MultiPoint BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        // 主听位 31 Hz 不可信，125 Hz +6 dB 峰、250 Hz -5 dB 谷、4 kHz +3 dB
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let main = makeTake(offsets: [0, -1.0, 6.0, -5.0, 0, 0, 0, 3.0, -2.0, -4.0], poor: poorMain)
+        // 左右两测点全段可信且与主听位存在明显差异 -> 区域平均 31 Hz 变为可信且 125/250/4k 明显不同
+        let left = makeTake(offsets: [-1.0, -1.0, 2.0, 1.5, 0, 0, 0, -1.0, -1.0, -2.0], poor: allTrusted)
+        let right = makeTake(offsets: [-1.2, -1.0, 2.5, 2.0, 0, 0, 0, -0.5, -1.0, -2.0], poor: allTrusted)
+
+        player.apply(main, outputID: bt.id, role: .main)
+        player.apply(left, outputID: bt.id, role: .extraPoint)
+        player.apply(right, outputID: bt.id, role: .extraPoint)
+
+        // 切换目标曲线以验证复测必须沿用当前目标曲线，而非初测时的旧默认目标
+        let warm = TargetProfile(slope: .warm, bassShelf: .mild, strength: .standard)
+        player.updateTargetProfile(warm)
+
+        // 主听位复测：31 Hz 可信、8 kHz 与 16 kHz 不可信
+        let poorVerify = [false, false, false, false, false, false, false, false, true, true]
+        let verified = makeTake(offsets: [0, -0.5, 1.5, -2.0, 0, 0, 0, 0.8, -1.5, -3.5], poor: poorVerify)
+        player.apply(verified, outputID: bt.id, role: .verify)
+
+        let spatial = try XCTUnwrap(player.spatial)
+        let ver = try XCTUnwrap(player.verification)
+        XCTAssertEqual(spatial.pointCount, 3)
+
+        // 复测基准必须是原始主听位（takes.first），而非三点区域平均
+        XCTAssertEqual(ver.reference, main)
+        XCTAssertEqual(ver.reference.report.relativeDB, main.report.relativeDB)
+        XCTAssertNotEqual(ver.reference.report.relativeDB, spatial.report.relativeDB)
+        XCTAssertEqual(ver.reference.report.trusted, main.report.trusted)
+        XCTAssertTrue(spatial.report.trusted[0], "三点平均因左右可信使 31 Hz 为 true")
+        XCTAssertFalse(main.report.trusted[0], "原始主听位 31 Hz 不可信")
+        // 共同可信频段必须取主听位与复测的交集（不含 31 Hz，也不含 8k/16k）
+        XCTAssertEqual(ver.included, [1, 2, 3, 4, 5, 6, 7])
+        // 目标曲线必须为当前生效的 warm 目标
+        XCTAssertEqual(ver.targetDB, spatial.report.targetDB)
+        XCTAssertEqual(ver.targetDB, warm.targetDB(for: SpeakerProbe.bands))
+        XCTAssertNotEqual(ver.targetDB, main.report.targetDB)
+
+        // AcousticSummary 分段 RMS：复测前/后严格取自 verification.reference / measured 共同可信段，不把区域平均当作复测前
+        let summary = AcousticSummary(report: spatial.report,
+                                      verification: ver,
+                                      predictedDB: player.predictedRelativeDB,
+                                      spatial: spatial)
+        let allMetric = try XCTUnwrap(summary.bandMetrics.first { $0.id == "all" })
+        XCTAssertEqual(try XCTUnwrap(allMetric.verifiedBeforeRMS), ver.beforeRMS, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(allMetric.verifiedRMS), ver.afterRMS, accuracy: 1e-9)
+        XCTAssertNotEqual(try XCTUnwrap(allMetric.originalRMS), ver.beforeRMS)
+
+        // 文字报告区分区域平均与主听位复测
+        let reportText = AcousticSummary.exportText(gains: player.gains,
+                                                    preampDB: player.preampDB,
+                                                    speakerName: bt.name,
+                                                    report: spatial.report,
+                                                    verification: ver,
+                                                    predictedDB: player.predictedRelativeDB,
+                                                    spatial: spatial,
+                                                    profile: warm)
+        XCTAssertTrue(reportText.contains("3 点区域平均"))
+        XCTAssertTrue(reportText.contains("主听位复测"))
+        XCTAssertTrue(reportText.contains("不推及 3 点全区"))
+
+        // 多点 + 复测快照同时保留区域平均（relativeDB/trusted）、主听位基准（mainDB/mainTrusted）与复测（verifiedDB/verifiedTrusted）
+        let json = try XCTUnwrap(AcousticSummary.exportSnapshotJSON(
+            report: spatial.report,
+            gains: player.gains,
+            preampDB: player.preampDB,
+            profile: warm,
+            pointCount: spatial.pointCount,
+            predictedDB: player.predictedRelativeDB,
+            verification: ver
+        ))
+        let dict = try parseJSONObject(json)
+        XCTAssertEqual(dict["format"] as? String, "AutoEQ.mobile.snapshot.1")
+        XCTAssertEqual(dict["pointCount"] as? Int, 3)
+        XCTAssertEqual(dict["trusted"] as? [Bool], spatial.report.trusted)
+        XCTAssertEqual(dict["mainTrusted"] as? [Bool], main.report.trusted)
+        XCTAssertEqual(dict["verifiedTrusted"] as? [Bool], verified.report.trusted)
+        let areaDB = try XCTUnwrap(dict["relativeDB"] as? [Double])
+        let mainDB = try XCTUnwrap(dict["mainDB"] as? [Double])
+        let verifiedDB = try XCTUnwrap(dict["verifiedDB"] as? [Double])
+        XCTAssertEqual(areaDB.count, 10)
+        XCTAssertEqual(mainDB.count, 10)
+        XCTAssertEqual(verifiedDB.count, 10)
+        XCTAssertNotEqual(areaDB, mainDB)
+        for i in 0..<10 {
+            XCTAssertEqual(mainDB[i], (main.report.relativeDB[i] * 100).rounded() / 100, accuracy: 1e-6)
+            XCTAssertEqual(verifiedDB[i], (verified.report.relativeDB[i] * 100).rounded() / 100, accuracy: 1e-6)
+        }
+        XCTAssertFalse(json.contains(bt.name))
+
+        // 不可信缺口分段检查：折线不得跨过不可信频段连接
+        XCTAssertEqual(MeasurementCard.contiguousSegments(for: [0, 1, 3, 4, 5, 8]), [[0, 1], [3, 4, 5], [8]])
+        XCTAssertEqual(MeasurementCard.contiguousSegments(for: []), [])
+    }
+
+    @MainActor
+    func testSyntheticExportFixturesEmitBase64ForCrossPlatformVerification() throws {
+        // 仅使用测试内合成匿名数据，绝无真实设备或测量信息
+        let bt = LocalPlayer.Output(id: "synthetic-fixture", name: "Synthetic Speaker", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let main = makeTake(offsets: [0, -1.2, 5.4, -3.6, 0, 0, 0, 2.4, -2.2, -3.5], poor: poorMain)
+        let left = makeTake(offsets: [-1.0, -1.0, 3.2, 1.2, 0, 0, 0, 1.4, -1.8, -2.5], poor: allTrusted)
+        let right = makeTake(offsets: [-0.8, -0.9, 3.8, 1.5, 0, 0, 0, 1.6, -1.6, -2.4], poor: allTrusted)
+        player.apply(main, outputID: bt.id, role: .main)
+        player.apply(left, outputID: bt.id, role: .extraPoint)
+        player.apply(right, outputID: bt.id, role: .extraPoint)
+
+        let poorVerify = [false, false, false, false, false, false, false, false, true, true]
+        let verified = makeTake(offsets: [0, -0.4, 1.1, -1.2, 0, 0, 0, 0.5, -1.4, -3.0], poor: poorVerify)
+        player.apply(verified, outputID: bt.id, role: .verify)
+
+        let spatial = try XCTUnwrap(player.spatial)
+        let ver = try XCTUnwrap(player.verification)
+
+        let snapshotJSON = try XCTUnwrap(AcousticSummary.exportSnapshotJSON(
+            report: spatial.report,
+            gains: player.gains,
+            preampDB: player.preampDB,
+            profile: player.targetProfile,
+            pointCount: spatial.pointCount,
+            predictedDB: player.predictedRelativeDB,
+            verification: ver
+        ))
+        let peqText = try XCTUnwrap(AcousticSummary.exportParametricEQ(
+            gains: player.gains,
+            referenceSampleRate: Double(main.rate)
+        ))
+
+        let jsonBase64 = Data(snapshotJSON.utf8).base64EncodedString()
+        let peqBase64 = Data(peqText.utf8).base64EncodedString()
+        XCTAssertFalse(jsonBase64.isEmpty)
+        XCTAssertFalse(peqBase64.isEmpty)
+        XCTAssertFalse(jsonBase64.contains("\n"))
+        XCTAssertFalse(peqBase64.contains("\n"))
+        XCTAssertEqual(String(data: try XCTUnwrap(Data(base64Encoded: jsonBase64)), encoding: .utf8), snapshotJSON)
+        XCTAssertEqual(String(data: try XCTUnwrap(Data(base64Encoded: peqBase64)), encoding: .utf8), peqText)
+
+        print("AUTOEQ_FIXTURE_JSON=\(jsonBase64)")
+        print("AUTOEQ_FIXTURE_PEQ=\(peqBase64)")
     }
 }
