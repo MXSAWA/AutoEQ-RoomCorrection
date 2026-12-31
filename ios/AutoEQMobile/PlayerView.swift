@@ -315,9 +315,9 @@ struct PlayerView: View {
 
     private var footerNote: String {
         #if AUTOEQ_MEDIA_OUTPUT
-        return "应用内试听作用于参考信号与本地音频，不修改原文件。其他 App 的音乐可在「应用」使用接收面板（部分 App 与系统声音不支持），或导出 ParametricEQ.txt。"
+        return "应用内调音与试听作用于参考信号和本地音频，不修改原文件。其他 App 音乐可在「应用」导出 ParametricEQ.txt 给兼容接收器；自带接收面板为实验原型（未通过真机与分发验证），不保证兼容所有第三方 App。"
         #else
-        return "应用内试听作用于参考信号与本地音频，不修改原文件，也不处理系统声音。其他 App 可在「应用」导出 ParametricEQ.txt，交给 iOS 27 外部 EQ 接收 App。"
+        return "本版提供应用内调音、试听，并在「应用」导出 ParametricEQ.txt 给兼容的外部 EQ 接收器；不修改原文件，也不直接接管系统声音。"
         #endif
     }
 
@@ -1431,7 +1431,7 @@ struct PlayerView: View {
             #if AUTOEQ_MEDIA_OUTPUT
             mediaOutputCard
             #else
-            Text("本版本支持应用内试听并导出 ParametricEQ.txt；系统音频接收需使用 iOS 27 媒体输出版。")
+            Text("本版支持应用内调音、试听，并导出 ParametricEQ.txt 或复制纯参数给兼容的外部 EQ 接收器；不支持直接接管其他 App 音频。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1536,6 +1536,10 @@ struct PlayerView: View {
                 telemetry: guidance == nil ? "可开启" : "未就绪",
                 telemetryColor: guidance == nil ? StudioTheme.accent : StudioTheme.amber
             )
+            Text("实验原型 · 未通过真机与分发验证")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(StudioTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
             if let output, output.isBluetooth {
                 Text("将绑定当前蓝牙输出「\(output.name)」与完整十段 EQ（含匹配预衰减）。进入面板后需手动点「开启系统音频接收」，再在控制中心选择 AutoEQ。")
                     .font(.caption)
@@ -1578,7 +1582,7 @@ struct PlayerView: View {
                     .foregroundStyle(StudioTheme.amber)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("接收时请勿再叠加外部 EQ；复测前先在面板点「停止」并切回物理蓝牙音箱。并非所有 App 和系统声音都能被处理。")
+            Text("实验原型暂不满足公开分发要求，接收时请勿叠加外部 EQ；复测前先在面板点「停止」并切回物理蓝牙音箱，不保证兼容所有第三方 App 与系统声音。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2479,9 +2483,24 @@ struct ExternalEQParameterKey: Equatable, Sendable {
     }
 }
 
+enum ExternalEQTarget: String, CaseIterable, Identifiable, Sendable {
+    case genericFile
+    case audiomaxxer
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .genericFile: "通用参数文件"
+        case .audiomaxxer: "Audiomaxxer"
+        }
+    }
+}
+
 enum ExternalEQFeedback: Equatable, Sendable {
     case saved(fileName: String, payload: AcousticSummary.ParametricEQPayload)
     case copied(payload: AcousticSummary.ParametricEQPayload)
+    case copiedAudiomaxxerFilters(export: AcousticSummary.ParametricEQPayload.AudiomaxxerExport)
     case cancelled
     case failed(String)
 
@@ -2490,21 +2509,20 @@ enum ExternalEQFeedback: Equatable, Sendable {
         case .saved(let fileName, let payload):
             let gain = payload.preampDisplayText
             if !payload.isWithinAudiomaxxerGainRange {
-                return "已保存 \(fileName)（Preamp \(gain)）。低于 Audiomaxxer 下限 -12.0 dB，请勿截断；请先减小提升再导出，或改用自动读 Preamp 的接收器。"
+                return "已保存 \(fileName)（含 Preamp \(gain) 与 \(payload.filterCount) 段 Filter，尚未生效）。可供自动读取 Preamp 的接收器导入；低于 Audiomaxxer 下限 -12.0 dB，请勿截断。"
             }
-            if payload.normalizedPreampDB == 0 {
-                return "已保存 \(fileName)（Preamp \(gain)）。自动读 Preamp 的接收器直接导入即可；Audiomaxxer 请改用复制，并将全局 Gain 复位为 \(gain)。"
-            }
-            return "已保存 \(fileName)（Preamp \(gain)）。自动读 Preamp 的接收器直接导入，勿重复衰减；Audiomaxxer 请改用复制并设全局 Gain 为 \(gain)（保留负号）。"
+            return "已保存 \(fileName)（含 Preamp \(gain) 与 \(payload.filterCount) 段 Filter，尚未生效）。在兼容接收器导入并切换输出后生效；自动读取 Preamp 的接收器勿重复衰减。"
         case .copied(let payload):
             let gain = payload.preampDisplayText
             if !payload.isWithinAudiomaxxerGainRange {
-                return "已复制（Preamp \(gain)）。低于 Audiomaxxer 全局 Gain 下限 -12.0 dB，请勿截断；请先减小提升再复制，或换自动读 Preamp 的接收器。"
+                return "已复制完整参数（含 Preamp \(gain) 与 \(payload.filterCount) 段 Filter，尚未生效）。适用于自动读取 Preamp 的接收器；低于 Audiomaxxer 下限 -12.0 dB，请勿截断。"
             }
-            if payload.normalizedPreampDB == 0 {
-                return "已复制。Audiomaxxer 点 ⋯ → Import 粘贴，再将全局 Gain（非单段）复位为 \(gain)。导入时已读 Preamp 的接收器不用再调。"
+            return "已复制完整参数（含 Preamp \(gain) 与 \(payload.filterCount) 段 Filter，尚未生效）。自动读取 Preamp 的接收器勿重复衰减；若用 Audiomaxxer，请切到 Audiomaxxer 页复制滤波行。"
+        case .copiedAudiomaxxerFilters(let export):
+            if export.requiresZeroReset {
+                return "已复制 \(export.filterCount) 段滤波行（不含 Preamp，尚未生效）。请在 Audiomaxxer 将全局 Gain（非单段）复位为 \(export.globalGainDisplayText)，再点 ⋯ → Import 粘贴并仅保留一套 EQ。"
             }
-            return "已复制。Audiomaxxer 点 ⋯ → Import 粘贴，再将全局 Gain（非单段）设为 \(gain)（保留负号）。导入时已读 Preamp 的接收器不用再调。"
+            return "已复制 \(export.filterCount) 段滤波行（不含 Preamp，尚未生效）。请在 Audiomaxxer 将全局 Gain（非单段）设为 \(export.globalGainDisplayText)（保留负号），再点 ⋯ → Import 粘贴并仅保留一套 EQ。"
         case .cancelled:
             return "已取消导出，未保存文件。"
         case .failed(let message):
@@ -2516,6 +2534,8 @@ enum ExternalEQFeedback: Equatable, Sendable {
         switch self {
         case .saved(_, let payload), .copied(let payload):
             return payload.isWithinAudiomaxxerGainRange ? StudioTheme.accent : StudioTheme.amber
+        case .copiedAudiomaxxerFilters:
+            return StudioTheme.accent
         case .cancelled:
             return StudioTheme.muted
         case .failed:
@@ -2531,6 +2551,9 @@ struct ExternalEQCard: View {
     let onOpenTune: (() -> Void)?
     let onOpenPresets: (() -> Void)?
 
+    @State private var target: ExternalEQTarget
+    @State private var cachedKey: ExternalEQParameterKey
+    @State private var cachedPayload: AcousticSummary.ParametricEQPayload?
     @State private var exportSnapshot: ParametricEQExportSnapshot?
     @State private var showingExporter = false
     @State private var feedback: ExternalEQFeedback?
@@ -2539,6 +2562,7 @@ struct ExternalEQCard: View {
     init(gains: [Float],
          referenceSampleRate: Double? = nil,
          canExport: Bool = true,
+         initialTarget: ExternalEQTarget = .genericFile,
          onOpenTune: (() -> Void)? = nil,
          onOpenPresets: (() -> Void)? = nil) {
         self.gains = gains
@@ -2546,10 +2570,17 @@ struct ExternalEQCard: View {
         self.canExport = canExport
         self.onOpenTune = onOpenTune
         self.onOpenPresets = onOpenPresets
+        let key = ExternalEQParameterKey(gains: gains, referenceSampleRate: referenceSampleRate)
+        _target = State(initialValue: initialTarget)
+        _cachedKey = State(initialValue: key)
+        _cachedPayload = State(initialValue: AcousticSummary.parametricEQPayload(
+            gains: gains,
+            referenceSampleRate: referenceSampleRate
+        ))
     }
 
-    private var payload: AcousticSummary.ParametricEQPayload? {
-        AcousticSummary.parametricEQPayload(gains: gains, referenceSampleRate: referenceSampleRate)
+    nonisolated static func canCopyAudiomaxxer(payload: AcousticSummary.ParametricEQPayload?, canExport: Bool) -> Bool {
+        canExport && payload?.audiomaxxerExport != nil
     }
 
     private var parameterKey: ExternalEQParameterKey {
@@ -2557,7 +2588,10 @@ struct ExternalEQCard: View {
     }
 
     var body: some View {
-        let current = payload
+        let key = parameterKey
+        let current = (cachedKey == key)
+            ? cachedPayload
+            : AcousticSummary.parametricEQPayload(gains: gains, referenceSampleRate: referenceSampleRate)
         let telemetry: String = {
             guard let current else { return "未设置" }
             return "Preamp \(current.preampDisplayText) · \(current.filterCount) 段"
@@ -2569,56 +2603,23 @@ struct ExternalEQCard: View {
 
         VStack(alignment: .leading, spacing: 12) {
             StudioCardHeader(
-                title: "导出 ParametricEQ.txt",
+                title: "导出给外部 EQ 接收器",
                 systemImage: "square.and.arrow.up",
                 telemetry: telemetry,
                 telemetryColor: telemetryColor
             )
 
             if let current {
-                if current.isWithinAudiomaxxerGainRange {
-                    let gainHint = current.normalizedPreampDB == 0
-                        ? "复位为 \(current.preampDisplayText)"
-                        : "设为 \(current.preampDisplayText)（保留负号）"
-                    Text("纯英文参量 EQ（本次 \(current.filterCount) / 10 段非零，Q 1.41）。通用接收器可保存文件；Audiomaxxer 请复制粘贴，并将全局 Gain \(gainHint)。")
-                        .font(.caption)
-                        .foregroundStyle(StudioTheme.muted)
-                        .fixedSize(horizontal: false, vertical: true)
+                StudioSegmentedControl(
+                    options: ExternalEQTarget.allCases,
+                    selection: $target,
+                    label: { $0.title }
+                )
+
+                if target == .genericFile {
+                    genericFileSection(current)
                 } else {
-                    Text("当前 Preamp \(current.preampDisplayText) 低于 Audiomaxxer 下限 -12.0 dB，请勿截断；请先减小提升，或换自动读 Preamp 的接收器。")
-                        .font(.caption)
-                        .foregroundStyle(StudioTheme.amber)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                AdaptiveActionRow(spacing: 8) {
-                    Button {
-                        guard canExport,
-                              let frozen = AcousticSummary.parametricEQPayload(
-                                gains: gains,
-                                referenceSampleRate: referenceSampleRate
-                              ) else { return }
-                        exportSnapshot = ParametricEQExportSnapshot(payload: frozen)
-                        showingExporter = true
-                    } label: {
-                        Label("保存 ParametricEQ.txt", systemImage: "doc.badge.arrow.up")
-                    }
-                    .buttonStyle(StudioPrimaryButtonStyle())
-                    .disabled(!canExport)
-
-                    Button {
-                        guard canExport,
-                              let frozen = AcousticSummary.parametricEQPayload(
-                                gains: gains,
-                                referenceSampleRate: referenceSampleRate
-                              ) else { return }
-                        UIPasteboard.general.string = frozen.text
-                        feedback = .copied(payload: frozen)
-                    } label: {
-                        Label("复制纯参数", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(StudioGlassButtonStyle())
-                    .disabled(!canExport)
+                    audiomaxxerSection(current)
                 }
 
                 if !canExport {
@@ -2673,25 +2674,9 @@ struct ExternalEQCard: View {
                     )
             }
 
-            DisclosureGroup(isExpanded: $showGuide) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("• 先选中真实蓝牙音箱作为输出，再保存或复制。")
-                    Text("• 通用文件导入：保存 ParametricEQ.txt 后导入接收 App；已自动读 Preamp 时勿重复衰减。")
-                    Text("• Audiomaxxer（菜单粘贴）：仅保留一层 EQ，点 ⋯ → Import 粘贴（忽略 Preamp）；再将全局 Gain（非单段 Gain）按原符号设为提示值（0.0 dB 也要复位）并保存设备配置。App Store 版需一次性购买，地区可用性可能不同。")
-                    Text("• 播放与复测：在控制中心选对应接收输出生效（部分视频或通话不走此路径）。恢复原声或复测前先切回物理蓝牙音箱，避免二次校正；实际效果以接收 App 版本为准。")
-                }
-                .font(.caption)
-                .foregroundStyle(StudioTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.top, 6)
-            } label: {
-                Text("在第三方音乐 App 中使用（iOS 27 外部 EQ）")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(StudioTheme.accent)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: true)
+            if let current {
+                guideDisclosure(for: current)
             }
-            .tint(StudioTheme.accent)
         }
         .padding(14)
         .studioGlassCard()
@@ -2722,7 +2707,15 @@ struct ExternalEQCard: View {
             exportSnapshot = nil
             feedback = .cancelled
         }
-        .onChange(of: parameterKey) { _, _ in
+        .onChange(of: parameterKey) { _, nextKey in
+            cachedKey = nextKey
+            cachedPayload = AcousticSummary.parametricEQPayload(
+                gains: gains,
+                referenceSampleRate: referenceSampleRate
+            )
+            feedback = nil
+        }
+        .onChange(of: target) { _, _ in
             feedback = nil
         }
         .onChange(of: canExport) { _, allowed in
@@ -2731,5 +2724,178 @@ struct ExternalEQCard: View {
                 exportSnapshot = nil
             }
         }
+    }
+
+    @ViewBuilder
+    private func genericFileSection(_ current: AcousticSummary.ParametricEQPayload) -> some View {
+        Text("含 1 条 Preamp（\(current.preampDisplayText)）与 \(current.filterCount) 条非零 Filter（Q 1.41）。自动读取前级的接收器直接导入即可，勿重复衰减。")
+            .font(.caption)
+            .foregroundStyle(StudioTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+
+        AdaptiveActionRow(spacing: 8) {
+            Button {
+                guard canExport,
+                      let frozen = AcousticSummary.parametricEQPayload(
+                        gains: gains,
+                        referenceSampleRate: referenceSampleRate
+                      ) else { return }
+                exportSnapshot = ParametricEQExportSnapshot(payload: frozen)
+                showingExporter = true
+            } label: {
+                Label("保存 ParametricEQ.txt", systemImage: "doc.badge.arrow.up")
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+            .disabled(!canExport)
+
+            Button {
+                guard canExport,
+                      let frozen = AcousticSummary.parametricEQPayload(
+                        gains: gains,
+                        referenceSampleRate: referenceSampleRate
+                      ) else { return }
+                UIPasteboard.general.string = frozen.text
+                feedback = .copied(payload: frozen)
+            } label: {
+                Label("复制完整文本", systemImage: "doc.on.doc")
+            }
+            .buttonStyle(StudioGlassButtonStyle())
+            .disabled(!canExport)
+        }
+    }
+
+    @ViewBuilder
+    private func audiomaxxerSection(_ current: AcousticSummary.ParametricEQPayload) -> some View {
+        switch current.audiomaxxerResolution {
+        case .ready(let amx):
+            VStack(alignment: .leading, spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("全局 Gain（手动设置）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(StudioTheme.muted)
+                        Spacer(minLength: 6)
+                        Text(amx.globalGainDisplayText)
+                            .font(.title3.weight(.bold).monospacedDigit())
+                            .foregroundStyle(StudioTheme.accent)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("全局 Gain（手动设置）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(StudioTheme.muted)
+                        Text(amx.globalGainDisplayText)
+                            .font(.title3.weight(.bold).monospacedDigit())
+                            .foregroundStyle(StudioTheme.accent)
+                    }
+                }
+                Text(amx.requiresZeroReset
+                     ? "无正向提升，请在 Audiomaxxer 明确复位为 0.0 dB。"
+                     : "按原负号设为 \(amx.globalGainDisplayText)，避免剪辑或音量偏差。")
+                    .font(.caption)
+                    .foregroundStyle(StudioTheme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(StudioTheme.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(StudioTheme.activeBorder, lineWidth: 1)
+                    .allowsHitTesting(false)
+            )
+
+            Button {
+                guard canExport,
+                      let frozenAmx = AcousticSummary.parametricEQPayload(
+                        gains: gains,
+                        referenceSampleRate: referenceSampleRate
+                      )?.audiomaxxerExport else { return }
+                UIPasteboard.general.string = frozenAmx.filterOnlyText
+                feedback = .copiedAudiomaxxerFilters(export: frozenAmx)
+            } label: {
+                Label("复制仅 Filter 行（\(amx.filterCount) 段）", systemImage: "doc.on.doc.fill")
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+            .disabled(!canExport)
+
+        case .blocked(let reason):
+            let reasonText: String = {
+                switch reason {
+                case .preampOutOfRange:
+                    return "前级 \(current.preampDisplayText) 超出 Audiomaxxer 范围（-12.0 至 0.0 dB），已禁用专属复制且未改当前方案。请先减小正向提升，或切回「通用参数文件」。"
+                case .invalidPayload:
+                    return "当前导出载荷无效或不完整，已禁用 Audiomaxxer 专属复制。请核对「方案」参数或改用「通用参数文件」。"
+                }
+            }()
+
+            Text(reasonText)
+                .font(.caption)
+                .foregroundStyle(StudioTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(StudioTheme.field, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(StudioTheme.amber.opacity(0.45), lineWidth: 0.9)
+                        .allowsHitTesting(false)
+                )
+
+            Button {} label: {
+                Label("复制仅 Filter 行（当前不可用）", systemImage: "doc.on.doc")
+            }
+            .buttonStyle(StudioPrimaryButtonStyle())
+            .disabled(true)
+
+            AdaptiveActionRow(spacing: 8) {
+                if let onOpenTune {
+                    Button {
+                        onOpenTune()
+                    } label: {
+                        Label("前往「方案」减小提升", systemImage: "slider.horizontal.3")
+                    }
+                    .buttonStyle(StudioGlassButtonStyle(active: true))
+                    .disabled(!canExport)
+                }
+
+                Button {
+                    target = .genericFile
+                } label: {
+                    Label("切回通用参数文件", systemImage: "doc.text")
+                }
+                .buttonStyle(StudioGlassButtonStyle())
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func guideDisclosure(for current: AcousticSummary.ParametricEQPayload) -> some View {
+        DisclosureGroup(isExpanded: $showGuide) {
+            VStack(alignment: .leading, spacing: 6) {
+                if target == .genericFile {
+                    Text("1. 先在设备输出选中目标蓝牙音箱，再保存或复制（导出不会修改系统音频）。")
+                    Text("2. 在支持导入的外部 EQ 接收器载入；自动读取 Preamp 的接收器勿重复衰减。")
+                    Text("3. 在控制中心切到对应接收输出，用原播放 App 低音量确认；恢复原声或复测前先切回物理蓝牙音箱。")
+                } else {
+                    Text("1. 先在设备输出选中原蓝牙音箱。")
+                    Text("2. 在 Audiomaxxer 仅保留一套 EQ，先将全局 Gain（非单段）设为上方数值（0.0 dB 也要复位）。")
+                    Text("3. 点 ⋯ → Import 粘贴滤波行，核对非零段数为 \(current.filterCount) 段（AutoEQ 最多 10 段，Audiomaxxer 单次最多 16 段）。")
+                    Text("4. 在控制中心选择 Audiomaxxer，回原播放 App 低音量确认；恢复原声或复测前切回物理蓝牙音箱。")
+                    Text("注：复制不会自动应用到系统；地区可用性与旧版界面可能存在差异，以实机为准。")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(StudioTheme.muted)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.top, 6)
+        } label: {
+            Text(target == .genericFile ? "通用接收器使用步骤" : "Audiomaxxer 操作步骤")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(StudioTheme.accent)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .tint(StudioTheme.accent)
     }
 }

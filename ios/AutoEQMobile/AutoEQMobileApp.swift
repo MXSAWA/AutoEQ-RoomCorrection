@@ -19,6 +19,8 @@ struct AutoEQMobileApp: App {
                     BluetoothStudioRoot(initialTab: .listen)
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-export") {
                     NavigationStack { PreviewExportView() }
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-receiver") {
+                    NavigationStack { PreviewExportView(initialTarget: .audiomaxxer) }
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-import") {
                     PreviewImportView()
                 } else {
@@ -429,6 +431,8 @@ private struct PreviewReportView: View {
 /// Simulator-only screenshot page: synthetic non-zero 10-band gains rendered by the real ExternalEQCard.
 /// Does not modify real state, read/write clipboard, play audio, or trigger real export.
 private struct PreviewExportView: View {
+    var initialTarget: ExternalEQTarget = .genericFile
+
     // Synthetic finite 10-band gains (31 Hz–16 kHz, dB) containing both boosts and cuts.
     private static let sampleGains: [Float] = [0, 2.2, -3.4, -1.8, 0.5, 0, 1.2, 1.8, -1.5, 0]
 
@@ -445,7 +449,9 @@ private struct PreviewExportView: View {
                             Text("模拟数据预览")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(StudioTheme.accent)
-                            Text("仅用于检验非空参量 EQ 导出界面，不修改真实状态，也不触发文件导出或剪贴板写入。")
+                            Text(initialTarget == .audiomaxxer
+                                 ? "仅用于检验 Audiomaxxer 接收器导出界面，不修改真实状态，也不触发剪贴板写入。"
+                                 : "仅用于检验非空参量 EQ 导出界面，不修改真实状态，也不触发文件导出或剪贴板写入。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -459,6 +465,7 @@ private struct PreviewExportView: View {
                         gains: Self.sampleGains,
                         referenceSampleRate: 48_000,
                         canExport: true,
+                        initialTarget: initialTarget,
                         onOpenTune: nil
                     )
                     .allowsHitTesting(false)
@@ -466,7 +473,7 @@ private struct PreviewExportView: View {
                 .padding(16)
             }
         }
-        .navigationTitle("导出参量 EQ")
+        .navigationTitle(initialTarget == .audiomaxxer ? "Audiomaxxer 导出" : "导出参量 EQ")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

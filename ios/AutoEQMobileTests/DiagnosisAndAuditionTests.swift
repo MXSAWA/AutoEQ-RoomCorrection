@@ -781,7 +781,7 @@ final class ParametricEQExportTests: XCTestCase {
         XCTAssertFalse(nanPayload.isWithinAudiomaxxerGainRange)
     }
 
-    func testExternalEQExportSnapshotAndFeedbackBranches() {
+    func testExternalEQExportSnapshotAndFeedbackBranches() throws {
         let negative = AcousticSummary.ParametricEQPayload(
             text: "Preamp: -4.1 dB\nFilter 1: ON PK Fc 500 Hz Gain 2.6 dB Q 1.41",
             preampDB: -4.1,
@@ -798,19 +798,18 @@ final class ParametricEQExportTests: XCTestCase {
             filterCount: 1
         )
 
-        // 复制反馈：保留负号、0.0 dB 复位、超出 -12 dB 下限不截断，且不得出现「绝对值/绝对范围」歧义
+        // 通用完整复制：保留 Preamp 与 Filter，区分尚未生效，且不得出现「绝对值/绝对范围」歧义
         let copiedNeg = ExternalEQFeedback.copied(payload: negative).text
         XCTAssertTrue(copiedNeg.contains("-4.1 dB"))
         XCTAssertFalse(copiedNeg.contains("+4.1"))
         XCTAssertFalse(copiedNeg.contains("绝对值"))
         XCTAssertFalse(copiedNeg.contains("绝对范围"))
-        XCTAssertTrue(copiedNeg.contains("⋯ → Import"))
-        XCTAssertTrue(copiedNeg.contains("全局 Gain"))
         XCTAssertTrue(copiedNeg.contains("Preamp"))
+        XCTAssertTrue(copiedNeg.contains("尚未生效"))
 
         let copiedZero = ExternalEQFeedback.copied(payload: zero).text
         XCTAssertTrue(copiedZero.contains("0.0 dB"))
-        XCTAssertTrue(copiedZero.contains("复位"))
+        XCTAssertTrue(copiedZero.contains("尚未生效"))
         XCTAssertFalse(copiedZero.contains("绝对值"))
 
         let copiedOver = ExternalEQFeedback.copied(payload: overLimit).text
@@ -818,19 +817,39 @@ final class ParametricEQExportTests: XCTestCase {
         XCTAssertTrue(copiedOver.contains("-12.0 dB"))
         XCTAssertFalse(copiedOver.contains("绝对值"))
 
+        // Audiomaxxer 专属滤波行复制反馈：仅 Filter、不含 Preamp、精确负号或 0.0 dB 复位，明确尚未生效
+        let amxNeg = try XCTUnwrap(negative.audiomaxxerExport)
+        let amxCopiedNeg = ExternalEQFeedback.copiedAudiomaxxerFilters(export: amxNeg).text
+        XCTAssertTrue(amxCopiedNeg.contains("-4.1 dB"))
+        XCTAssertFalse(amxCopiedNeg.contains("+4.1"))
+        XCTAssertFalse(amxCopiedNeg.contains("绝对值"))
+        XCTAssertFalse(amxCopiedNeg.contains("绝对范围"))
+        XCTAssertTrue(amxCopiedNeg.contains("⋯ → Import"))
+        XCTAssertTrue(amxCopiedNeg.contains("全局 Gain"))
+        XCTAssertTrue(amxCopiedNeg.contains("不含 Preamp"))
+        XCTAssertTrue(amxCopiedNeg.contains("尚未生效"))
+
+        let amxZero = try XCTUnwrap(zero.audiomaxxerExport)
+        let amxCopiedZero = ExternalEQFeedback.copiedAudiomaxxerFilters(export: amxZero).text
+        XCTAssertTrue(amxCopiedZero.contains("0.0 dB"))
+        XCTAssertTrue(amxCopiedZero.contains("复位"))
+        XCTAssertTrue(amxCopiedZero.contains("尚未生效"))
+        XCTAssertFalse(amxCopiedZero.contains("绝对值"))
+
         // 冻结快照：保存回调引用导出时冻结的 payload，不受后续新方案影响
         let frozen = ParametricEQExportSnapshot(payload: negative)
         XCTAssertEqual(frozen.document.text, negative.text)
         let savedFrozen = ExternalEQFeedback.saved(fileName: "ParametricEQ.txt", payload: frozen.payload).text
         XCTAssertTrue(savedFrozen.contains("ParametricEQ.txt"))
         XCTAssertTrue(savedFrozen.contains("-4.1 dB"))
+        XCTAssertTrue(savedFrozen.contains("尚未生效"))
         XCTAssertFalse(savedFrozen.contains("0.0 dB"))
         XCTAssertFalse(savedFrozen.contains("+4.1"))
         XCTAssertFalse(savedFrozen.contains("绝对值"))
 
         let savedZero = ExternalEQFeedback.saved(fileName: "ParametricEQ.txt", payload: zero).text
         XCTAssertTrue(savedZero.contains("0.0 dB"))
-        XCTAssertTrue(savedZero.contains("复位"))
+        XCTAssertTrue(savedZero.contains("尚未生效"))
 
         let savedOver = ExternalEQFeedback.saved(fileName: "ParametricEQ.txt", payload: overLimit).text
         XCTAssertTrue(savedOver.contains("-12.5 dB"))
@@ -840,7 +859,11 @@ final class ParametricEQExportTests: XCTestCase {
         XCTAssertTrue(ExternalEQFeedback.cancelled.text.contains("取消"))
         XCTAssertTrue(ExternalEQFeedback.failed("磁盘已满").text.contains("磁盘已满"))
 
-        // 参数键变化检测：预设切换或采样率变化必须触发过期反馈清除
+        // 接收器切换选项与参数键变化检测：预设切换或采样率变化必须触发过期反馈清除
+        XCTAssertEqual(ExternalEQTarget.allCases, [.genericFile, .audiomaxxer])
+        XCTAssertEqual(ExternalEQTarget.genericFile.title, "通用参数文件")
+        XCTAssertEqual(ExternalEQTarget.audiomaxxer.title, "Audiomaxxer")
+
         let keyA = ExternalEQParameterKey(gains: [0, 0, -3.0, 0, 0, 0, 0, 0, 0, 0], referenceSampleRate: 48_000)
         let keyB = ExternalEQParameterKey(gains: [0, 0, -2.5, 0, 0, 0, 0, 0, 0, 0], referenceSampleRate: 48_000)
         let keyRate = ExternalEQParameterKey(gains: [0, 0, -3.0, 0, 0, 0, 0, 0, 0, 0], referenceSampleRate: 44_100)
@@ -849,6 +872,153 @@ final class ParametricEQExportTests: XCTestCase {
         let keyNan1 = ExternalEQParameterKey(gains: [.nan], referenceSampleRate: .nan)
         let keyNan2 = ExternalEQParameterKey(gains: [.nan], referenceSampleRate: .nan)
         XCTAssertEqual(keyNan1, keyNan2)
+    }
+
+    func testAudiomaxxerDerivedExportPreservesExactFiltersAndEnforcesBoundaries() throws {
+        // 1. 最大十段真实导出：通用载荷保留 Preamp，Audiomaxxer 派生精确省略 Preamp 并完整保留十段顺序与 Q 1.41
+        let allTenGains: [Float] = [-2.0, 1.5, -3.0, 2.0, -1.0, 1.2, -0.8, 1.8, -1.5, -2.5]
+        let tenPayload = try XCTUnwrap(AcousticSummary.parametricEQPayload(gains: allTenGains, referenceSampleRate: 48_000))
+        let tenParsed = try parseParametricEQ(tenPayload.text)
+        XCTAssertEqual(tenParsed.filters.count, 10)
+        XCTAssertEqual(tenParsed.filters.map(\.frequencyHz), [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000])
+        XCTAssertTrue(tenParsed.filters.allSatisfy { $0.qToken == "1.41" })
+
+        let tenAmx = try XCTUnwrap(tenPayload.audiomaxxerExport)
+        XCTAssertNil(tenPayload.audiomaxxerBlockedReason)
+        XCTAssertEqual(tenAmx.filterCount, 10)
+        XCTAssertLessThanOrEqual(tenAmx.filterCount, AcousticSummary.ParametricEQPayload.audiomaxxerMaxBandCount)
+        XCTAssertEqual(tenAmx.globalGainDisplayText, tenPayload.preampDisplayText)
+        XCTAssertLessThan(tenAmx.globalGainDB, 0)
+        XCTAssertFalse(tenAmx.requiresZeroReset)
+        XCTAssertFalse(tenAmx.filterOnlyText.contains("Preamp:"))
+
+        let expectedFilterBlock = tenPayload.text.components(separatedBy: "\n").dropFirst().joined(separator: "\n")
+        XCTAssertEqual(tenAmx.filterOnlyText, expectedFilterBlock, "Audiomaxxer 派生必须直接复用同一导出载荷的滤波行，保留编号、格式与顺序")
+        let amxLines = tenAmx.filterOnlyText.components(separatedBy: "\n")
+        XCTAssertEqual(amxLines.count, 10)
+        XCTAssertTrue(amxLines.first?.hasPrefix("Filter 1: ON PK Fc 31 Hz ") == true)
+        XCTAssertTrue(amxLines.last?.hasPrefix("Filter 10: ON PK Fc 16000 Hz ") == true)
+        XCTAssertTrue(amxLines.allSatisfy { $0.hasSuffix(" Q 1.41") })
+        XCTAssertTrue(ExternalEQCard.canCopyAudiomaxxer(payload: tenPayload, canExport: true))
+        XCTAssertFalse(ExternalEQCard.canCopyAudiomaxxer(payload: tenPayload, canExport: false))
+        XCTAssertFalse(ExternalEQCard.canCopyAudiomaxxer(payload: nil, canExport: true))
+
+        // 2. 纯衰减真实导出（0.0 dB 前级）：明确标记 requiresZeroReset
+        let cutsPayload = try XCTUnwrap(AcousticSummary.parametricEQPayload(
+            gains: [-1.5, 0, -2.5, 0, -1.0, 0, 0, 0, -0.5, 0],
+            referenceSampleRate: 48_000
+        ))
+        let cutsAmx = try XCTUnwrap(cutsPayload.audiomaxxerExport)
+        XCTAssertEqual(cutsAmx.globalGainDisplayText, "0.0 dB")
+        XCTAssertEqual(cutsAmx.globalGainDB, 0)
+        XCTAssertTrue(cutsAmx.requiresZeroReset)
+        XCTAssertEqual(cutsAmx.filterCount, 4)
+        XCTAssertFalse(cutsAmx.filterOnlyText.contains("Preamp:"))
+
+        // 3. 0.1 dB 浮点精度与 [-12.0, 0.0] 边界：-0.1 / -0.04 / -12.0 允许，低于 -12.0（含 -12.04/-12.1/-12.5）禁用且不截断
+        let fineStepPayload = try XCTUnwrap(AcousticSummary.parametricEQPayload(
+            gains: [-0.1, 0.2, -0.3, 0.4, -0.5, 0.6, -0.7, 0.8, -0.9, -1.1],
+            referenceSampleRate: 48_000
+        ))
+        let fineStepAmx = try XCTUnwrap(fineStepPayload.audiomaxxerExport)
+        XCTAssertEqual(fineStepAmx.filterCount, 10)
+        XCTAssertEqual(fineStepAmx.globalGainDisplayText, fineStepPayload.preampDisplayText)
+        XCTAssertEqual(fineStepAmx.filterOnlyText, fineStepPayload.text.components(separatedBy: "\n").dropFirst().joined(separator: "\n"))
+
+        let minorNeg = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: -0.1 dB\nFilter 1: ON PK Fc 125 Hz Gain -1.0 dB Q 1.41",
+            preampDB: -0.1,
+            filterCount: 1
+        )
+        let minorNegAmx = try XCTUnwrap(minorNeg.audiomaxxerExport)
+        XCTAssertEqual(minorNegAmx.globalGainDisplayText, "-0.1 dB")
+        XCTAssertFalse(minorNegAmx.requiresZeroReset)
+
+        let negZero = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 125 Hz Gain -2.0 dB Q 1.41",
+            preampDB: -0.04,
+            filterCount: 1
+        )
+        let negZeroAmx = try XCTUnwrap(negZero.audiomaxxerExport)
+        XCTAssertEqual(negZeroAmx.globalGainDisplayText, "0.0 dB")
+        XCTAssertTrue(negZeroAmx.requiresZeroReset)
+
+        let exactLimit = AcousticSummary.ParametricEQPayload(
+            text: "Preamp: -12.0 dB\nFilter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41",
+            preampDB: -12.0,
+            filterCount: 1
+        )
+        let exactLimitAmx = try XCTUnwrap(exactLimit.audiomaxxerExport)
+        XCTAssertEqual(exactLimitAmx.globalGainDisplayText, "-12.0 dB")
+        XCTAssertFalse(exactLimitAmx.requiresZeroReset)
+        XCTAssertNil(exactLimit.audiomaxxerBlockedReason)
+        XCTAssertTrue(ExternalEQCard.canCopyAudiomaxxer(payload: exactLimit, canExport: true))
+
+        for tooLow in [(-12.04 as Float, "-12.0 dB"), (-12.1 as Float, "-12.1 dB"), (-12.5 as Float, "-12.5 dB")] {
+            let belowLimit = AcousticSummary.ParametricEQPayload(
+                text: "Preamp: \(tooLow.1)\nFilter 1: ON PK Fc 1000 Hz Gain 6.0 dB Q 1.41",
+                preampDB: tooLow.0,
+                filterCount: 1
+            )
+            XCTAssertFalse(belowLimit.isWithinAudiomaxxerGainRange)
+            XCTAssertNil(belowLimit.audiomaxxerExport)
+            XCTAssertEqual(belowLimit.audiomaxxerBlockedReason, .preampOutOfRange)
+            XCTAssertEqual(belowLimit.preampDisplayText, tooLow.1)
+            XCTAssertFalse(ExternalEQCard.canCopyAudiomaxxer(payload: belowLimit, canExport: true))
+        }
+
+        let maxBoostPayload = try XCTUnwrap(AcousticSummary.parametricEQPayload(
+            gains: Array(repeating: 6.0, count: 10),
+            referenceSampleRate: 48_000
+        ))
+        XCTAssertEqual(maxBoostPayload.filterCount, 10)
+        XCTAssertEqual(maxBoostPayload.preampDB, -11.1, accuracy: 0.15)
+        let maxBoostAmx = try XCTUnwrap(maxBoostPayload.audiomaxxerExport)
+        XCTAssertEqual(maxBoostAmx.filterCount, 10)
+        XCTAssertEqual(maxBoostAmx.globalGainDisplayText, maxBoostPayload.preampDisplayText)
+        XCTAssertFalse(maxBoostAmx.filterOnlyText.contains("Preamp:"))
+
+        // 4. 正前级、非有限、不支持频率、重复频率、错误 Q、越界/零增益、CRLF 及不完整载荷均必须禁用专属复制
+        let crlfValidForImport = "Preamp: -2.0 dB\r\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41"
+        XCTAssertNoThrow(try ParametricEQImport.parse(text: crlfValidForImport), "外部文件解析仍应兼容 CRLF")
+
+        let invalidPayloads: [AcousticSummary.ParametricEQPayload] = [
+            // 正前级不得被当作 0 dB 放行
+            .init(text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: 0.1, filterCount: 1),
+            .init(text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: 2.5, filterCount: 1),
+            .init(text: "Preamp: +1.5 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: 1.5, filterCount: 1),
+            // 非有限前级
+            .init(text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: .nan, filterCount: 1),
+            .init(text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -.infinity, filterCount: 1),
+            .init(text: "Preamp: 0.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: .infinity, filterCount: 1),
+            // 复用 ParametricEQImport.parse 严格拦截不支持频率、重复频率、错误 Q、越界 gain、零增益行与错误类型
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 400 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41\nFilter 2: ON PK Fc 500 Hz Gain -1.0 dB Q 1.41", preampDB: -2.0, filterCount: 2),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.50", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 6.1 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain -6.5 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.25 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 0.0 dB Q 1.41\nFilter 2: ON PK Fc 1000 Hz Gain -2.0 dB Q 1.41", preampDB: -2.0, filterCount: 2),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: OFF PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            // 缺项、不一致、非规范 LF 与坏输入
+            .init(text: "", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB", preampDB: -2.0, filterCount: 1),
+            .init(text: "Filter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -1.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 2),
+            .init(text: "Preamp: -2.0 dB\nFilter 2: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: crlfValidForImport, preampDB: -2.0, filterCount: 1),
+            .init(text: "\u{FEFF}Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain 1.0 dB Q 1.41", preampDB: -2.0, filterCount: 1),
+            .init(text: "Preamp: -2.0 dB\nFilter 1: ON PK Fc 500 Hz Gain nan dB Q 1.41", preampDB: -2.0, filterCount: 1),
+        ]
+        for bad in invalidPayloads {
+            XCTAssertNil(bad.audiomaxxerExport)
+            XCTAssertEqual(bad.audiomaxxerBlockedReason, .invalidPayload)
+            XCTAssertFalse(ExternalEQCard.canCopyAudiomaxxer(payload: bad, canExport: true))
+        }
+        // 正前级同时触发 isWithinAudiomaxxerGainRange == false
+        XCTAssertFalse(invalidPayloads[0].isWithinAudiomaxxerGainRange)
+        XCTAssertFalse(invalidPayloads[1].isWithinAudiomaxxerGainRange)
     }
 }
 

@@ -344,12 +344,51 @@ struct AcousticSummary: Equatable, Sendable {
 
     /// 外部参量 EQ 文件的序列化结果与摘要元数据（供 UI 与导出共用同一真源）。
     struct ParametricEQPayload: Equatable, Sendable {
-        /// Audiomaxxer 全局 Gain 滑块下限（范围 -12.0 至 +12.0 dB）。
+        /// 直接从已导出载荷派生的 Audiomaxxer 专用视图（仅保留非空 Filter 行，不含 Preamp）。
+        struct AudiomaxxerExport: Equatable, Sendable {
+            let filterOnlyText: String
+            let globalGainDisplayText: String
+            let globalGainDB: Float
+            let requiresZeroReset: Bool
+            let filterCount: Int
+        }
+
+        enum AudiomaxxerBlockedReason: Equatable, Sendable {
+            case preampOutOfRange
+            case invalidPayload
+        }
+
+        enum AudiomaxxerResolution: Equatable, Sendable {
+            case ready(AudiomaxxerExport)
+            case blocked(AudiomaxxerBlockedReason)
+        }
+
+        /// Audiomaxxer 全局 Gain 滑块下限（-12.0 dB）、AutoEQ 非正前级上限（0.0 dB）与单次粘贴上限（16 段，AutoEQ 最多 10 段）。
         static let audiomaxxerMinGainDB: Float = -12.0
+        static let audiomaxxerMaxPreampDB: Float = 0.0
+        static let audiomaxxerMaxBandCount: Int = 16
 
         let text: String
         let preampDB: Float
         let filterCount: Int
+        /// 构造时单次复用 `ParametricEQImport.parse(text:)` 完成校验与派生，避免视图重绘重复解析。
+        let audiomaxxerResolution: AudiomaxxerResolution
+
+        init(text: String, preampDB: Float, filterCount: Int) {
+            self.text = text
+            self.preampDB = preampDB
+            self.filterCount = filterCount
+            let safePreamp: Float = preampDB.isFinite ? min(0, preampDB) : 0
+            let normalized: Float = abs(safePreamp) < 0.05 ? 0 : safePreamp
+            let display = ParametricEQImport.formatPreampDB(preampDB)
+            self.audiomaxxerResolution = Self.resolveAudiomaxxer(
+                text: text,
+                preampDB: preampDB,
+                filterCount: filterCount,
+                preampDisplayText: display,
+                normalizedPreampDB: normalized
+            )
+        }
 
         /// 规整后的非正预衰减（不向 -12 dB 截断，仅规整非有限值、正值与 -0.0）。
         var normalizedPreampDB: Float {
@@ -359,13 +398,78 @@ struct AcousticSummary: Equatable, Sendable {
 
         /// 与机器文本首行 `Preamp:` 一致的 POSIX 一位小数展示（例 `"-4.1 dB"` / `"0.0 dB"`）。
         var preampDisplayText: String {
-            let posix = Locale(identifier: "en_US_POSIX")
-            return String(format: "%.1f dB", locale: posix, normalizedPreampDB)
+            ParametricEQImport.formatPreampDB(preampDB)
         }
 
-        /// 是否落在 Audiomaxxer 全局 Gain 范围（-12.0 至 +12.0 dB）内；低于 -12.0 dB 返回 false 且不截断。
+        /// 是否落在有限且非正的 Audiomaxxer 可用前级范围（-12.0 至 0.0 dB）内；正值与低于 -12.0 dB 均返回 false 且不截断。
         var isWithinAudiomaxxerGainRange: Bool {
-            preampDB.isFinite && preampDB >= Self.audiomaxxerMinGainDB
+            preampDB.isFinite
+                && preampDB >= Self.audiomaxxerMinGainDB
+                && preampDB <= Self.audiomaxxerMaxPreampDB
+        }
+
+        /// Audiomaxxer 专用派生载荷；超 [-12, 0]、非有限或不完整/不合规载荷返回 nil。
+        var audiomaxxerExport: AudiomaxxerExport? {
+            if case .ready(let export) = audiomaxxerResolution { return export }
+            return nil
+        }
+
+        /// 禁用 Audiomaxxer 专属复制的原因；可用时返回 nil。
+        var audiomaxxerBlockedReason: AudiomaxxerBlockedReason? {
+            if case .blocked(let reason) = audiomaxxerResolution { return reason }
+            return nil
+        }
+
+        /// 复用 `ParametricEQImport.parse(text:)` 校验标准十段纯英文载荷，并核对规范 LF、行数、首行、非零段数与前级一致；
+        /// 原样保留 Filter 行字符串，不重新拟合，不截断越界前级。
+        private static func resolveAudiomaxxer(
+            text: String,
+            preampDB: Float,
+            filterCount: Int,
+            preampDisplayText: String,
+            normalizedPreampDB: Float
+        ) -> AudiomaxxerResolution {
+            guard preampDB.isFinite,
+                  preampDB <= Self.audiomaxxerMaxPreampDB,
+                  filterCount > 0,
+                  filterCount <= ParametricEQImport.supportedFrequenciesHz.count,
+                  filterCount <= Self.audiomaxxerMaxBandCount,
+                  !text.isEmpty,
+                  !text.hasPrefix("\u{FEFF}"),
+                  !text.contains("\r"),
+                  !text.contains("\t"),
+                  text.unicodeScalars.allSatisfy(\.isASCII) else {
+                return .blocked(.invalidPayload)
+            }
+
+            let lines = text.components(separatedBy: "\n")
+            guard lines.count == filterCount + 1,
+                  lines.allSatisfy({ !$0.isEmpty && $0.first != " " && $0.last != " " }),
+                  lines[0] == "Preamp: \(preampDisplayText)" else {
+                return .blocked(.invalidPayload)
+            }
+
+            guard let parsed = try? ParametricEQImport.parse(text: text),
+                  parsed.specifiedBandCount == filterCount,
+                  parsed.activeBandCount == filterCount,
+                  parsed.activeBandCount == lines.count - 1,
+                  ParametricEQImport.formatPreampDB(parsed.sourcePreampDB) == preampDisplayText,
+                  abs(Double(parsed.sourcePreampDB) - Double(normalizedPreampDB)) < 0.05 else {
+                return .blocked(.invalidPayload)
+            }
+
+            guard preampDB >= Self.audiomaxxerMinGainDB else {
+                return .blocked(.preampOutOfRange)
+            }
+
+            let filterLines = Array(lines.dropFirst())
+            return .ready(AudiomaxxerExport(
+                filterOnlyText: filterLines.joined(separator: "\n"),
+                globalGainDisplayText: preampDisplayText,
+                globalGainDB: normalizedPreampDB,
+                requiresZeroReset: normalizedPreampDB == 0,
+                filterCount: parsed.activeBandCount
+            ))
         }
     }
 
