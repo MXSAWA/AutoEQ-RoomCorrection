@@ -23,6 +23,8 @@ struct AutoEQMobileApp: App {
                     NavigationStack { PreviewExportView(initialTarget: .audiomaxxer) }
                 } else if ProcessInfo.processInfo.arguments.contains("--preview-import") {
                     PreviewImportView()
+                } else if ProcessInfo.processInfo.arguments.contains("--preview-history") {
+                    NavigationStack { PreviewHistoryView() }
                 } else {
                     BluetoothStudioRoot(initialTab: .measure)
                 }
@@ -505,6 +507,87 @@ private struct PreviewImportView: View {
 
     var body: some View {
         PresetView.previewImportSheet(player: player, imported: Self.parsedSample)
+            .allowsHitTesting(false)
+    }
+}
+
+/// Simulator-only screenshot page: synthetic 3-point measurement record with verification rendered by the real history detail view.
+/// Never writes to default storage, activates audio, or includes real device metadata.
+private struct PreviewHistoryView: View {
+    private static let sampleRecord: MeasurementRecord = {
+        let profile = TargetProfile(slope: .standard, bassShelf: .mild, strength: .standard)
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let poorLeft = [true, false, false, false, false, false, false, false, false, true]
+        let poorRight = [Bool](repeating: false, count: 10)
+        let poorVerify = [true, false, false, false, false, false, false, false, false, false]
+
+        let main = SpeakerTake(
+            report: SpeakerProbe.makeReport(
+                measured: [-35, -34, -26, -27, -30, -30, -30.5, -33, -35, -38],
+                poor: poorMain,
+                profile: profile,
+                sampleRate: 48_000
+            ),
+            systemVolume: 0.5,
+            rate: 48_000
+        )
+        let left = SpeakerTake(
+            report: SpeakerProbe.makeReport(
+                measured: [-36, -34.5, -26.5, -33, -30.2, -30, -30.8, -32.6, -34.6, -39],
+                poor: poorLeft,
+                profile: profile,
+                sampleRate: 48_000
+            ),
+            systemVolume: 0.5,
+            rate: 48_000
+        )
+        let right = SpeakerTake(
+            report: SpeakerProbe.makeReport(
+                measured: [-34, -33.6, -25.8, -26.8, -29.8, -30, -30.2, -33.2, -35.2, -37.8],
+                poor: poorRight,
+                profile: profile,
+                sampleRate: 48_000
+            ),
+            systemVolume: 0.5,
+            rate: 48_000
+        )
+        let after = SpeakerTake(
+            report: SpeakerProbe.makeReport(
+                measured: [-35, -31.8, -28.8, -28.6, -29.9, -30.0, -30.6, -31.8, -33.2, -38],
+                poor: poorVerify,
+                profile: profile,
+                sampleRate: 48_000
+            ),
+            systemVolume: 0.5,
+            rate: 48_000
+        )
+
+        guard let spatial = SpeakerProbe.combine(takes: [main, left, right], profile: profile),
+              let verification = Verification(reference: main, measured: after, targetDB: spatial.report.targetDB) else {
+            preconditionFailure("Synthetic history sample must combine and verify cleanly")
+        }
+        do {
+            return try MeasurementRecord.make(
+                takes: [main, left, right],
+                spatial: spatial,
+                report: spatial.report,
+                targetProfile: profile,
+                gains: spatial.report.gains,
+                verification: verification,
+                name: "合成样例 · 3 点复测",
+                savedAt: Date(timeIntervalSince1970: 1_760_100_000)
+            )
+        } catch {
+            preconditionFailure("Synthetic history record must validate cleanly: \(error)")
+        }
+    }()
+
+    @StateObject private var player = LocalPlayer(outputProvider: {
+        LocalPlayer.Output(id: "preview-speaker", name: "示例蓝牙输出", isBluetooth: true)
+    })
+
+    var body: some View {
+        MeasurementHistoryView.previewDetail(record: Self.sampleRecord, player: player)
             .allowsHitTesting(false)
     }
 }

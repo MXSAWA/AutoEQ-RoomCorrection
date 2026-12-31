@@ -31,6 +31,7 @@
 		CB725E2C996A7FDAADB21B2A /* TonePreferenceTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */; };
 		CB725E2C996A7FDAADB21B2B /* AmbientMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */; };
 		CB725E2C996A7FDAADB21B2C /* MeasurementHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2C /* MeasurementHistory.swift */; };
+		CB725E2C996A7FDAADB21B2E /* MeasurementHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2E /* MeasurementHistoryView.swift */; };
 		CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F11 /* Assets.xcassets */; };
 		CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F12 /* Tests.swift */; };
 		CB725E2C996A7FDAADB21B23 /* PresetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F23 /* PresetTests.swift */; };
@@ -78,6 +79,7 @@
 		4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TonePreferenceTest.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmbientMeter.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F2C /* MeasurementHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementHistory.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F2E /* MeasurementHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementHistoryView.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F11 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F12 /* Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F23 /* PresetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetTests.swift; sourceTree = "<group>"; };
@@ -146,6 +148,7 @@
 				4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */,
 				4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */,
 				4C100F073EDD8CBD69104F2C /* MeasurementHistory.swift */,
+				4C100F073EDD8CBD69104F2E /* MeasurementHistoryView.swift */,
 				4C100F073EDD8CBD69104F11 /* Assets.xcassets */,
 			);
 			path = AutoEQMobile;
@@ -297,6 +300,7 @@
 				CB725E2C996A7FDAADB21B2A /* TonePreferenceTest.swift in Sources */,
 				CB725E2C996A7FDAADB21B2B /* AmbientMeter.swift in Sources */,
 				CB725E2C996A7FDAADB21B2C /* MeasurementHistory.swift in Sources */,
+				CB725E2C996A7FDAADB21B2E /* MeasurementHistoryView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

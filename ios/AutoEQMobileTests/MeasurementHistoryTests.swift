@@ -692,4 +692,243 @@ final class MeasurementHistoryTests: XCTestCase {
         XCTAssertEqual(store.records, [rec1])
         XCTAssertNotNil(store.errorMessage)
     }
+
+    @MainActor
+    func testHistoryLoadPreviewAndCancelNeverMutatePlayer() throws {
+        let btA = LocalPlayer.Output(id: "bt-preview-a", name: "Studio BT A", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { btA })
+
+        let liveMain = makeTake(offsets: [0, -1.0, 4.8, -1.5, 0, 0, 0, 2.0, -1.0, 0], volume: 0.4, rate: 48_000)
+        let liveVerify = makeTake(offsets: [0, -0.3, 1.0, -0.4, 0, 0, 0, 0.5, -0.3, 0], volume: 0.4, rate: 48_000)
+        player.apply(liveMain, outputID: btA.id, role: .main)
+        player.apply(liveVerify, outputID: btA.id, role: .verify)
+
+        let warm = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm)
+        let archMain = makeTake(offsets: [0, 2.0, -4.5, 1.5, 0, 0, 0, -2.5, 1.0, 0], profile: warm, volume: 0.5, rate: 48_000)
+        let archLeft = makeTake(offsets: [0, 1.8, -4.0, 1.2, 0, 0, 0, -2.0, 0.8, 0], profile: warm, volume: 0.5, rate: 48_000)
+        let archRight = makeTake(offsets: [0, 2.2, -4.2, 1.0, 0, 0, 0, -2.2, 1.2, 0], profile: warm, volume: 0.5, rate: 48_000)
+        let archSpatial = try XCTUnwrap(SpeakerProbe.combine(takes: [archMain, archLeft, archRight], profile: warm))
+        let archVerTake = makeTake(offsets: [0, 0.4, -0.8, 0.3, 0, 0, 0, -0.5, 0.2, 0], profile: warm, volume: 0.5, rate: 48_000)
+        let archVer = try XCTUnwrap(Verification(reference: archMain, measured: archVerTake, targetDB: archSpatial.report.targetDB))
+        let archivedGains: [Float] = [0, 2.4, -3.6, 1.2, 0, -0.5, 0.8, 1.5, -1.2, 0]
+        let archived = try MeasurementRecord.make(
+            takes: [archMain, archLeft, archRight],
+            spatial: archSpatial,
+            report: archSpatial.report,
+            targetProfile: warm,
+            gains: archivedGains,
+            verification: archVer,
+            name: "书房三点旧档",
+            savedAt: Date(timeIntervalSince1970: 1_760_200_000)
+        )
+
+        let beforeGains = player.gains
+        let beforePreamp = player.preampDB
+        let beforeMode = player.auditionMode
+        let beforeTakes = player.takes
+        let beforeSpatial = player.spatial
+        let beforeVer = player.verification
+        let beforeProfile = player.targetProfile
+        XCTAssertNotEqual(beforeGains, archivedGains)
+
+        var session = MeasurementHistoryLoadSession()
+        let pending = try XCTUnwrap(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        XCTAssertEqual(pending.recordID, archived.id)
+        XCTAssertEqual(pending.expectedOutputID, btA.id)
+        XCTAssertEqual(pending.expectedOutputName, btA.name)
+        XCTAssertTrue(pending.hasExistingMeasurement)
+        XCTAssertEqual(pending.gains, archivedGains)
+        let expectedLocalPreamp = EQPlan(gains: archivedGains, sampleRate: player.activeSampleRate).preampDB
+        XCTAssertEqual(pending.localPreampDB, expectedLocalPreamp, accuracy: 1e-5)
+
+        let alertText = MeasurementHistoryLoadSession.alertMessage(for: pending)
+        XCTAssertTrue(alertText.contains(btA.name))
+        XCTAssertTrue(alertText.contains("清空"))
+        XCTAssertTrue(alertText.contains("重新测量"))
+
+        // 预览与打开确认前不得修改播放器任何状态
+        XCTAssertEqual(player.gains, beforeGains)
+        XCTAssertEqual(player.preampDB, beforePreamp, accuracy: 1e-6)
+        XCTAssertEqual(player.auditionMode, beforeMode)
+        XCTAssertEqual(player.takes, beforeTakes)
+        XCTAssertEqual(player.spatial, beforeSpatial)
+        XCTAssertEqual(player.verification, beforeVer)
+        XCTAssertEqual(player.targetProfile, beforeProfile)
+        XCTAssertFalse(player.isPlaying)
+
+        // 取消后依然不改动播放器
+        session.cancel()
+        XCTAssertNil(session.pending)
+        XCTAssertEqual(player.gains, beforeGains)
+        XCTAssertEqual(player.takes, beforeTakes)
+        XCTAssertEqual(player.verification, beforeVer)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    @MainActor
+    func testHistoryLoadRejectsLockedNoOutputAndStaleOutput() throws {
+        let btA = LocalPlayer.Output(id: "bt-guard-a", name: "Desk BT A", isBluetooth: true)
+        let btB = LocalPlayer.Output(id: "bt-guard-b", name: "Living BT B", isBluetooth: true)
+        var currentOutput: LocalPlayer.Output? = btA
+        let player = LocalPlayer(outputProvider: { currentOutput })
+
+        let mainTake = makeTake(offsets: [0, 0, 5.0, -2.0, 0, 0, 0, 2.0, 0, 0], volume: 0.35, rate: 48_000)
+        let verifyTake = makeTake(offsets: [0, 0, 1.0, -0.4, 0, 0, 0, 0.5, 0, 0], volume: 0.35, rate: 48_000)
+        player.apply(mainTake, outputID: btA.id, role: .main)
+        player.apply(verifyTake, outputID: btA.id, role: .verify)
+        let initialGains = player.gains
+        let initialVer = try XCTUnwrap(player.verification)
+
+        let archivedGains: [Float] = [0, 1.8, -2.6, 0.9, -0.5, 0, 0.7, 1.4, -1.1, 0]
+        let archSpatial = try XCTUnwrap(SpeakerProbe.combine(takes: [mainTake], profile: .default))
+        let archived = try MeasurementRecord.make(
+            takes: [mainTake],
+            spatial: archSpatial,
+            report: archSpatial.report,
+            targetProfile: .default,
+            gains: archivedGains,
+            verification: nil,
+            name: "保护测试档案"
+        )
+        XCTAssertNotEqual(initialGains, archivedGains)
+
+        var session = MeasurementHistoryLoadSession()
+
+        // 1. 正在测量中：拒绝准备与确认，且不改动 player
+        XCTAssertNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: true))
+        XCTAssertNotNil(session.notice)
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertEqual(player.verification, initialVer)
+
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        XCTAssertFalse(session.confirmLoad(player: player, isMeasurementBusy: true))
+        XCTAssertNil(session.pending)
+        XCTAssertNotNil(session.notice)
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertEqual(player.verification, initialVer)
+
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        session.invalidateIfLocked(true)
+        XCTAssertNil(session.pending)
+        XCTAssertNotNil(session.notice)
+
+        // 2. 三轮盲听与六轮音色偏好测试中均禁止载入，且不打断会话
+        player.startBlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        XCTAssertNotNil(player.blindTest)
+        XCTAssertEqual(player.gains, initialGains)
+        player.cancelBlindTest(silent: true)
+
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        player.startBlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertFalse(session.confirmLoad(player: player, isMeasurementBusy: false))
+        XCTAssertNotNil(player.blindTest)
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertEqual(player.verification, initialVer)
+        player.cancelBlindTest(silent: true)
+
+        player.startTonePreferenceTest(firstIsBoostOrders: [true, false, true, false, true, false])
+        XCTAssertNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        XCTAssertNotNil(player.toneTest)
+        XCTAssertEqual(player.gains, initialGains)
+        player.cancelTonePreferenceTest(silent: true)
+
+        // 3. 预览期间输出切换：UI 失效机制清空旧确认；即使直接确认也会因 expectedOutputID 不符被拒绝
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        session.invalidateIfOutputChanged(currentOutputID: btB.id, currentOutputName: btB.name)
+        XCTAssertNil(session.pending)
+        XCTAssertTrue(session.notice?.contains(btB.name) == true)
+
+        var manualOutput: LocalPlayer.Output? = btA
+        let manualPlayer = LocalPlayer(outputProvider: { manualOutput })
+        manualPlayer.setBand(3, -2.5)
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: manualPlayer, isMeasurementBusy: false))
+        manualOutput = btB
+        XCTAssertFalse(session.confirmLoad(player: manualPlayer, isMeasurementBusy: false))
+        XCTAssertEqual(manualPlayer.gains[3], -2.5, accuracy: 1e-5)
+        XCTAssertNotEqual(manualPlayer.gains, archivedGains)
+        XCTAssertFalse(manualPlayer.isPlaying)
+
+        // 4. 无输出或断开输出：禁止准备与确认，保留原手动参数
+        manualOutput = nil
+        manualPlayer.refreshOutput()
+        XCTAssertNil(session.prepareLoad(record: archived, player: manualPlayer, isMeasurementBusy: false))
+        XCTAssertNotNil(session.notice)
+        XCTAssertEqual(manualPlayer.gains[3], -2.5, accuracy: 1e-5)
+
+        manualOutput = btA
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: manualPlayer, isMeasurementBusy: false))
+        manualOutput = nil
+        XCTAssertFalse(session.confirmLoad(player: manualPlayer, isMeasurementBusy: false))
+        XCTAssertEqual(manualPlayer.gains[3], -2.5, accuracy: 1e-5)
+        XCTAssertNotEqual(manualPlayer.gains, archivedGains)
+        XCTAssertFalse(manualPlayer.isPlaying)
+    }
+
+    @MainActor
+    func testHistoryLoadConfirmedUpdatesOnlyTenBandsClearsMeasurementAndPreservesPresets() throws {
+        let dir = try makeTempDirectory()
+        defer { cleanupTempDirectory(dir) }
+
+        let presetStore = PresetStore(directory: dir)
+        XCTAssertTrue(presetStore.save(name: "原持久预设", gains: [0, 0, -1.0, 0, 0, 0, 0, 0, 0, 0]))
+
+        let btA = LocalPlayer.Output(id: "bt-confirm-a", name: "Reference BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { btA })
+
+        // 构造 44.1 kHz、暖色目标、3 点含复测的历史档案并写入 MeasurementHistoryStore
+        let warm = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm)
+        let archMain = makeTake(offsets: [0, -1.2, 5.4, -2.2, 0, 0, 0, 2.2, -1.4, -3.0], profile: warm, volume: 0.45, rate: 44_100)
+        let archLeft = makeTake(offsets: [0, -1.0, 4.8, -1.8, 0, 0, 0, 1.8, -1.2, -2.8], profile: warm, volume: 0.45, rate: 44_100)
+        let archRight = makeTake(offsets: [0, -1.4, 5.1, -2.0, 0, 0, 0, 2.0, -1.0, -2.6], profile: warm, volume: 0.45, rate: 44_100)
+        let archSpatial = try XCTUnwrap(SpeakerProbe.combine(takes: [archMain, archLeft, archRight], profile: warm))
+        let archVerify = makeTake(offsets: [0, -0.3, 1.1, -0.6, 0, 0, 0, 0.4, -0.3, -1.0], profile: warm, volume: 0.45, rate: 44_100)
+        let archVerObj = try XCTUnwrap(Verification(reference: archMain, measured: archVerify, targetDB: archSpatial.report.targetDB))
+        let archivedGains: [Float] = [0, 2.0, -3.2, 1.4, 0, -0.6, 0.8, 1.6, -1.5, 2.2]
+        let archived = try MeasurementRecord.make(
+            takes: [archMain, archLeft, archRight],
+            spatial: archSpatial,
+            report: archSpatial.report,
+            targetProfile: warm,
+            gains: archivedGains,
+            verification: archVerObj,
+            name: "客厅三点历史",
+            savedAt: Date(timeIntervalSince1970: 1_760_300_000)
+        )
+
+        let historyStore = MeasurementHistoryStore(directory: dir)
+        XCTAssertTrue(historyStore.add(archived))
+
+        // 当前播放器处于默认目标 + 独立 48 kHz 实测与复测 + 原声旁路状态
+        let liveMain = makeTake(offsets: [0, 0, 3.8, 0, 0, 0, 0, -1.8, 0, 0], profile: .default, volume: 0.35, rate: 48_000)
+        let liveVerify = makeTake(offsets: [0, 0, 0.8, 0, 0, 0, 0, -0.5, 0, 0], profile: .default, volume: 0.35, rate: 48_000)
+        player.apply(liveMain, outputID: btA.id, role: .main)
+        player.apply(liveVerify, outputID: btA.id, role: .verify)
+        player.setAuditionMode(.original)
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
+
+        var session = MeasurementHistoryLoadSession()
+        XCTAssertNotNil(session.prepareLoad(record: archived, player: player, isMeasurementBusy: false))
+        XCTAssertTrue(session.confirmLoad(player: player, isMeasurementBusy: false))
+        XCTAssertNil(session.pending)
+        XCTAssertNil(session.notice)
+
+        // 只更新十段参数并按本机采样率重算前级；清空本次测量与复测；不恢复历史测点/复测/目标；不自动播放
+        XCTAssertEqual(player.gains, archivedGains)
+        let expectedLocalPreamp = EQPlan(gains: archivedGains, sampleRate: player.activeSampleRate).preampDB
+        XCTAssertEqual(player.preampDB, expectedLocalPreamp, accuracy: 1e-5)
+        XCTAssertEqual(player.auditionMode, .full)
+        XCTAssertTrue(player.takes.isEmpty)
+        XCTAssertNil(player.measurement)
+        XCTAssertNil(player.spatial)
+        XCTAssertNil(player.report)
+        XCTAssertNil(player.verification)
+        XCTAssertEqual(player.targetProfile, .default)
+        XCTAssertFalse(player.isPlaying)
+
+        // 不得创建持久预设，且预设库与测量历史独立无相互污染
+        XCTAssertEqual(PresetStore(directory: dir).presets.map(\.name), ["原持久预设"])
+        XCTAssertEqual(MeasurementHistoryStore(directory: dir).records, [archived])
+    }
 }
