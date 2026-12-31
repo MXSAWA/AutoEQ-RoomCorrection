@@ -511,6 +511,7 @@ final class PresetTests: XCTestCase {
     @MainActor
     func testQRImportSessionStateHandlesCancelDuplicateCallbacksLockAndPlayerSafety() async throws {
         let btA = LocalPlayer.Output(id: "bt-a", name: "Desk BT", isBluetooth: true)
+        let btB = LocalPlayer.Output(id: "bt-b", name: "Living BT", isBluetooth: true)
         var currentOutput: LocalPlayer.Output? = btA
         let player = LocalPlayer(outputProvider: { currentOutput })
 
@@ -519,8 +520,15 @@ final class PresetTests: XCTestCase {
         var boosted = base
         boosted[2] += 5.0
         let mainTake = SpeakerTake(report: SpeakerProbe.makeReport(measured: boosted, poor: poor), systemVolume: 0.3, rate: 48_000)
+        let verifyTake = SpeakerTake(report: SpeakerProbe.makeReport(measured: base, poor: poor), systemVolume: 0.3, rate: 48_000)
         player.apply(mainTake, outputID: btA.id, role: .main)
+        player.apply(verifyTake, outputID: btA.id, role: .verify)
         let initialGains = player.gains
+        let initialPreampDB = player.preampDB
+        let zeroGains = [Float](repeating: 0, count: 10)
+        XCTAssertNotEqual(initialGains, zeroGains)
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
 
         let sampleA = """
         Preamp: -3.8 dB
@@ -591,19 +599,53 @@ final class PresetTests: XCTestCase {
         XCTAssertEqual(state.step, .idle)
         XCTAssertNil(state.pendingPreviewAfterDismiss)
 
-        // 6. 输出变更时拒绝载入且不破坏原测量，切回原输出后明确确认载入并与文件导入一致
-        let btB = LocalPlayer.Output(id: "bt-b", name: "Living BT", isBluetooth: true)
+        // 6a. 真实输出仍为 A、仅传入过期输出 ID（btB）：拒绝载入，原 A 校正与测量/复测记录不变
+        XCTAssertFalse(player.loadPreset(previewed.makeTemporaryPreset(), expectedOutputID: btB.id))
+        XCTAssertEqual(player.output, btA)
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertEqual(player.preampDB, initialPreampDB, accuracy: 0.001)
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
+        XCTAssertFalse(player.isPlaying)
+
+        // 6b. 真实输出切换为 B 后，用记录 A 的过期预览确认载入：拒绝套用预览，且 refreshOutput() 先清零保护 B，不沿用 A 方案
         currentOutput = btB
         XCTAssertFalse(player.loadPreset(previewed.makeTemporaryPreset(), expectedOutputID: btA.id))
-        XCTAssertEqual(player.gains, initialGains)
-        XCTAssertNotNil(player.measurement)
+        XCTAssertEqual(player.output, btB)
+        XCTAssertNotEqual(player.gains, previewed.gains)
+        XCTAssertNotEqual(player.gains, initialGains)
+        XCTAssertEqual(player.gains, zeroGains)
+        XCTAssertEqual(player.preampDB, 0, accuracy: 0.001)
+        XCTAssertNil(player.measurement)
+        XCTAssertNil(player.verification)
+        XCTAssertFalse(player.isPlaying)
 
+        // 6c. 切回 A 后仅刷新不得自动恢复旧方案；用户在 A 重新扫码、打开新预览并单独确认后再验证与文件导入一致
         currentOutput = btA
+        player.refreshOutput()
+        XCTAssertEqual(player.output, btA)
+        XCTAssertEqual(player.gains, zeroGains)
+        XCTAssertEqual(player.preampDB, 0, accuracy: 0.001)
+        XCTAssertNil(player.measurement)
+        XCTAssertNil(player.verification)
+        XCTAssertFalse(player.isPlaying)
+
+        let rescanID = try XCTUnwrap(state.beginScan(isLocked: false))
+        XCTAssertTrue(state.handleScannedCode(sampleA, sessionID: rescanID, isLocked: false))
+        let freshPreview = try XCTUnwrap(state.handleSheetDismissed(isLocked: false))
+        XCTAssertEqual(state.previewImport, freshPreview)
+        XCTAssertEqual(player.gains, zeroGains)
+        XCTAssertEqual(player.preampDB, 0, accuracy: 0.001)
+
         let fileImported = try ParametricEQImport.parse(text: sampleA, fileName: "ParametricEQ.txt")
-        XCTAssertTrue(player.loadPreset(previewed.makeTemporaryPreset(), expectedOutputID: btA.id))
+        XCTAssertTrue(player.loadPreset(freshPreview.makeTemporaryPreset(), expectedOutputID: btA.id))
+        XCTAssertEqual(player.output, btA)
         XCTAssertEqual(player.gains, fileImported.gains)
         XCTAssertEqual(player.preampDB, fileImported.localPreampDB(sampleRate: player.activeSampleRate), accuracy: 0.001)
         XCTAssertNil(player.measurement)
+        XCTAssertNil(player.verification)
         XCTAssertFalse(player.isPlaying)
+        XCTAssertNil(state.handleSheetDismissed(isLocked: false))
+        XCTAssertEqual(state.step, .idle)
     }
 }
