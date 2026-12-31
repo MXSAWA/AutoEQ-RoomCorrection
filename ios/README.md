@@ -5,18 +5,20 @@
 - **蓝牙音箱工作台（底部四步：测量 / 方案 / 试听 / 应用）**：底噪自检、1–3 点扫频测量、目标曲线、十段参量均衡、应用内试听与盲听、带 EQ 复测。
 - **连接电脑测量（右上角二维码）**：iPhone 作为测量麦克风和遥控，电脑播放扫频、计算并应用系统 EQ。
 
-> 状态：双工程统一为 `0.2.0`（`Build 12`），尚未签名分发，**未签名构建与模拟器检查不等于真机测过**（真机验收尚未执行）。扫码、真实设备路由、房间声学效果和 iOS 27 系统音频接收均需真机验证。只想用 iPhone 给电脑音箱测量时，可使用 [Windows 1.20.0](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/tag/v1.20.0) 自带的 Safari 测量页，无需安装原生 App。
+> 状态：双工程统一为 `0.2.0`（`Build 12`），尚未签名分发，**未签名构建、离线测试与模拟器检查均不等于真机测过**（真机验收尚未执行）。其中 iOS 27 媒体输出版（`AutoEQOutput`）为 **实验原型 · 未通过真机与分发验证**。扫码、真实设备路由与房间声学效果均需真机验证。只想用 iPhone 给电脑音箱测量时，可使用 [Windows 1.20.0](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/tag/v1.20.0) 自带的 Safari 测量页，无需安装原生 App。
 
 ## 两条使用路径
 
-| | 普通版（`AutoEQMobile`） | iOS 27 媒体输出版（`AutoEQOutput`） |
+| | 普通版（`AutoEQMobile`） | iOS 27 媒体输出版（`AutoEQOutput`，实验原型 · 未通过真机与分发验证） |
 | --- | --- | --- |
 | 系统 / 工具 | iOS 17+，Xcode 26 或更高 | iOS 27+，Xcode 27 |
-| 签名 | 免费 Personal Team 即可自测（描述文件 7 天有效） | 需要开发团队具备 Media Device Extension 权限与 App Group |
+| 签名与授权状态 | 免费 Personal Team 即可自测（描述文件 7 天有效） | 当前单 App 原型仅在扩展侧声明权限，不满足 Apple 公开授权要求；现有脚本仅做未签名构建、结构与离线校验 |
 | 应用内 | 测量、调音、试听、复测 | 同左 |
-| 其他 App 音乐 | 在「应用」导出 `ParametricEQ.txt`，由 iOS 27 外部 EQ 接收 App 使用 | 同样可导出；另可在「应用」点 **「使用 AutoEQ 播放其他 App 的音乐」** 打开接收面板 |
+| 其他 App 音乐 | 在「应用」选择 **通用参数文件** 或 **Audiomaxxer** 导出给兼容外部 EQ 接收器 | 同样可导出；另含实验接收面板（不保证兼容任意第三方 App） |
 
-普通版不显示接收入口，**不能自动接管其他 App 的音频输出，也不含 Media Device Extension 权限**，只提供「应用内播放 + 导出 EQ 文件」。媒体输出版的构建、权限与排障见 [MediaOutput/README.md](MediaOutput/README.md)，Apple 文档见 [MediaDeviceExtension](https://developer.apple.com/documentation/mediadevice/mediadeviceextension)。
+普通版聚焦**应用内调音/试听**与**导出给兼容外部 EQ 接收器**，不含 Media Device Extension 权限，不能直接接管其他 App 的音频输出。媒体输出版的原型说明与架构边界见 [MediaOutput/README.md](MediaOutput/README.md)，Apple 官方文档见 [`com.apple.developer.media-device-extension`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.media-device-extension) 与 [MediaDevice](https://developer.apple.com/documentation/mediadevice)。
+
+> **Apple 授权要求（2026 年 12 月）**：`com.apple.developer.media-device-extension` 须同时声明在媒体扩展与协议一致的容器 App 上，且容器 App 的唯一用途须为交付和安装该扩展、不能持有其他 managed entitlements。当前含调音功能的单 App 原型仅在扩展侧声明该权限，不能靠普通重签、付费会员或单改 entitlements 满足公开要求；后续需评估将独立的扩展安装宿主与主调音产品分离后再申请授权与实机验证。
 
 ### 电脑与手机文件互通（仅适用于同一台音箱与摆位）
 
@@ -26,14 +28,16 @@
 
 ### 路径 A：导出 EQ 给外部接收 App（两个版本均可）
 
-1. 连接并选中真实的蓝牙音箱作为当前音频输出（无需音箱原厂 App），完成测量与「一键调音」，或在「方案」手动调整。
-2. 按接收 App 导入方式二选一：
-   - **通用文件导入**：在「应用」点 **「保存 ParametricEQ.txt」**，在支持文件导入的 iOS 27 外部 EQ 接收 App 中导入；若接收器已自动读取 `Preamp`，勿再手动重复衰减。
-   - **Audiomaxxer（菜单粘贴）**：[Audiomaxxer](https://apps.apple.com/us/app/audiomaxxer/id6844774503)（App Store 版需一次性购买，地区可用性及版本行为可能不同）的 `⋯ → Import` 为粘贴文本，只替换参数 EQ 滤波器并忽略 `Preamp`。请先确认已连接并选中真实蓝牙设备，在「应用」点 **「复制纯参数」**，在 Audiomaxxer 中**仅保留一层 EQ** 并经 `⋯ → Import` 粘贴；再将全局 **Gain**（非单段滤波器 Gain，范围 -12.0 至 +12.0 dB）**按原正负号**设为提示值（如 `-4.1 dB` 需保留负号，不要设成 `+4.1 dB`；`0.0 dB` 也要复位），最后保存设备配置。若提示值低于 `-12.0 dB`，请勿截断使用，应先减小正向提升再复制，或改用自动读取 `Preamp` 的接收器。
-3. 播放其他 App 音乐时，在控制中心**选择对应的外部接收输出**（实际兼容性以接收 App 版本与真机验证为准；部分视频、受保护内容或通话可能不走此路径）。
-4. 恢复原声：在控制中心切回物理蓝牙音箱。回到本 App 测量或复测前也要先切回物理音箱，避免二次校正。
+1. 先连接并选中真实的蓝牙音箱作为当前音频输出（无需音箱原厂 App），完成测量与「一键调音」，或在「方案」手动调整。
+2. 在「应用」的导出卡片中按接收器二选一（保存或复制本身不会修改系统音频）：
+   - **通用参数文件**：点 **「保存 ParametricEQ.txt」** 或 **「复制完整文本」**（含 1 条 `Preamp` 与非零 `Filter`，`Q 1.41`）。在支持导入的外部 EQ 接收器中载入；若接收器已自动读取 `Preamp`，勿再手动重复衰减。
+   - **Audiomaxxer**：[Audiomaxxer](https://apps.apple.com/us/app/audiomaxxer/id6844774503) 的 `⋯ → Import` 粘贴只导入滤波器段（最多 16 段，AutoEQ 最多 10 段）并忽略 `Preamp`，全局 Gain 需手动设置（范围 `-12.0` 至 `+12.0 dB`；参见 [LayerPanels.swift](https://github.com/hreinssondev/Audiomaxxer/blob/5fd58520e90aafa4c5029453af00d93a8fa415c2/Sources/App/Views/LayerPanels.swift#L612-L637)）。切换到 **Audiomaxxer** 页，先按页面所示数值设置全局 **Gain**（保留负号，`0.0 dB` 明确复位），再点 **「复制仅 Filter 行」**；在 Audiomaxxer 中仅保留一套 EQ，经 `⋯ → Import` 粘贴并核对非零段数。若前级低于 `-12.0 dB`，专属复制会自动禁用，可先减小正向提升或改用「通用参数文件」。App Store 地区可用性与旧版界面可能存在差异。
+3. 在控制中心**选择对应的外部接收输出**，回到原播放 App 从较低音量确认听感（实际兼容性以接收 App 版本与真机验证为准；部分视频、受保护内容或通话可能不走此路径）。
+4. 恢复原声或回到本 App 测量/复测前，在控制中心切回物理蓝牙音箱，避免二次校正。
 
-### 路径 B：AutoEQ 自带接收面板（仅 iOS 27 媒体输出版）
+### 路径 B：AutoEQ 自带接收面板（仅 iOS 27 媒体输出版 · 实验原型）
+
+> **实验原型 · 未通过真机与分发验证**：以下保留原型交互与调试步骤参考。当前单 App 原型受上述 Apple 授权与容器 App 规则限制，尚未完成实机验证，不保证兼容任意第三方 App。
 
 1. 在「应用」确认当前输出是已连接的蓝牙音箱，且已有校正（页面会提示未连接或无校正，并给出前往测量 / 方案的按钮）。
 2. 点 **「使用 AutoEQ 播放其他 App 的音乐」**。本 App 会先停止底噪检测与自身试听，再把当前输出和完整十段 EQ（含匹配预衰减）交给「系统音频接收」面板。若输出已更换或方案失效，会提示而不会打开。
@@ -41,13 +45,13 @@
 4. 结束：先在控制中心切回蓝牙音箱，再点面板内 **「停止接收并释放会话」**，最后点左上角 **「关闭」**。离开面板或连续 90 秒无音频也会自动停止。
 5. 接收时不要叠加外部 EQ；接收期间本 App 不会抢占音频会话，面板完全退出后才恢复应用内输出。测量数据、预设、导入文件和试听进度均保留。
 
-并非所有 App 和系统声音都能被处理：带视频画面的播放、受保护内容和通话可能走其他路径。
+带视频画面的播放、受保护内容、通话及部分播放 App 自身路由策略可能不走此路径。
 
 ## 构建
 
 - 普通版（`0.2.0` / Build 12）：在 Mac 用 Xcode 26+ 打开 `AutoEQMobile.xcodeproj`，选择共享方案 `AutoEQMobile`。免费自测在 Signing & Capabilities 选自己的 Personal Team 并设置可用 Bundle Identifier，详见 [Apple 开发者账户说明](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)。
-- 媒体输出版（`0.2.0` / Build 12）：见 [MediaOutput/README.md](MediaOutput/README.md)（XcodeGen 生成 `AutoEQOutput`，已定义 `AUTOEQ_MEDIA_OUTPUT`，最低 iOS 27；两版 Bundle ID 相同，同一台 iPhone 只能装其中一个）。
-- TestFlight 需要 Apple Developer Program 有效会员与匹配的 App Store Connect 记录，参见 [构建要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a/) 与 [添加内部测试员](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)。
+- 媒体输出版（`0.2.0` / Build 12，**实验原型 · 未通过真机与分发验证**）：见 [MediaOutput/README.md](MediaOutput/README.md)（XcodeGen 生成 `AutoEQOutput`，已定义 `AUTOEQ_MEDIA_OUTPUT`，最低 iOS 27；两版 Bundle ID 相同，同一台 iPhone 只能装其中一个）。已有脚本仅做未签名构建、结构与离线校验。
+- TestFlight（适用于普通版 `AutoEQMobile` 分发参考）需要 Apple Developer Program 有效会员与匹配的 App Store Connect 记录，参见 [构建要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a/) 与 [添加内部测试员](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)。付费会员不自动包含 `com.apple.developer.media-device-extension` 授权，也无法用于直接分发当前媒体输出单 App 原型。
 - GitHub Actions 仅生成未签名 IPA 和模拟器截图，无法直接安装，**未签名构建通过不等于真机测过**。截图中的报告页使用 Debug 模拟器的模拟数据，不代表真实测量。请勿提交私钥、证书、描述文件或账号凭据。
 - 模拟器只能检查界面与离线信号处理，不能确认真实收音、外放或系统音频接收。
 
@@ -79,4 +83,4 @@
 - 覆盖主听位、左右补测、倒计时取消、复测与切后台，验证停止后无残留录音。
 - 在不同 iPhone 与蓝牙音箱上核实实际路由，测试拔出或切换设备、来电、中断、低信噪比和过载；无正常输入时不得开始测试音。
 - 用本地文件检查 EQ 开关、十段调节、停止、重播和中断后的行为；不支持的文件不得自动播放。
-- iOS 27 媒体输出版：验证接收面板开启 / 停止 / 关闭、前后台切换时不被抢占会话、退出后应用内输出恢复。
+- iOS 27 媒体输出版（待架构分离并获 Apple 授权后）：验证接收面板开启 / 停止 / 关闭、前后台切换时不被抢占会话、退出后应用内输出恢复。

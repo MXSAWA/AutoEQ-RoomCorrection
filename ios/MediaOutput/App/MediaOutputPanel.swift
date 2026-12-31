@@ -87,6 +87,11 @@ struct MediaOutputPanel: View {
                 .foregroundStyle(isFailureState ? PanelTheme.amber : Color.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            Text("实验原型 · 未通过真机与分发验证")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(PanelTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+
             Divider()
                 .overlay(Color.white.opacity(0.12))
 
@@ -314,14 +319,14 @@ struct MediaOutputPanel: View {
             cardHeader(
                 title: "使用步骤与说明",
                 systemImage: "list.number",
-                badge: "真机实验",
-                badgeColor: PanelTheme.sky
+                badge: "实验原型",
+                badgeColor: PanelTheme.amber
             )
 
             numberedRow(1, "先在本页点「开启系统音频接收」，再前往音乐 App 播放音频。")
             numberedRow(2, "下拉打开系统控制中心，在音频输出列表中选择「AutoEQ」。")
             numberedRow(3, "结束收听时，先在控制中心切回蓝牙音箱，再回到本页点「停止接收」。")
-            numberedRow(4, "请勿与其他外部音频接收器或系统均衡器叠加；部分受保护视频与通话不支持。")
+            numberedRow(4, "请勿与其他外部音频接收器或系统均衡器叠加；并非所有第三方 App、受保护视频与通话都能支持。")
         }
         .padding(16)
         .panelGlassCard()
@@ -344,7 +349,7 @@ struct MediaOutputPanel: View {
     }
 
     private var footnoteText: some View {
-        Text("原生系统输出扩展需要 Apple 团队 Media Device Extension 权限，仅支持真机实验。本功能不录音、不联网、不写音频到磁盘；离开面板即停，连续 90 秒无媒体帧自动停止。")
+        Text("实验原型 · 未通过真机与分发验证。系统音频接收受 Apple Media Device Extension 授权与容器 App 规则限制，当前单 App 原型不用于直接分发，也不保证兼容所有第三方 App。本功能不录音、不联网、不写音频到磁盘；离开面板即停，连续 90 秒无媒体帧自动停止。")
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
