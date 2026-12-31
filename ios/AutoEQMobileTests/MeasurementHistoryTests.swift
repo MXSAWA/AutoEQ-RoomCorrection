@@ -1,0 +1,695 @@
+import Foundation
+import XCTest
+#if canImport(Darwin)
+import Darwin
+#endif
+@testable import AutoEQMobile
+
+final class MeasurementHistoryTests: XCTestCase {
+    private let allTrustedPoor = [Bool](repeating: false, count: 10)
+
+    private func makeTempDirectory() throws -> URL {
+        let token = UUID().uuidString
+        let base = FileManager.default.temporaryDirectory.standardizedFileURL
+        let dir = base.appendingPathComponent("AutoEQHistoryTests-\(token)", isDirectory: true).standardizedFileURL
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func cleanupTempDirectory(_ dir: URL) {
+        let base = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        let target = dir.standardizedFileURL.path
+        guard target.hasPrefix(base + "/AutoEQHistoryTests-"), target != base else { return }
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private func makeTake(
+        offsets: [Double],
+        poor: [Bool]? = nil,
+        profile: TargetProfile = .default,
+        volume: Float = 0.35,
+        rate: Int = 48_000
+    ) -> SpeakerTake {
+        let target = profile.targetDB(for: SpeakerProbe.bands)
+        let measured = SpeakerProbe.bands.indices.map { target[$0] + offsets[$0] - 30.0 }
+        let report = SpeakerProbe.makeReport(
+            measured: measured,
+            poor: poor ?? allTrustedPoor,
+            profile: profile,
+            sampleRate: Double(rate)
+        )
+        return SpeakerTake(report: report, systemVolume: volume, rate: rate)
+    }
+
+    private func parseJSONObject(
+        _ text: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> [String: Any] {
+        let data = try XCTUnwrap(text.data(using: .utf8), file: file, line: line)
+        let obj = try JSONSerialization.jsonObject(with: data)
+        return try XCTUnwrap(obj as? [String: Any], file: file, line: line)
+    }
+
+    @MainActor
+    func testCaptureSinglePointFullPlanIndependentOfBypassAndPlaybackRate() throws {
+        let bt = LocalPlayer.Output(id: "bt-uid-441", name: "Studio Monitor BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let main = makeTake(
+            offsets: [0, -1.5, 5.2, -2.0, 0, 0, 0, 2.5, -1.8, -3.5],
+            poor: poorMain,
+            volume: 0.35,
+            rate: 44_100
+        )
+        player.apply(main, outputID: bt.id, role: .main)
+        player.setBand(3, 2.4)
+        player.setAuditionMode(.original)
+
+        let savedAt = Date(timeIntervalSince1970: 1_760_000_123)
+        let beforeGains = player.gains
+        let beforeMode = player.auditionMode
+        let beforeTakes = player.takes
+
+        // 空白名称保留为 nil，并以日期作为可读展示名
+        let record = try MeasurementRecord.capture(player: player, name: "   ", savedAt: savedAt)
+
+        // capture 不得修改 player 状态
+        XCTAssertEqual(player.gains, beforeGains)
+        XCTAssertEqual(player.auditionMode, beforeMode)
+        XCTAssertEqual(player.takes, beforeTakes)
+
+        XCTAssertNil(record.name)
+        XCTAssertEqual(record.displayName, MeasurementRecord.defaultDisplayName(for: savedAt))
+        XCTAssertFalse(record.displayName.isEmpty)
+        XCTAssertEqual(record.sampleRate, 44_100)
+        XCTAssertEqual(record.systemVolume, 0.35, accuracy: 1e-6)
+        XCTAssertEqual(record.pointCount, 1)
+        XCTAssertEqual(record.points.map(\.position), [.main])
+        XCTAssertEqual(record.points[0].trusted, main.report.trusted)
+        XCTAssertEqual(record.gains, beforeGains)
+        XCTAssertNil(record.verification)
+
+        // 必须按实际测量采样率 44.1 kHz 与 full 模式重算前级和预测，不受当前 original 旁路或 48 kHz 试听率影响
+        let expectedPlan = EQPlan(gains: beforeGains, sampleRate: 44_100)
+        let expectedPreamp: Float = expectedPlan.preampDB == 0 ? 0 : expectedPlan.preampDB
+        let expectedPredicted = expectedPlan.predictedRelativeDB(from: record.report, mode: .full)
+        XCTAssertEqual(record.preampDB, expectedPreamp, accuracy: 1e-6)
+        XCTAssertEqual(record.predictedRelativeDB, expectedPredicted)
+        let bypassPredicted = try XCTUnwrap(player.predictedRelativeDB)
+        XCTAssertEqual(bypassPredicted, record.report.relativeDB)
+        XCTAssertNotEqual(record.predictedRelativeDB, bypassPredicted)
+    }
+
+    @MainActor
+    func testCaptureMultiPointTargetProfileMasksAndVerificationImmutableAfterMutations() throws {
+        let dir = try makeTempDirectory()
+        defer { cleanupTempDirectory(dir) }
+
+        let bt = LocalPlayer.Output(id: "bt-mp-uid", name: "Living Room BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let main = makeTake(offsets: [0, -1.0, 6.0, -7.2, 0, 0, 0, 3.0, -2.0, -4.0], poor: poorMain, volume: 0.4, rate: 48_000)
+        let left = makeTake(offsets: [-1.0, -1.0, 5.4, -0.5, 0, 0, 0, 1.5, -1.5, -2.5], poor: allTrustedPoor, volume: 0.404, rate: 48_000)
+        let right = makeTake(offsets: [-0.8, -0.9, 5.8, 0.2, 0, 0, 0, 1.8, -1.2, -2.0], poor: allTrustedPoor, volume: 0.396, rate: 48_000)
+
+        player.apply(main, outputID: bt.id, role: .main)
+        player.apply(left, outputID: bt.id, role: .extraPoint)
+        player.apply(right, outputID: bt.id, role: .extraPoint)
+
+        let warm = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm)
+        player.updateTargetProfile(warm)
+
+        let poorVerify = [false, false, false, false, false, false, false, false, true, true]
+        let verified = makeTake(offsets: [0, -0.4, 1.2, -1.8, 0, 0, 0, 0.6, -1.5, -3.2], poor: poorVerify, volume: 0.402, rate: 48_000)
+        player.apply(verified, outputID: bt.id, role: .verify)
+
+        let originalVer = try XCTUnwrap(player.verification)
+        let originalSpatial = try XCTUnwrap(player.spatial)
+        let record = try MeasurementRecord.capture(
+            player: player,
+            name: "  客厅三点复测  ",
+            savedAt: Date(timeIntervalSince1970: 1_760_100_000)
+        )
+
+        XCTAssertEqual(record.name, "客厅三点复测")
+        XCTAssertEqual(record.displayName, "客厅三点复测")
+        XCTAssertEqual(record.targetProfile, warm)
+        XCTAssertEqual(record.pointCount, 3)
+        XCTAssertEqual(record.points.map(\.position), [.main, .left, .right])
+        XCTAssertEqual(record.report, originalSpatial.report)
+        XCTAssertEqual(record.spatialReport, originalSpatial)
+        XCTAssertTrue(record.spatialReport.nullProtected[3])
+
+        let snapVer = try XCTUnwrap(record.verification)
+        XCTAssertEqual(snapVer.included, [1, 2, 3, 4, 5, 6, 7])
+        XCTAssertEqual(snapVer.beforeDB, originalVer.beforeDB, accuracy: 1e-9)
+        XCTAssertEqual(snapVer.afterDB, originalVer.afterDB, accuracy: 1e-9)
+        XCTAssertEqual(snapVer.beforeRMS, originalVer.beforeRMS, accuracy: 1e-9)
+        XCTAssertEqual(snapVer.afterRMS, originalVer.afterRMS, accuracy: 1e-9)
+        XCTAssertEqual(snapVer.targetDB, originalSpatial.report.targetDB)
+        XCTAssertNotNil(record.acousticSummary.verificationGuidance)
+
+        let store = MeasurementHistoryStore(directory: dir)
+        XCTAssertTrue(store.add(record))
+
+        // 改动当前播放器参数、目标与重置，历史快照与复测结果不得受任何影响
+        player.setBand(2, 5.5)
+        player.updateTargetProfile(.default)
+        player.reset()
+        XCTAssertNil(player.report)
+        XCTAssertNil(player.verification)
+
+        let reloaded = MeasurementHistoryStore(directory: dir)
+        let restored = try XCTUnwrap(reloaded.records.first)
+        XCTAssertEqual(restored, record)
+        let restoredVer = try XCTUnwrap(restored.verification)
+        XCTAssertEqual(restoredVer.included, originalVer.included)
+        XCTAssertEqual(restoredVer.beforeDB, originalVer.beforeDB, accuracy: 1e-9)
+        XCTAssertEqual(restoredVer.afterDB, originalVer.afterDB, accuracy: 1e-9)
+        XCTAssertEqual(restoredVer.beforeRMS, originalVer.beforeRMS, accuracy: 1e-9)
+        XCTAssertEqual(restoredVer.afterRMS, originalVer.afterRMS, accuracy: 1e-9)
+    }
+
+    @MainActor
+    func testStoreSaveOrderDeleteAndPresetStoreIsolation() throws {
+        let dir = try makeTempDirectory()
+        defer { cleanupTempDirectory(dir) }
+
+        let bt = LocalPlayer.Output(id: "bt-store", name: "Desk BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+        let take = makeTake(offsets: [0, 0, 4.0, 0, 0, 0, 0, -2.0, 0, 0])
+        player.apply(take, outputID: bt.id, role: .main)
+
+        let r1 = try MeasurementRecord.capture(player: player, name: "早", savedAt: Date(timeIntervalSince1970: 1_760_000_100))
+        let r2 = try MeasurementRecord.capture(player: player, name: "晚", savedAt: Date(timeIntervalSince1970: 1_760_000_300))
+        let r3 = try MeasurementRecord.capture(player: player, name: "中", savedAt: Date(timeIntervalSince1970: 1_760_000_200))
+
+        let store = MeasurementHistoryStore(directory: dir)
+        XCTAssertTrue(store.records.isEmpty)
+        XCTAssertNil(store.errorMessage)
+
+        XCTAssertTrue(store.add(r1))
+        XCTAssertTrue(store.add(r2))
+        XCTAssertTrue(store.add(r3))
+        XCTAssertEqual(store.records.map(\.id), [r2.id, r3.id, r1.id])
+
+        // 重复 ID 拒绝
+        XCTAssertFalse(store.add(r2))
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertEqual(store.records.count, 3)
+
+        // 删除不存在的 ID 拒绝
+        XCTAssertFalse(store.delete(id: UUID()))
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertEqual(store.records.count, 3)
+
+        // PresetStore 独立文件互不干扰
+        let presetStore = PresetStore(directory: dir)
+        XCTAssertTrue(presetStore.save(name: "独立预设", gains: [Float](repeating: 0, count: 10)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent("SpeakerPresets.json").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dir.appendingPathComponent(MeasurementHistoryStore.fileName).path))
+
+        // 明确删除指定记录并跨实例验证
+        XCTAssertTrue(store.delete(id: r3.id))
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(store.records.map(\.id), [r2.id, r1.id])
+
+        let reloaded = MeasurementHistoryStore(directory: dir)
+        XCTAssertNil(reloaded.errorMessage)
+        XCTAssertEqual(reloaded.records, [r2, r1])
+        XCTAssertEqual(PresetStore(directory: dir).presets.map(\.name), ["独立预设"])
+    }
+
+    @MainActor
+    func testRejectsNoMeasurementAndBlindSessionsWithoutMutatingPlayer() throws {
+        let bt = LocalPlayer.Output(id: "bt-blind", name: "Blind Test BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        // 无测量数据（即使有手动 EQ 调整）也拒绝捕获
+        player.setBand(2, -3.0)
+        XCTAssertThrowsError(try MeasurementRecord.capture(player: player, name: "无测量")) { error in
+            XCTAssertEqual(error as? MeasurementHistoryError, .noMeasurement)
+        }
+        XCTAssertEqual(player.gains[2], -3.0, accuracy: 1e-5)
+
+        // 注入有效测量后，三轮盲听中拒绝捕获且不打断盲听
+        let take = makeTake(offsets: [0, 0, 4.5, -1.5, 0, 0, 0, -2.0, 0, 0])
+        player.apply(take, outputID: bt.id, role: .main)
+        let gainsAfterMeasure = player.gains
+
+        player.startBlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertThrowsError(try MeasurementRecord.capture(player: player, name: "盲听中")) { error in
+            XCTAssertEqual(error as? MeasurementHistoryError, .blindSessionActive)
+        }
+        XCTAssertNotNil(player.blindTest)
+        XCTAssertEqual(player.gains, gainsAfterMeasure)
+        player.cancelBlindTest(silent: true)
+
+        // 六轮音色偏好测试中同样拒绝捕获且不打断会话
+        player.startTonePreferenceTest(firstIsBoostOrders: [true, false, true, false, true, false])
+        XCTAssertThrowsError(try MeasurementRecord.capture(player: player, name: "音色测试中")) { error in
+            XCTAssertEqual(error as? MeasurementHistoryError, .blindSessionActive)
+        }
+        XCTAssertNotNil(player.toneTest)
+        XCTAssertEqual(player.gains, gainsAfterMeasure)
+        player.cancelTonePreferenceTest(silent: true)
+
+        // 退出盲听后可正常捕获
+        let captured = try MeasurementRecord.capture(player: player, name: "正常保存")
+        XCTAssertEqual(captured.name, "正常保存")
+    }
+
+    @MainActor
+    func testAnonymousExportOmitsIdentityMetadataAndDistinguishesMultiPointAndMainVerification() throws {
+        let dir = try makeTempDirectory()
+        defer { cleanupTempDirectory(dir) }
+
+        let bt = LocalPlayer.Output(id: "bt-private-uid-7788", name: "Alice Private Speaker", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let main = makeTake(offsets: [0, -1.0, 6.0, -5.0, 0, 0, 0, 3.0, -2.0, -4.0], poor: poorMain)
+        let left = makeTake(offsets: [-1.0, -1.0, 2.0, 1.5, 0, 0, 0, -1.0, -1.0, -2.0], poor: allTrustedPoor)
+        let right = makeTake(offsets: [-1.2, -1.0, 2.5, 2.0, 0, 0, 0, -0.5, -1.0, -2.0], poor: allTrustedPoor)
+        player.apply(main, outputID: bt.id, role: .main)
+        player.apply(left, outputID: bt.id, role: .extraPoint)
+        player.apply(right, outputID: bt.id, role: .extraPoint)
+
+        let poorVerify = [false, false, false, false, false, false, false, false, true, true]
+        let verified = makeTake(offsets: [0, -0.5, 1.5, -2.0, 0, 0, 0, 0.8, -1.5, -3.5], poor: poorVerify)
+        player.apply(verified, outputID: bt.id, role: .verify)
+
+        let fixedID = UUID()
+        let fixedDate = Date(timeIntervalSince1970: 1_760_000_000)
+        let record = try MeasurementRecord.capture(
+            player: player,
+            name: "Alice 书房隐私测试",
+            savedAt: fixedDate,
+            id: fixedID
+        )
+
+        // 本机持久化文件本身不存设备 UID、设备名或文件路径
+        let store = MeasurementHistoryStore(directory: dir)
+        XCTAssertTrue(store.add(record))
+        let persistedText = try String(contentsOf: dir.appendingPathComponent(MeasurementHistoryStore.fileName), encoding: .utf8)
+        for forbiddenDiskToken in [bt.id, bt.name, dir.path, "file://", "privateKey"] {
+            XCTAssertFalse(persistedText.contains(forbiddenDiskToken), "持久化文件不得包含: \(forbiddenDiskToken)")
+        }
+
+        // 匿名导出复用 AutoEQ.mobile.snapshot.1，不含名称、日期、UUID、设备信息
+        let exported = try XCTUnwrap(record.makeSnapshotExport())
+        XCTAssertTrue(exported.includesVerification)
+        let json = try XCTUnwrap(record.exportSnapshotJSON())
+        XCTAssertEqual(exported.jsonText, json)
+
+        let forbiddenExportTokens = [
+            fixedID.uuidString,
+            fixedID.uuidString.lowercased(),
+            "Alice",
+            "书房隐私测试",
+            "2025",
+            "savedAt",
+            "name",
+            bt.id,
+            bt.name,
+            "speakerName",
+            "deviceID",
+            "uuid",
+        ]
+        for token in forbiddenExportTokens {
+            XCTAssertFalse(json.contains(token), "匿名导出不得包含敏感或身份字段: \(token)")
+        }
+
+        let dict = try parseJSONObject(json)
+        XCTAssertEqual(dict["format"] as? String, "AutoEQ.mobile.snapshot.1")
+        XCTAssertEqual(dict["pointCount"] as? Int, 3)
+        let areaDB = try XCTUnwrap(dict["relativeDB"] as? [Double])
+        let mainDB = try XCTUnwrap(dict["mainDB"] as? [Double])
+        let verifiedDB = try XCTUnwrap(dict["verifiedDB"] as? [Double])
+        XCTAssertEqual(areaDB.count, 10)
+        XCTAssertEqual(mainDB.count, 10)
+        XCTAssertEqual(verifiedDB.count, 10)
+        XCTAssertNotEqual(areaDB, mainDB)
+        XCTAssertNotEqual(mainDB, verifiedDB)
+        XCTAssertNotEqual(areaDB, verifiedDB)
+        XCTAssertEqual(dict["trusted"] as? [Bool], record.trusted)
+        XCTAssertEqual(dict["mainTrusted"] as? [Bool], main.report.trusted)
+        XCTAssertEqual(dict["verifiedTrusted"] as? [Bool], verified.report.trusted)
+
+        // 单点无复测匿名导出应省略 mainDB/verifiedDB
+        let singlePlayer = LocalPlayer(outputProvider: { bt })
+        singlePlayer.apply(main, outputID: bt.id, role: .main)
+        let singleRecord = try MeasurementRecord.capture(player: singlePlayer, name: "单点")
+        let singleExport = try XCTUnwrap(singleRecord.makeSnapshotExport())
+        XCTAssertFalse(singleExport.includesVerification)
+        let singleDict = try parseJSONObject(singleExport.jsonText)
+        XCTAssertNil(singleDict["mainDB"])
+        XCTAssertNil(singleDict["verifiedDB"])
+        XCTAssertFalse(singleExport.jsonText.contains("单点"))
+    }
+
+    func testInvalidAndShortArraysNeverCrashAndInconsistentSnapshotsAreRejected() throws {
+        let validMain = makeTake(offsets: [0, 0, 4.0, -1.5, 0, 0, 0, -2.0, 0, 0], volume: 0.35, rate: 48_000)
+        let validLeft = makeTake(offsets: [0, 0, 3.5, -1.0, 0, 0, 0, -1.5, 0, 0], volume: 0.35, rate: 48_000)
+        let validSpatial1 = try XCTUnwrap(SpeakerProbe.combine(takes: [validMain], profile: .default))
+        let validSpatial2 = try XCTUnwrap(SpeakerProbe.combine(takes: [validMain, validLeft], profile: .default))
+
+        // 1. 短数组不会进入带下标 API 崩溃
+        let shortReport = SpeakerProbe.Report(
+            relativeDB: [0, 1, 2],
+            targetDB: [0, 0, 0],
+            trusted: [true, true],
+            gains: [0, 0]
+        )
+        let shortTake = SpeakerTake(report: shortReport, systemVolume: 0.35, rate: 48_000)
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [shortTake],
+            spatial: nil,
+            report: shortReport,
+            targetProfile: .default,
+            gains: [0, 0],
+            verification: nil
+        ))
+
+        // 2. 空数组与超出 3 测点拒绝
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [],
+            spatial: nil,
+            report: nil,
+            targetProfile: .default,
+            gains: [Float](repeating: 0, count: 10),
+            verification: nil
+        )) { error in
+            XCTAssertEqual(error as? MeasurementHistoryError, .noMeasurement)
+        }
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [validMain, validLeft, validLeft, validLeft],
+            spatial: validSpatial2,
+            report: validSpatial2.report,
+            targetProfile: .default,
+            gains: validSpatial2.report.gains,
+            verification: nil
+        ))
+
+        // 3. 非有限值与越界增益/频响/采样率/音量拒绝
+        let nanReport = SpeakerProbe.Report(
+            relativeDB: [Double.nan] + Array(repeating: 0, count: 9),
+            targetDB: TargetProfile.default.targetDB(for: SpeakerProbe.bands),
+            trusted: Array(repeating: true, count: 10),
+            gains: Array(repeating: 0, count: 10)
+        )
+        let nanTake = SpeakerTake(report: nanReport, systemVolume: 0.35, rate: 48_000)
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [nanTake],
+            spatial: nil,
+            report: nanReport,
+            targetProfile: .default,
+            gains: Array(repeating: 0, count: 10),
+            verification: nil
+        ))
+
+        for badGain: Float in [.nan, .infinity, -.infinity, 6.1, -6.1] {
+            XCTAssertThrowsError(try MeasurementRecord.make(
+                takes: [validMain],
+                spatial: validSpatial1,
+                report: validSpatial1.report,
+                targetProfile: .default,
+                gains: Array(repeating: badGain, count: 10),
+                verification: nil
+            ))
+        }
+
+        for badRate in [32_000, 96_000, 0] {
+            let badRateTake = SpeakerTake(report: validMain.report, systemVolume: 0.35, rate: badRate)
+            XCTAssertThrowsError(try MeasurementRecord.make(
+                takes: [badRateTake],
+                spatial: nil,
+                report: badRateTake.report,
+                targetProfile: .default,
+                gains: badRateTake.report.gains,
+                verification: nil
+            ))
+        }
+
+        for badVol: Float in [-0.01, 1.01, .nan, .infinity] {
+            let badVolTake = SpeakerTake(report: validMain.report, systemVolume: badVol, rate: 48_000)
+            XCTAssertThrowsError(try MeasurementRecord.make(
+                takes: [badVolTake],
+                spatial: nil,
+                report: badVolTake.report,
+                targetProfile: .default,
+                gains: badVolTake.report.gains,
+                verification: nil
+            ))
+        }
+
+        // 4. 多点采样率不一致、音量差 >= 0.01、缺失空间报告（部分快照）拒绝
+        let diffRateLeft = makeTake(offsets: [0, 0, 3.0, 0, 0, 0, 0, 0, 0, 0], volume: 0.35, rate: 44_100)
+        let diffVolLeft = makeTake(offsets: [0, 0, 3.0, 0, 0, 0, 0, 0, 0, 0], volume: 0.365, rate: 48_000)
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [validMain, diffRateLeft],
+            spatial: validSpatial2,
+            report: validSpatial2.report,
+            targetProfile: .default,
+            gains: validSpatial2.report.gains,
+            verification: nil
+        ))
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [validMain, diffVolLeft],
+            spatial: validSpatial2,
+            report: validSpatial2.report,
+            targetProfile: .default,
+            gains: validSpatial2.report.gains,
+            verification: nil
+        ))
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [validMain, validLeft],
+            spatial: nil,
+            report: validMain.report,
+            targetProfile: .default,
+            gains: validMain.report.gains,
+            verification: nil
+        ))
+
+        // 5. 复测基准不是主听位、或复测目标曲线不一致均拒绝
+        let otherMain = makeTake(offsets: [0, 0, 1.0, 0, 0, 0, 0, 0, 0, 0], volume: 0.35, rate: 48_000)
+        let verifyTake = makeTake(offsets: [0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0], volume: 0.35, rate: 48_000)
+        let mismatchedRefVer = try XCTUnwrap(Verification(
+            reference: otherMain,
+            measured: verifyTake,
+            targetDB: validSpatial1.report.targetDB
+        ))
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [validMain],
+            spatial: validSpatial1,
+            report: validSpatial1.report,
+            targetProfile: .default,
+            gains: validSpatial1.report.gains,
+            verification: mismatchedRefVer
+        ))
+
+        let warmTarget = TargetProfile(slope: .warm, bassShelf: .full, strength: .firm).targetDB(for: SpeakerProbe.bands)
+        let mismatchedTargetVer = try XCTUnwrap(Verification(
+            reference: validMain,
+            measured: verifyTake,
+            targetDB: warmTarget
+        ))
+        XCTAssertThrowsError(try MeasurementRecord.make(
+            takes: [validMain],
+            spatial: validSpatial1,
+            report: validSpatial1.report,
+            targetProfile: .default,
+            gains: validSpatial1.report.gains,
+            verification: mismatchedTargetVer
+        ))
+
+        // 6. 名称边界：40 字符允许，41 字符与控制字符/换行拒绝
+        let ok40 = String(repeating: "测", count: 40)
+        let validNamed = try MeasurementRecord.make(
+            takes: [validMain],
+            spatial: validSpatial1,
+            report: validSpatial1.report,
+            targetProfile: .default,
+            gains: validSpatial1.report.gains,
+            verification: nil,
+            name: "  \(ok40)  "
+        )
+        XCTAssertEqual(validNamed.name, ok40)
+
+        for badName in [String(repeating: "测", count: 41), "a\nb", "a\rb", "a\tb", "\n", "a\u{0000}b", "a\u{0007}b"] {
+            XCTAssertThrowsError(try MeasurementRecord.make(
+                takes: [validMain],
+                spatial: validSpatial1,
+                report: validSpatial1.report,
+                targetProfile: .default,
+                gains: validSpatial1.report.gains,
+                verification: nil,
+                name: badName
+            )) { error in
+                XCTAssertEqual(error as? MeasurementHistoryError, .invalidName)
+            }
+        }
+    }
+
+    @MainActor
+    func testCorruptUnknownVersionOversizeAndUnreadableFilesAreNeverOverwritten() throws {
+        let bt = LocalPlayer.Output(id: "bt-corrupt", name: "Test BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+        player.apply(makeTake(offsets: [0, 0, 3.5, 0, 0, 0, 0, 0, 0, 0]), outputID: bt.id, role: .main)
+        let sample = try MeasurementRecord.capture(player: player, name: "样本")
+
+        func assertProtected(fileData: Data, expectedMessageFragment: String? = nil, file: StaticString = #filePath, line: UInt = #line) throws {
+            let dir = try makeTempDirectory()
+            defer { cleanupTempDirectory(dir) }
+            let fileURL = dir.appendingPathComponent(MeasurementHistoryStore.fileName)
+            try fileData.write(to: fileURL)
+
+            let store = MeasurementHistoryStore(directory: dir)
+            XCTAssertTrue(store.records.isEmpty, file: file, line: line)
+            let err = try XCTUnwrap(store.errorMessage, file: file, line: line)
+            if let expectedMessageFragment {
+                XCTAssertTrue(err.contains(expectedMessageFragment), "提示缺少关键词 \(expectedMessageFragment): \(err)", file: file, line: line)
+            }
+            XCTAssertFalse(store.add(sample), file: file, line: line)
+            XCTAssertFalse(store.delete(id: sample.id), file: file, line: line)
+            XCTAssertEqual(try Data(contentsOf: fileURL), fileData, "损坏或受限文件绝不可被覆盖", file: file, line: line)
+        }
+
+        // 1. 损坏 JSON
+        try assertProtected(fileData: Data("{corrupt json".utf8), expectedMessageFragment: "已保留原文件")
+
+        // 2. 未知版本 envelope
+        try assertProtected(fileData: Data("{\"version\":99,\"records\":[]}".utf8), expectedMessageFragment: "99")
+
+        // 3. 超过 512 KiB 上限
+        let oversize = Data(repeating: UInt8(ascii: " "), count: MeasurementHistoryStore.maxBytes + 16)
+        try assertProtected(fileData: oversize, expectedMessageFragment: "512 KiB")
+
+        // 4. 结构合法 JSON 但内部含短数组（篡改文件）
+        let tamperedDir = try makeTempDirectory()
+        defer { cleanupTempDirectory(tamperedDir) }
+        let seedStore = MeasurementHistoryStore(directory: tamperedDir)
+        XCTAssertTrue(seedStore.add(sample))
+        let seedURL = tamperedDir.appendingPathComponent(MeasurementHistoryStore.fileName)
+        var rawObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(contentsOf: seedURL)) as? [String: Any])
+        var recs = try XCTUnwrap(rawObj["records"] as? [[String: Any]])
+        recs[0]["gains"] = [0.0, 1.0, 2.0]
+        rawObj["records"] = recs
+        let tamperedData = try JSONSerialization.data(withJSONObject: rawObj)
+        try assertProtected(fileData: tamperedData, expectedMessageFragment: "已保留原文件")
+
+        // 5. 文件保护/权限不可读时不得覆盖，恢复可读后调用 load() 可恢复
+        #if canImport(Darwin)
+        if geteuid() != 0 {
+            let permDir = try makeTempDirectory()
+            defer { cleanupTempDirectory(permDir) }
+            let permURL = permDir.appendingPathComponent(MeasurementHistoryStore.fileName)
+            let writer = MeasurementHistoryStore(directory: permDir)
+            XCTAssertTrue(writer.add(sample))
+            let originalBytes = try Data(contentsOf: permURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: permURL.path)
+            defer {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: permURL.path)
+            }
+
+            let lockedStore = MeasurementHistoryStore(directory: permDir)
+            XCTAssertTrue(lockedStore.records.isEmpty)
+            XCTAssertNotNil(lockedStore.errorMessage)
+            XCTAssertFalse(lockedStore.add(sample))
+
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: permURL.path)
+            XCTAssertEqual(try Data(contentsOf: permURL), originalBytes)
+            XCTAssertTrue(lockedStore.load())
+            XCTAssertNil(lockedStore.errorMessage)
+            XCTAssertEqual(lockedStore.records, [sample])
+        }
+        #endif
+    }
+
+    @MainActor
+    func testCapacityLimitRefuses25thWithoutSilentEviction() throws {
+        let dir = try makeTempDirectory()
+        defer { cleanupTempDirectory(dir) }
+
+        let bt = LocalPlayer.Output(id: "bt-cap", name: "Cap BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+        player.apply(makeTake(offsets: [0, 0, 3.0, 0, 0, 0, 0, -1.5, 0, 0]), outputID: bt.id, role: .main)
+
+        let store = MeasurementHistoryStore(directory: dir)
+        var created: [MeasurementRecord] = []
+        for i in 1...MeasurementHistoryStore.maxCount {
+            let rec = try MeasurementRecord.capture(
+                player: player,
+                name: "记录 \(i)",
+                savedAt: Date(timeIntervalSince1970: 1_760_000_000 + Double(i * 60))
+            )
+            XCTAssertTrue(store.add(rec), "第 \(i) 条应成功保存")
+            created.append(rec)
+        }
+        XCTAssertEqual(store.records.count, 24)
+        XCTAssertEqual(store.records.first?.id, created.last?.id)
+        XCTAssertEqual(store.records.last?.id, created.first?.id)
+
+        // 满额时拒绝第 25 条，不得暗删最旧记录
+        let extra = try MeasurementRecord.capture(
+            player: player,
+            name: "记录 25",
+            savedAt: Date(timeIntervalSince1970: 1_760_000_000 + Double(25 * 60))
+        )
+        XCTAssertFalse(store.add(extra))
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertEqual(store.records.count, 24)
+        XCTAssertTrue(store.records.contains(where: { $0.id == created[0].id }))
+        XCTAssertFalse(store.records.contains(where: { $0.id == extra.id }))
+        XCTAssertEqual(MeasurementHistoryStore(directory: dir).records.count, 24)
+
+        // 手动删除一条旧记录后，第 25 条方可保存
+        XCTAssertTrue(store.delete(id: created[0].id))
+        XCTAssertTrue(store.add(extra))
+        XCTAssertEqual(store.records.count, 24)
+        XCTAssertEqual(store.records.first?.id, extra.id)
+    }
+
+    @MainActor
+    func testWriteFailurePreservesInMemoryRecordsWithoutDrift() throws {
+        let dir = try makeTempDirectory()
+        defer { cleanupTempDirectory(dir) }
+
+        let bt = LocalPlayer.Output(id: "bt-fail", name: "Fail BT", isBluetooth: true)
+        let player = LocalPlayer(outputProvider: { bt })
+        player.apply(makeTake(offsets: [0, 0, 3.0, 0, 0, 0, 0, 0, 0, 0]), outputID: bt.id, role: .main)
+
+        let rec1 = try MeasurementRecord.capture(player: player, name: "第一条", savedAt: Date(timeIntervalSince1970: 1_760_001_000))
+        let rec2 = try MeasurementRecord.capture(player: player, name: "第二条", savedAt: Date(timeIntervalSince1970: 1_760_002_000))
+
+        // 1. 首次写入失败（目标目录路径被普通文件占用）时内存仍为空
+        let blockerFile = dir.appendingPathComponent("not-a-directory")
+        try Data("block".utf8).write(to: blockerFile)
+        let blockedStore = MeasurementHistoryStore(directory: blockerFile)
+        XCTAssertTrue(blockedStore.records.isEmpty)
+        XCTAssertFalse(blockedStore.add(rec1))
+        XCTAssertTrue(blockedStore.records.isEmpty)
+        XCTAssertNotNil(blockedStore.errorMessage)
+
+        // 2. 已有记录后写入/删除失败时，内存不得漂移
+        let activeDir = dir.appendingPathComponent("active", isDirectory: true)
+        let store = MeasurementHistoryStore(directory: activeDir)
+        XCTAssertTrue(store.add(rec1))
+        XCTAssertEqual(store.records, [rec1])
+
+        let fileURL = activeDir.appendingPathComponent(MeasurementHistoryStore.fileName)
+        try FileManager.default.removeItem(at: fileURL)
+        try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: true)
+
+        XCTAssertFalse(store.add(rec2))
+        XCTAssertEqual(store.records, [rec1])
+        XCTAssertNotNil(store.errorMessage)
+
+        XCTAssertFalse(store.delete(id: rec1.id))
+        XCTAssertEqual(store.records, [rec1])
+        XCTAssertNotNil(store.errorMessage)
+    }
+}
