@@ -18,6 +18,8 @@ struct AcousticSummary: Equatable, Sendable {
             case unchanged
             case divergent
             case worsened
+            case withinRepeatNoise
+            case insufficientEvidence
         }
 
         let status: Status
@@ -28,6 +30,19 @@ struct AcousticSummary: Equatable, Sendable {
         let totalBandCount: Int
         let pointCount: Int
         let trustMasksDiffer: Bool
+        let repeatCommonBandCount: Int?
+        let repeatRMSDB: Double?
+        let repeatImprovementRMSDB: Double?
+        let repeatNote: String?
+    }
+
+    struct RepeatabilitySummary: Equatable, Sendable {
+        let commonBandCount: Int
+        let totalBandCount: Int
+        let repeatRMSDB: Double
+        let pointCount: Int
+        let scopeNote: String
+        let nextStep: String
     }
 
     let ratingLabel: String
@@ -36,11 +51,13 @@ struct AcousticSummary: Equatable, Sendable {
     let bandMetrics: [BandMetric]
     let lowPeakExcessDB: Double?
     let verificationGuidance: VerificationGuidance?
+    let repeatabilitySummary: RepeatabilitySummary?
 
     init(report: SpeakerProbe.Report,
          verification: Verification? = nil,
          predictedDB: [Double]? = nil,
-         spatial: SpeakerProbe.SpatialReport? = nil) {
+         spatial: SpeakerProbe.SpatialReport? = nil,
+         repeatability: SpeakerTake.Repeatability? = nil) {
         let bands = SpeakerProbe.bands
         let count = min(bands.count, report.relativeDB.count, report.targetDB.count, report.trusted.count, report.gains.count)
         let valid = (0..<count).filter { report.trusted[$0] }
@@ -144,6 +161,9 @@ struct AcousticSummary: Equatable, Sendable {
         let guidance = verification.map {
             Self.verificationGuidance(for: $0, pointCount: spatial?.pointCount ?? 1)
         }
+        let repeatSummary = repeatability.map {
+            Self.repeatabilitySummary(for: $0, pointCount: spatial?.pointCount ?? 1)
+        }
 
         if notes.isEmpty && guidance == nil {
             notes.append("建议前往「试听」使用参考信号或熟悉曲目，在原声、仅低频与完整方案间做等响对比确认。")
@@ -153,6 +173,27 @@ struct AcousticSummary: Equatable, Sendable {
         self.headline = title
         self.tips = Array(notes.prefix(3))
         self.verificationGuidance = guidance
+        self.repeatabilitySummary = repeatSummary
+    }
+
+    /// 仅有两次主听位原声测量（尚无带 EQ 复测）时的同位波动摘要，不给出校正改善结论。
+    static func repeatabilitySummary(for repeatability: SpeakerTake.Repeatability,
+                                     pointCount: Int = 1) -> RepeatabilitySummary {
+        let totalCount = SpeakerProbe.bands.count
+        let commonCount = repeatability.included.count
+        let points = max(1, pointCount)
+        let scopeNote = points > 1
+            ? "仅对比第一主听位两次原声共同可信 \(commonCount)/\(totalCount) 段波动，不推及 \(points) 点全区，不含绝对声压。"
+            : "仅对比主听位两次原声共同可信 \(commonCount)/\(totalCount) 段波动，不含绝对声压。"
+        let nextStep = "尚未执行带 EQ 复测，暂无法给出校正改善结论；完成带 EQ 复测后可对比改善是否超出此原声波动。"
+        return RepeatabilitySummary(
+            commonBandCount: commonCount,
+            totalBandCount: totalCount,
+            repeatRMSDB: repeatability.rmsDB,
+            pointCount: points,
+            scopeNote: scopeNote,
+            nextStep: nextStep
+        )
     }
 
     /// 复用 Verification 的 MAE、RMS 与共同可信频段，生成可测试的复测结论、范围说明与可执行下一步。
@@ -170,58 +211,162 @@ struct AcousticSummary: Equatable, Sendable {
         let maeDelta = maeBefore - maeAfter
         let rmsDelta = rmsBefore - rmsAfter
 
-        let status: VerificationGuidance.Status
+        let baseStatus: VerificationGuidance.Status
         if !maeDelta.isFinite || !rmsDelta.isFinite {
-            status = .unchanged
+            baseStatus = .unchanged
         } else if maeDelta >= 0.3 && rmsDelta >= 0.3 {
-            status = .improved
+            baseStatus = .improved
         } else if (maeDelta >= 0.3 && rmsDelta <= 0.0) || (rmsDelta >= 0.3 && maeDelta <= 0.0) {
-            status = .divergent
+            baseStatus = .divergent
         } else if maeDelta <= -0.2 || rmsDelta <= -0.2 {
-            status = .worsened
+            baseStatus = .worsened
         } else {
-            status = .unchanged
-        }
-
-        let badgeText: String
-        switch status {
-        case .improved:
-            if maeBefore >= 0.5 {
-                let pct = Int(((maeDelta / maeBefore) * 100).rounded())
-                if pct >= 1 {
-                    badgeText = "偏差降低 \(min(pct, 100))%"
-                } else {
-                    badgeText = String(format: "偏差降低 %.1f dB", maeDelta)
-                }
-            } else {
-                badgeText = String(format: "偏差降低 %.1f dB", maeDelta)
-            }
-        case .unchanged:
-            badgeText = "偏差无明显变化"
-        case .divergent:
-            badgeText = "指标分歧"
-        case .worsened:
-            if maeDelta <= -0.2 {
-                badgeText = String(format: "偏差增大 +%.1f dB", -maeDelta)
-            } else {
-                badgeText = String(format: "RMS 增大 +%.2f dB", -rmsDelta)
-            }
+            baseStatus = .unchanged
         }
 
         let scopeNote: String = points > 1
             ? "仅对比主听位复测前后共同可信 \(commonCount)/\(totalCount) 段相对目标误差，不推及 \(points) 点全区，非音质评分。"
             : "仅对比主听位复测前后共同可信 \(commonCount)/\(totalCount) 段相对目标误差，非音质评分。"
 
+        guard let rep = verification.repeatability else {
+            let badgeText: String
+            switch baseStatus {
+            case .improved:
+                if maeBefore >= 0.5 {
+                    let pct = Int(((maeDelta / maeBefore) * 100).rounded())
+                    if pct >= 1 {
+                        badgeText = "偏差降低 \(min(pct, 100))%"
+                    } else {
+                        badgeText = String(format: "偏差降低 %.1f dB", maeDelta)
+                    }
+                } else {
+                    badgeText = String(format: "偏差降低 %.1f dB", maeDelta)
+                }
+            case .unchanged:
+                badgeText = "偏差无明显变化"
+            case .divergent:
+                badgeText = "指标分歧"
+            case .worsened:
+                if maeDelta <= -0.2 {
+                    badgeText = String(format: "偏差增大 +%.1f dB", -maeDelta)
+                } else {
+                    badgeText = String(format: "RMS 增大 +%.2f dB", -rmsDelta)
+                }
+            case .withinRepeatNoise:
+                badgeText = "变化在原声波动内"
+            case .insufficientEvidence:
+                badgeText = "证据不足"
+            }
+
+            let nextStep: String
+            switch baseStatus {
+            case .improved:
+                nextStep = "主听位实测误差已降，建议到「试听」做等响 A/B 确认听感。"
+            case .unchanged:
+                nextStep = "主听位误差变化较小，请放回主听位并核对同一音量与朝向后重测，勿盲目叠加。"
+            case .divergent:
+                nextStep = "MAE 与 RMS 方向不一致，请放回主听位并核对同一音量与朝向后重测，勿盲目叠加。"
+            case .worsened:
+                nextStep = "主听位误差增大，请先关闭外部 EQ、放回主听位并核对同一音量后重测，勿盲目叠加。"
+            case .withinRepeatNoise:
+                nextStep = "同交集改善未超过同位原声波动，请固定主听位原位、朝向与同一系统音量后重测，勿盲目叠加。"
+            case .insufficientEvidence:
+                nextStep = "三者共同可信频段不足 6 段，请固定主听位原位、朝向与同一系统音量后重测。"
+            }
+
+            return VerificationGuidance(
+                status: baseStatus,
+                badgeText: badgeText,
+                scopeNote: scopeNote,
+                nextStep: nextStep,
+                commonBandCount: commonCount,
+                totalBandCount: totalCount,
+                pointCount: points,
+                trustMasksDiffer: masksDiffer,
+                repeatCommonBandCount: nil,
+                repeatRMSDB: nil,
+                repeatImprovementRMSDB: nil,
+                repeatNote: nil
+            )
+        }
+
+        let tripleCount = rep.included.count
+        guard rep.hasSufficientBands,
+              let repeatRMS = rep.repeatRMS,
+              let improvementRMS = rep.improvementRMS else {
+            let repeatNote = "两次原声与带 EQ 复测三者共同可信仅 \(tripleCount)/\(totalCount) 段（不足 6 段），证据不足，无法判断变化是否超出同位原声波动。"
+            let nextStep = baseStatus == .worsened
+                ? "当前复测误差增大且三者共同可信不足 6 段，证据不足；请先关闭外部 EQ、放回主听位并保持同一音量与朝向后重测，勿盲目叠加。"
+                : "三者共同可信仅 \(tripleCount)/\(totalCount) 段（不足 6 段），证据不足；请保持手机原位、朝向与同一系统音量后重测，暂勿据此断言改善。"
+            return VerificationGuidance(
+                status: .insufficientEvidence,
+                badgeText: "证据不足",
+                scopeNote: scopeNote,
+                nextStep: nextStep,
+                commonBandCount: commonCount,
+                totalBandCount: totalCount,
+                pointCount: points,
+                trustMasksDiffer: masksDiffer,
+                repeatCommonBandCount: tripleCount,
+                repeatRMSDB: nil,
+                repeatImprovementRMSDB: nil,
+                repeatNote: repeatNote
+            )
+        }
+
+        let status: VerificationGuidance.Status
+        let badgeText: String
+        let repeatNote: String
         let nextStep: String
-        switch status {
+
+        switch baseStatus {
         case .improved:
-            nextStep = "主听位实测误差已降，建议到「试听」做等响 A/B 确认听感。"
+            if rep.exceedsRepeatRMS {
+                status = .improved
+                badgeText = "改善超出原声波动"
+                repeatNote = String(format: "同位原声对照（三者共同可信 %d/%d 段）：原声波动 RMS %.2f dB，同交集实测改善 %.2f dB，超出本次同位原声波动，不含绝对声压。",
+                                    tripleCount, totalCount, repeatRMS, improvementRMS)
+                nextStep = "主听位同交集实测改善超出本次原声波动，建议到「试听」做等响 A/B 确认听感。"
+            } else {
+                status = .withinRepeatNoise
+                badgeText = "变化在原声波动内"
+                repeatNote = String(format: "同位原声对照（三者共同可信 %d/%d 段）：原声波动 RMS %.2f dB，同交集实测改善 %+.2f dB，未超过本次原声波动，变化在原声波动内。",
+                                    tripleCount, totalCount, repeatRMS, improvementRMS)
+                nextStep = "同交集改善未超过同位原声波动，请保持手机原位、朝向与同一系统音量后重测，暂勿据此断言改善或继续叠加。"
+            }
         case .unchanged:
+            status = .unchanged
+            badgeText = "偏差无明显变化"
+            repeatNote = String(format: "同位原声对照（三者共同可信 %d/%d 段）：原声波动 RMS %.2f dB，同交集实测变化 %+.2f dB。",
+                                tripleCount, totalCount, repeatRMS, improvementRMS)
             nextStep = "主听位误差变化较小，请放回主听位并核对同一音量与朝向后重测，勿盲目叠加。"
         case .divergent:
+            status = .divergent
+            badgeText = "指标分歧"
+            repeatNote = String(format: "同位原声对照（三者共同可信 %d/%d 段）：原声波动 RMS %.2f dB，同交集实测变化 %+.2f dB。",
+                                tripleCount, totalCount, repeatRMS, improvementRMS)
             nextStep = "MAE 与 RMS 方向不一致，请放回主听位并核对同一音量与朝向后重测，勿盲目叠加。"
         case .worsened:
+            status = .worsened
+            if maeDelta <= -0.2 {
+                badgeText = String(format: "偏差增大 +%.1f dB", -maeDelta)
+            } else {
+                badgeText = String(format: "RMS 增大 +%.2f dB", -rmsDelta)
+            }
+            repeatNote = String(format: "同位原声对照（三者共同可信 %d/%d 段）：原声波动 RMS %.2f dB，同交集实测变化 %+.2f dB（误差增大）。",
+                                tripleCount, totalCount, repeatRMS, improvementRMS)
             nextStep = "主听位误差增大，请先关闭外部 EQ、放回主听位并核对同一音量后重测，勿盲目叠加。"
+        case .withinRepeatNoise:
+            status = .withinRepeatNoise
+            badgeText = "变化在原声波动内"
+            repeatNote = String(format: "同位原声对照（三者共同可信 %d/%d 段）：原声波动 RMS %.2f dB，同交集实测变化 %+.2f dB。",
+                                tripleCount, totalCount, repeatRMS, improvementRMS)
+            nextStep = "同交集改善未超过同位原声波动，请保持手机原位、朝向与同一系统音量后重测，暂勿据此断言改善或继续叠加。"
+        case .insufficientEvidence:
+            status = .insufficientEvidence
+            badgeText = "证据不足"
+            repeatNote = "两次原声与带 EQ 复测三者共同可信不足 6 段，证据不足。"
+            nextStep = "三者共同可信频段不足 6 段，请保持手机原位、朝向与同一系统音量后重测。"
         }
 
         return VerificationGuidance(
@@ -232,7 +377,11 @@ struct AcousticSummary: Equatable, Sendable {
             commonBandCount: commonCount,
             totalBandCount: totalCount,
             pointCount: points,
-            trustMasksDiffer: masksDiffer
+            trustMasksDiffer: masksDiffer,
+            repeatCommonBandCount: tripleCount,
+            repeatRMSDB: repeatRMS,
+            repeatImprovementRMSDB: improvementRMS,
+            repeatNote: repeatNote
         )
     }
 
@@ -244,7 +393,8 @@ struct AcousticSummary: Equatable, Sendable {
                            verification: Verification? = nil,
                            predictedDB: [Double]? = nil,
                            spatial: SpeakerProbe.SpatialReport? = nil,
-                           profile: TargetProfile = .default) -> String {
+                           profile: TargetProfile = .default,
+                           repeatability: SpeakerTake.Repeatability? = nil) -> String {
         let bands = SpeakerProbe.bands
         let safeGains: [Float] = bands.indices.map { i in
             guard gains.indices.contains(i), gains[i].isFinite else { return 0 }
@@ -261,7 +411,11 @@ struct AcousticSummary: Equatable, Sendable {
             lines.append("空间测点：\(spatial.pointCount) 点\(spatial.pointCount > 1 ? "（功率域平均 + 局部抵消保护）" : "（主听音位）")")
         }
         if let report {
-            let summary = AcousticSummary(report: report, verification: verification, predictedDB: predictedDB, spatial: spatial)
+            let summary = AcousticSummary(report: report,
+                                          verification: verification,
+                                          predictedDB: predictedDB,
+                                          spatial: spatial,
+                                          repeatability: repeatability)
             lines.append("声学结论：[\(summary.ratingLabel)] \(summary.headline)")
             let isMultiPoint = (spatial?.pointCount ?? 1) > 1
             if verification != nil {
@@ -318,7 +472,18 @@ struct AcousticSummary: Equatable, Sendable {
                                     verification.beforeDB, verification.afterDB,
                                     verification.beforeRMS, verification.afterRMS,
                                     scopeSuffix))
+                if let repeatNote = guidance.repeatNote {
+                    lines.append("复测判定：\(guidance.badgeText)")
+                    lines.append("主听位原声重复对照：\(repeatNote)")
+                }
                 lines.append("复测建议：\(guidance.nextStep)")
+            } else if let repSummary = summary.repeatabilitySummary {
+                let scopeSuffix = repSummary.pointCount > 1
+                    ? "仅第一主听位两次原声共同可信 \(repSummary.commonBandCount)/\(repSummary.totalBandCount) 段，不推及 \(repSummary.pointCount) 点全区"
+                    : "主听位两次原声共同可信 \(repSummary.commonBandCount)/\(repSummary.totalBandCount) 段"
+                lines.append(String(format: "主听位原声重复波动：RMS %.2f dB（%@）",
+                                    repSummary.repeatRMSDB, scopeSuffix))
+                lines.append("原声对照说明：\(repSummary.nextStep)")
             }
         }
         lines.append(String(format: "前级衰减余量 (Preamp)：%.1f dB", safePreamp))

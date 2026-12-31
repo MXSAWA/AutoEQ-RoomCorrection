@@ -6,6 +6,52 @@ struct SpeakerTake: Equatable, Sendable {
     let report: SpeakerProbe.Report
     let systemVolume: Float
     let rate: Int
+
+    /// 校验采样率、系统音量及十段数组长度与数值全部有效且有限。
+    var hasValidTenBandData: Bool {
+        let bandCount = SpeakerProbe.bands.count
+        return rate > 0
+            && systemVolume.isFinite
+            && report.relativeDB.count == bandCount
+            && report.targetDB.count == bandCount
+            && report.trusted.count == bandCount
+            && report.gains.count == bandCount
+            && report.relativeDB.allSatisfy(\.isFinite)
+            && report.targetDB.allSatisfy(\.isFinite)
+            && report.gains.allSatisfy(\.isFinite)
+    }
+
+    /// 仅基于两次主听位原声扫频计算的同位波动（不依赖带 EQ 复测）。
+    struct Repeatability: Equatable, Sendable {
+        let reference: SpeakerTake
+        let repeated: SpeakerTake
+        let included: [Int]
+        let rmsDB: Double
+
+        init?(reference: SpeakerTake, repeated: SpeakerTake) {
+            let bandCount = SpeakerProbe.bands.count
+            guard reference.hasValidTenBandData,
+                  repeated.hasValidTenBandData,
+                  reference.rate == repeated.rate,
+                  abs(reference.systemVolume - repeated.systemVolume) < 0.01 else {
+                return nil
+            }
+            let indices = (0..<bandCount).filter {
+                reference.report.trusted[$0] && repeated.report.trusted[$0]
+            }
+            guard indices.count >= 6 else { return nil }
+            let sq = indices.reduce(0.0) { acc, i in
+                let d = repeated.report.relativeDB[i] - reference.report.relativeDB[i]
+                return acc + d * d
+            }
+            let rms = sqrt(sq / Double(indices.count))
+            guard rms.isFinite else { return nil }
+            self.reference = reference
+            self.repeated = repeated
+            self.included = indices
+            self.rmsDB = rms
+        }
+    }
 }
 
 struct Verification: Equatable, Sendable {
@@ -22,6 +68,36 @@ struct Verification: Equatable, Sendable {
         let predictedRMS: Double
     }
 
+    /// 两次主听位原声与带 EQ 主位复测三者共同可信交集上的波动对比。
+    struct Repeatability: Equatable, Sendable {
+        /// 消除浮点舍入误差，确保相等边界视为未超过原声波动。
+        static let comparisonTolerance = 1e-9
+
+        let repeated: SpeakerTake
+        let included: [Int]
+        let repeatRMS: Double?
+        let beforeRMS: Double?
+        let afterRMS: Double?
+
+        /// 同一三者交集上的实测改善幅度：RMS(首次原声 − 当前目标) − RMS(带 EQ 实测 − 当前目标)。
+        var improvementRMS: Double? {
+            guard let beforeRMS, let afterRMS else { return nil }
+            let delta = beforeRMS - afterRMS
+            return delta.isFinite ? delta : nil
+        }
+
+        /// 三者共同可信有效频段是否满足最低门槛（>= 6）且指标有限。
+        var hasSufficientBands: Bool {
+            included.count >= 6 && repeatRMS != nil && improvementRMS != nil
+        }
+
+        /// 同一三者交集上的改善幅度是否严格超过同位原声重复波动 RMS（相等边界返回 false）。
+        var exceedsRepeatRMS: Bool {
+            guard let improvement = improvementRMS, let repeatRMS else { return false }
+            return improvement > repeatRMS + Self.comparisonTolerance
+        }
+    }
+
     let reference: SpeakerTake
     let measured: SpeakerTake
     let included: [Int]
@@ -30,32 +106,117 @@ struct Verification: Equatable, Sendable {
     let afterDB: Double
     let beforeRMS: Double
     let afterRMS: Double
+    let repeatability: Repeatability?
 
-    init?(reference: SpeakerTake, measured: SpeakerTake, targetDB customTarget: [Double]? = nil) {
+    init?(reference: SpeakerTake,
+          measured: SpeakerTake,
+          targetDB customTarget: [Double]? = nil,
+          repeated: SpeakerTake? = nil) {
+        let bandCount = SpeakerProbe.bands.count
         let target = customTarget ?? reference.report.targetDB
-        guard reference.rate == measured.rate,
+        guard reference.rate > 0,
+              measured.rate > 0,
+              reference.systemVolume.isFinite,
+              measured.systemVolume.isFinite,
+              reference.rate == measured.rate,
               abs(reference.systemVolume - measured.systemVolume) < 0.01,
-              target.count == SpeakerProbe.bands.count else { return nil }
-        let indices = SpeakerProbe.bands.indices.filter { reference.report.trusted[$0] && measured.report.trusted[$0] }
-        guard indices.count >= 6 else { return nil }
-        func mae(_ r: SpeakerProbe.Report) -> Double {
-            indices.reduce(0.0) { $0 + abs(r.relativeDB[$1] - target[$1]) } / Double(indices.count)
+              target.count == bandCount,
+              reference.report.relativeDB.count == bandCount,
+              reference.report.trusted.count == bandCount,
+              measured.report.relativeDB.count == bandCount,
+              measured.report.trusted.count == bandCount else { return nil }
+        let indices = (0..<bandCount).filter {
+            reference.report.trusted[$0]
+                && measured.report.trusted[$0]
+                && reference.report.relativeDB[$0].isFinite
+                && measured.report.relativeDB[$0].isFinite
+                && target[$0].isFinite
         }
-        func rms(_ r: SpeakerProbe.Report) -> Double {
-            let sq = indices.reduce(0.0) { acc, i in
+        guard indices.count >= 6 else { return nil }
+        func mae(_ r: SpeakerProbe.Report, over bands: [Int]) -> Double {
+            bands.reduce(0.0) { $0 + abs(r.relativeDB[$1] - target[$1]) } / Double(bands.count)
+        }
+        func rms(_ r: SpeakerProbe.Report, over bands: [Int]) -> Double {
+            let sq = bands.reduce(0.0) { acc, i in
                 let d = r.relativeDB[i] - target[i]
                 return acc + d * d
             }
-            return sqrt(sq / Double(indices.count))
+            return sqrt(sq / Double(bands.count))
         }
+        let bDB = mae(reference.report, over: indices)
+        let aDB = mae(measured.report, over: indices)
+        let bRMS = rms(reference.report, over: indices)
+        let aRMS = rms(measured.report, over: indices)
+        guard bDB.isFinite, aDB.isFinite, bRMS.isFinite, aRMS.isFinite else { return nil }
         self.reference = reference
         self.measured = measured
         included = indices
         targetDB = target
-        beforeDB = mae(reference.report)
-        afterDB = mae(measured.report)
-        beforeRMS = rms(reference.report)
-        afterRMS = rms(measured.report)
+        beforeDB = bDB
+        afterDB = aDB
+        beforeRMS = bRMS
+        afterRMS = aRMS
+        repeatability = repeated.map {
+            Self.makeRepeatability(reference: reference,
+                                   measured: measured,
+                                   repeated: $0,
+                                   target: target,
+                                   verifiedIncluded: indices)
+        }
+    }
+
+    private static func makeRepeatability(reference: SpeakerTake,
+                                          measured: SpeakerTake,
+                                          repeated: SpeakerTake,
+                                          target: [Double],
+                                          verifiedIncluded: [Int]) -> Repeatability {
+        guard repeated.hasValidTenBandData,
+              repeated.rate == reference.rate,
+              abs(repeated.systemVolume - reference.systemVolume) < 0.01 else {
+            return Repeatability(repeated: repeated,
+                                 included: [],
+                                 repeatRMS: nil,
+                                 beforeRMS: nil,
+                                 afterRMS: nil)
+        }
+        let triple = verifiedIncluded.filter {
+            repeated.report.trusted[$0] && repeated.report.relativeDB[$0].isFinite
+        }
+        guard triple.count >= 6 else {
+            return Repeatability(repeated: repeated,
+                                 included: triple,
+                                 repeatRMS: nil,
+                                 beforeRMS: nil,
+                                 afterRMS: nil)
+        }
+        let repSq = triple.reduce(0.0) { acc, i in
+            let d = repeated.report.relativeDB[i] - reference.report.relativeDB[i]
+            return acc + d * d
+        }
+        let beforeSq = triple.reduce(0.0) { acc, i in
+            let d = reference.report.relativeDB[i] - target[i]
+            return acc + d * d
+        }
+        let afterSq = triple.reduce(0.0) { acc, i in
+            let d = measured.report.relativeDB[i] - target[i]
+            return acc + d * d
+        }
+        let count = Double(triple.count)
+        let repRMS = sqrt(repSq / count)
+        let bRMS = sqrt(beforeSq / count)
+        let aRMS = sqrt(afterSq / count)
+        guard repRMS.isFinite, bRMS.isFinite, aRMS.isFinite else {
+            return Repeatability(repeated: repeated,
+                                 included: triple,
+                                 repeatRMS: nil,
+                                 beforeRMS: nil,
+                                 afterRMS: nil)
+        }
+        return Repeatability(repeated: repeated,
+                             included: triple,
+                             repeatRMS: repRMS,
+                             beforeRMS: bRMS,
+                             afterRMS: aRMS)
     }
 
     /// 依据已验证复测残差提出一次保守微调（对标桌面端 review.residual_filters 安全护栏）。

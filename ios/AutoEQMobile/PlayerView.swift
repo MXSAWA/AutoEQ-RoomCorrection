@@ -119,6 +119,10 @@ struct PlayerView: View {
         player.canStartVerification && !calibration.busy
     }
 
+    private var canRepeatMain: Bool {
+        player.canStartRepeatMain && !calibration.busy
+    }
+
     /// 接收面板在前台时，父级不得 prepare/close/setActive(false) 抢走其音频会话。
     private var receiverOwnsSession: Bool {
         #if AUTOEQ_MEDIA_OUTPUT
@@ -413,7 +417,8 @@ struct PlayerView: View {
                 let summary = AcousticSummary(report: report,
                                               verification: player.verification,
                                               predictedDB: player.predictedRelativeDB,
-                                              spatial: player.spatial)
+                                              spatial: player.spatial,
+                                              repeatability: player.mainSeatRepeatability)
                 VStack(alignment: .leading, spacing: 10) {
                     StudioCardHeader(
                         title: "当前测量摘要",
@@ -539,6 +544,23 @@ struct PlayerView: View {
                         }
                         .buttonStyle(StudioGlassButtonStyle())
                     }
+
+                    if let rep = player.mainSeatRepeatability {
+                        Text(String(format: "主听位原声再测：共同可信 %d/10 段 · 原声波动 RMS %.2f dB（不计入空间补测）",
+                                    rep.included.count, rep.rmsDB))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(StudioTheme.sky)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button {
+                        requestMeasure(role: .repeatMain, label: "主听位")
+                    } label: {
+                        Label(player.repeatMeasurement == nil ? "主听位原声再测（可选）" : "重做主听位原声再测",
+                              systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(StudioGlassButtonStyle())
+                    .disabled(!canRepeatMain)
 
                     if player.auditionMode != .full {
                         Text("当前为「\(player.auditionMode.shortLabel)」，带 EQ 复测需先切到「B 完整」方案。")
@@ -1461,6 +1483,7 @@ struct PlayerView: View {
                     profile: player.targetProfile,
                     currentGains: player.gains,
                     residualProposal: player.residualProposal,
+                    repeatability: player.mainSeatRepeatability,
                     onApplyRefinement: { confirmRefinement = true }
                 )
             } else {
@@ -1700,6 +1723,23 @@ struct PlayerView: View {
             }
             .buttonStyle(StudioPrimaryButtonStyle())
             .disabled(!canRetest)
+
+            if let rep = player.mainSeatRepeatability {
+                Text(String(format: "已记录主听位原声再测（共同可信 %d/10 段 · 原声波动 RMS %.2f dB），不替代带 EQ 复测。",
+                            rep.included.count, rep.rmsDB))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(StudioTheme.sky)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button {
+                requestMeasure(role: .repeatMain, label: "主听位")
+            } label: {
+                Label(player.repeatMeasurement == nil ? "主听位原声再测（可选）" : "重做主听位原声再测",
+                      systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(StudioGlassButtonStyle())
+            .disabled(!canRepeatMain)
         }
         .padding(14)
         .studioGlassCard()
@@ -1715,7 +1755,8 @@ struct PlayerView: View {
                                    verification: player.verification,
                                    predictedDB: player.predictedRelativeDB,
                                    spatial: player.spatial,
-                                   profile: player.targetProfile)
+                                   profile: player.targetProfile,
+                                   repeatability: player.mainSeatRepeatability)
     }
 
     private func formatTime(_ seconds: Double) -> String {
@@ -1730,6 +1771,8 @@ struct PlayerView: View {
         guard let output = player.output, output.isBluetooth else { return }
         if role == .verify {
             guard player.canStartVerification else { return }
+        } else if role == .repeatMain {
+            guard player.canStartRepeatMain else { return }
         }
         pendingMeasure = PendingMeasurement(output: output, role: role, pointLabel: label)
     }
@@ -1738,6 +1781,7 @@ struct PlayerView: View {
         guard let req = pendingMeasure else { return "确认测量" }
         switch req.role {
         case .main: return "确认测量主听位？"
+        case .repeatMain: return "确认主听位原声再测？"
         case .extraPoint: return "确认补测\(req.pointLabel)？"
         case .verify: return "确认带当前 EQ 复测？"
         }
@@ -1748,6 +1792,8 @@ struct PlayerView: View {
         switch req.role {
         case .main:
             return base + "将手机稳固置于主听位耳朵高度；测量成功会替换原有测点。"
+        case .repeatMain:
+            return base + "请保持手机原位、朝向和系统音量不变；本次不叠加 EQ（仍播放原声扫频），仅用于评估主听位原声波动，不算空间补测，也不会修改当前参数或替代带 EQ 复测。"
         case .extraPoint:
             let move = req.pointLabel == "左侧测点" ? "向左移动 15–20 cm" : "回到中心后再向右移动 15–20 cm"
             return base + "请保持原系统音量不变，面向音箱将手机\(move)后开始补测。"
@@ -1762,6 +1808,8 @@ struct PlayerView: View {
         guard let output = player.output, output.isBluetooth, output.id == req.output.id else { return }
         if req.role == .verify {
             guard player.canStartVerification else { return }
+        } else if req.role == .repeatMain {
+            guard player.canStartRepeatMain else { return }
         }
         ambientMeter.stop()
         player.cancelAllBlindSessions(silent: true)
