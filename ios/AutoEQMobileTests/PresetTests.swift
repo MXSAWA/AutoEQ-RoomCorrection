@@ -67,4 +67,336 @@ final class PresetTests: XCTestCase {
         XCTAssertNil(Verification(reference: first, measured: take(values, volume: 0.28, skip: 0)))
         XCTAssertNil(Verification(reference: first, measured: take(values, rate: 44_100, skip: 0)))
     }
+
+    func testCrossPlatformParametricEQSampleAndLocalPreampRecomputation() throws {
+        let sample = """
+        Preamp: -3.8 dB
+        Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41
+        Filter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41
+        """
+        let imported = try ParametricEQImport.parse(text: sample, fileName: "ParametricEQ.txt")
+        XCTAssertEqual(imported.sourceFileName, "ParametricEQ.txt")
+        XCTAssertEqual(imported.displayName, "ParametricEQ")
+        XCTAssertEqual(imported.sourcePreampDB, -3.8, accuracy: 0.001)
+        XCTAssertEqual(imported.gains, [0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(imported.specifiedBands, [false, true, true, false, false, false, false, false, false, false])
+        XCTAssertEqual(imported.specifiedBandCount, 2)
+        XCTAssertEqual(imported.activeBandCount, 2)
+
+        let expectedLocal = EQPlan(gains: imported.gains, sampleRate: 48_000).preampDB
+        XCTAssertEqual(imported.localPreampDB(sampleRate: 48_000), expectedLocal, accuracy: 0.001)
+
+        // 文件中的 Preamp 变化不会叠加到本机重算前级上
+        let deepPreamp = """
+        Preamp: -24.5 dB
+        Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41
+        Filter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41
+        """
+        let importedDeep = try ParametricEQImport.parse(text: deepPreamp)
+        XCTAssertEqual(importedDeep.sourcePreampDB, -24.5, accuracy: 0.001)
+        XCTAssertEqual(importedDeep.localPreampDB(sampleRate: 48_000), expectedLocal, accuracy: 0.001)
+
+        XCTAssertEqual(ParametricEQImport.formatPreampDB(-0.02), "0.0 dB")
+        XCTAssertEqual(ParametricEQImport.formatPreampDB(-3.8), "-3.8 dB")
+        XCTAssertEqual(ParametricEQImport.formatGainDB(2.2), "+2.2 dB")
+        XCTAssertEqual(ParametricEQImport.formatGainDB(-3.4), "-3.4 dB")
+        XCTAssertEqual(ParametricEQImport.formatGainDB(-0.0), "0.0 dB")
+    }
+
+    func testParametricEQAllowsBOMCRLFWhitespaceOptionalPlusAndBoundaries() throws {
+        let text = "\u{FEFF}  \r\n" +
+            "  Preamp:\t-60.0   dB  \r\n" +
+            "\r\n" +
+            "Filter 1: ON PK Fc 16000 Hz Gain -6 dB Q 1.41\r\n" +
+            "  Filter 2:  ON  PK  Fc  63  Hz  Gain  +6.0  dB  Q  1.41 \t\r\n" +
+            "Filter 3: ON PK Fc 31 Hz Gain 0.0 dB Q 1.41\r\n" +
+            "Filter 4: ON PK Fc 125 Hz Gain +2.5 dB Q 1.41\r\n" +
+            "Filter 5: ON PK Fc 250 Hz Gain -1.0 dB Q 1.41\r\n" +
+            "Filter 6: ON PK Fc 500 Hz Gain 0 dB Q 1.41\r\n" +
+            "Filter 7: ON PK Fc 1000 Hz Gain +0.5 dB Q 1.41\r\n" +
+            "Filter 8: ON PK Fc 2000 Hz Gain -0.5 dB Q 1.41\r\n" +
+            "Filter 9: ON PK Fc 4000 Hz Gain 1.5 dB Q 1.41\r\n" +
+            "Filter 10: ON PK Fc 8000 Hz Gain -2.0 dB Q 1.41\r\n\r\n"
+
+        let parsed = try ParametricEQImport.parse(text: text)
+        XCTAssertEqual(parsed.sourcePreampDB, -60.0, accuracy: 0.001)
+        XCTAssertEqual(parsed.gains, [0, 6.0, 2.5, -1.0, 0, 0.5, -0.5, 1.5, -2.0, -6.0])
+        XCTAssertEqual(parsed.specifiedBandCount, 10)
+        XCTAssertEqual(parsed.activeBandCount, 8)
+        XCTAssertTrue(parsed.specifiedBands.allSatisfy { $0 })
+
+        let zeroPreamp = try ParametricEQImport.parse(text: "Preamp: -0.0 dB\nFilter 1: ON PK Fc 125 Hz Gain -2 dB Q 1.41")
+        XCTAssertEqual(zeroPreamp.sourcePreampDB, 0.0)
+        XCTAssertEqual(zeroPreamp.gains[2], -2.0)
+    }
+
+    func testAcousticSummaryParametricEQPayloadRoundTrip() throws {
+        let cases: [([Float], Double)] = [
+            ([0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0], 48_000),
+            ([-2.5, 0, -3.5, 0, 0, 2.0, 0, 0, -1.5, 0], 48_000),
+            ([-1.5, -3.0, -2.5, 0.5, 1.0, -0.5, 1.5, -1.0, 2.0, -2.0], 44_100),
+            ([-3.2, 0, -4.5, 0, -1.8, 0, 0, 0, 0, 0], 48_000),
+            ([0, 1.5, -2.0, 0, 0, 0, 0, 0, 0, 2.5], 32_000)
+        ]
+        for (gains, rate) in cases {
+            let exported = try XCTUnwrap(AcousticSummary.parametricEQPayload(gains: gains, referenceSampleRate: rate))
+            let decoded = try ParametricEQImport.parse(text: exported.text, fileName: "ParametricEQ.txt")
+            XCTAssertEqual(decoded.sourcePreampDB, exported.preampDB, accuracy: 0.05)
+            XCTAssertEqual(decoded.specifiedBandCount, exported.filterCount)
+            XCTAssertEqual(decoded.activeBandCount, exported.filterCount)
+
+            let reexported = try XCTUnwrap(AcousticSummary.parametricEQPayload(gains: decoded.gains, referenceSampleRate: rate))
+            XCTAssertEqual(reexported.text, exported.text)
+            XCTAssertEqual(reexported.preampDB, exported.preampDB, accuracy: 0.001)
+            XCTAssertEqual(reexported.filterCount, exported.filterCount)
+        }
+    }
+
+    func testParametricEQFileLoadEnforces64KiBLimitAndUTF8() async throws {
+        let dir = folder
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let base = "Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nFilter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41\n"
+        let exactLimitURL = dir.appendingPathComponent("exact.txt")
+        let exactPadding = String(repeating: " ", count: ParametricEQImport.maxBytes - base.utf8.count)
+        try Data((base + exactPadding).utf8).write(to: exactLimitURL)
+        let exactParsed = try await ParametricEQImport.loadAsync(from: exactLimitURL)
+        XCTAssertEqual(exactParsed.gains, [0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0])
+
+        let tooLargeURL = dir.appendingPathComponent("oversize.txt")
+        let overPadding = String(repeating: " ", count: ParametricEQImport.maxBytes + 1 - base.utf8.count)
+        try Data((base + overPadding).utf8).write(to: tooLargeURL)
+        do {
+            _ = try await ParametricEQImport.loadAsync(from: tooLargeURL)
+            XCTFail("超过 64 KiB 应拒绝导入")
+        } catch let error as ParametricEQImport.ImportError {
+            XCTAssertEqual(error, .fileTooLarge)
+            XCTAssertTrue(error.localizedDescription.contains("64 KiB"))
+        }
+
+        let badUTF8URL = dir.appendingPathComponent("bad_utf8.txt")
+        try Data([0xFF, 0xFE, 0x41, 0x42]).write(to: badUTF8URL)
+        XCTAssertThrowsError(try ParametricEQImport.load(from: badUTF8URL)) { error in
+            XCTAssertEqual(error as? ParametricEQImport.ImportError, .invalidEncoding)
+            XCTAssertTrue(error.localizedDescription.contains("UTF-8"))
+        }
+
+        let missingURL = dir.appendingPathComponent("does_not_exist.txt")
+        XCTAssertThrowsError(try ParametricEQImport.load(from: missingURL)) { error in
+            XCTAssertEqual(error as? ParametricEQImport.ImportError, .unreadableFile)
+        }
+    }
+
+    func testParametricEQRejectsInvalidStatementsLimitsAndNeverEchoesRawInput() {
+        func assertRejected(_ text: String,
+                            expected: ParametricEQImport.ImportError,
+                            forbiddenRawToken: String? = nil,
+                            file: StaticString = #filePath,
+                            line: UInt = #line) {
+            XCTAssertThrowsError(try ParametricEQImport.parse(text: text), file: file, line: line) { error in
+                XCTAssertEqual(error as? ParametricEQImport.ImportError, expected, file: file, line: line)
+                let description = error.localizedDescription
+                XCTAssertFalse(description.isEmpty, file: file, line: line)
+                if let forbiddenRawToken {
+                    XCTAssertFalse(description.contains(forbiddenRawToken),
+                                   "错误提示不得回显原始文件内容: \(forbiddenRawToken)", file: file, line: line)
+                }
+            }
+        }
+
+        assertRejected("   \n\t\r\n ", expected: .emptyFile)
+        assertRejected(AcousticSummary.exportText(gains: [0, 2.0, -3.0, 0, 0, 0, 0, 0, 0, 0], preampDB: -3.5),
+                       expected: .unsupportedFormat)
+        assertRejected("Preamp: -1.0 dB\rFilter 1: ON PK Fc 63 Hz Gain 1.0 dB Q 1.41", expected: .unsupportedFormat)
+        assertRejected("Preamp: -1.0 dB\0\nFilter 1: ON PK Fc 63 Hz Gain 1.0 dB Q 1.41", expected: .unsupportedFormat)
+
+        for badPreamp in ["Include: secret.txt", "Preamp: +0.0 dB", "Preamp: NaN dB", "Preamp: -inf dB",
+                          "Preamp: -3,8 dB", "Preamp: -1e1 dB", "Preamp: 0.1 dB", "Preamp: -60.1 dB",
+                          "Preamp: -3.8 dB # note"] {
+            assertRejected("\(badPreamp)\nFilter 1: ON PK Fc 63 Hz Gain 1.0 dB Q 1.41",
+                           expected: .invalidPreamp, forbiddenRawToken: "secret.txt")
+        }
+        assertRejected("Preamp: -3.8 dB", expected: .missingFilters)
+
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nInclude: /private/secret.txt",
+                       expected: .unsupportedFormat, forbiddenRawToken: "/private/secret.txt")
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nPreamp: -1.0 dB",
+                       expected: .unsupportedFormat)
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41 ; trailing",
+                       expected: .unsupportedFormat, forbiddenRawToken: "trailing")
+
+        for badNum in ["Filter 0: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41",
+                       "Filter 2: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41",
+                       "Filter 01: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41",
+                       "Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nFilter 3: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41"] {
+            assertRejected("Preamp: -3.8 dB\n\(badNum)", expected: .invalidFilterNumber)
+        }
+        let elevenFilters = (["Preamp: -3.8 dB"] + ParametricEQImport.supportedFrequenciesHz.enumerated().map { idx, hz in
+            "Filter \(idx + 1): ON PK Fc \(hz) Hz Gain -1.0 dB Q 1.41"
+        } + ["Filter 11: ON PK Fc 100 Hz Gain -1.0 dB Q 1.41"]).joined(separator: "\n")
+        assertRejected(elevenFilters, expected: .invalidFilterNumber)
+
+        assertRejected("Preamp: -3.8 dB\nFilter 1: OFF PK Fc 63 Hz Gain 2.2 dB Q 1.41", expected: .unsupportedFilterType)
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON LSC Fc 63 Hz Gain 2.2 dB Q 1.41", expected: .unsupportedFilterType)
+
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc SECRET_HZ Hz Gain 2.2 dB Q 1.41",
+                       expected: .unsupportedFrequency, forbiddenRawToken: "SECRET_HZ")
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 063 Hz Gain 2.2 dB Q 1.41", expected: .unsupportedFrequency)
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nFilter 2: ON PK Fc 63 Hz Gain -1.0 dB Q 1.41",
+                       expected: .duplicateFrequency)
+
+        for badGain in ["NaN", "inf", "-inf", "2,2", "2.", ".5", "1e0", "2.25", "6.1", "-6.1"] {
+            assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain \(badGain) dB Q 1.41", expected: .invalidGain)
+        }
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 2.0", expected: .invalidQ)
+        assertRejected("Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.414", expected: .invalidQ)
+        assertRejected("Preamp: 0.0 dB\nFilter 1: ON PK Fc 63 Hz Gain 0.0 dB Q 1.41\nFilter 2: ON PK Fc 125 Hz Gain -0.0 dB Q 1.41",
+                       expected: .noNonZeroGains)
+    }
+
+    @MainActor
+    func testLegacyPresetDecodingSpeakerNamePersistenceAndOutputMismatch() async throws {
+        let dir = folder
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("SpeakerPresets.json")
+
+        // 旧版无 speakerName 字段的 JSON 必须可正常解码
+        let legacyID = UUID()
+        let legacyJSON = """
+        {"version":1,"presets":[{"id":"\(legacyID.uuidString)","name":"旧客厅","gains":[0,1.5,-2,0,0,0,0,0,0,0],"saved":"2026-01-10T08:00:00Z"}]}
+        """
+        try Data(legacyJSON.utf8).write(to: file)
+
+        let store = PresetStore(directory: dir)
+        XCTAssertNil(store.errorMessage)
+        let legacy = try XCTUnwrap(store.presets.first)
+        XCTAssertEqual(legacy.id, legacyID)
+        XCTAssertEqual(legacy.name, "旧客厅")
+        XCTAssertNil(legacy.speakerName)
+        XCTAssertEqual(legacy.outputMatch(currentOutputName: "Bose SoundLink"), .unrecordedPreset)
+        XCTAssertEqual(legacy.outputMatch(currentOutputName: nil), .noCurrentOutput)
+
+        // 既有初始化签名保持兼容
+        let compatPreset = PresetStore.Preset(id: UUID(), name: "兼容签名", gains: [Float](repeating: 0, count: 10), saved: Date())
+        XCTAssertNil(compatPreset.speakerName)
+
+        // 新预设仅保存清洗后的设备显示名（不保存设备 ID），并可跨重启还原
+        let gains: [Float] = [0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0]
+        XCTAssertTrue(store.save(name: "书房近场", gains: gains, speakerName: "  Bose SoundLink\n "))
+        XCTAssertTrue(store.save(name: "无设备名", gains: gains, speakerName: "   "))
+
+        let reloaded = PresetStore(directory: dir)
+        let study = try XCTUnwrap(reloaded.presets.first { $0.name == "书房近场" })
+        let unnamed = try XCTUnwrap(reloaded.presets.first { $0.name == "无设备名" })
+        XCTAssertEqual(study.speakerName, "Bose SoundLink")
+        XCTAssertNil(unnamed.speakerName)
+
+        XCTAssertEqual(study.outputMatch(currentOutputName: "Bose SoundLink"), .matched)
+        XCTAssertEqual(study.outputMatch(currentOutputName: " bose soundlink "), .matched)
+        XCTAssertEqual(study.outputMatch(currentOutputName: "JBL Charge 5"),
+                       .mismatched(presetSpeaker: "Bose SoundLink", currentOutput: "JBL Charge 5"))
+        XCTAssertEqual(study.outputMatch(currentOutputName: "   "), .noCurrentOutput)
+
+        // 损坏的 speakerName（含控制字符）不得覆盖原文件
+        let corruptDir = folder
+        defer { try? FileManager.default.removeItem(at: corruptDir) }
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        let corruptFile = corruptDir.appendingPathComponent("SpeakerPresets.json")
+        let corruptData = Data("""
+        {"version":1,"presets":[{"id":"\(UUID().uuidString)","name":"坏记录","gains":[0,0,0,0,0,0,0,0,0,0],"saved":"2026-01-10T08:00:00Z","speakerName":"Bad\\nSpeaker"}]}
+        """.utf8)
+        try corruptData.write(to: corruptFile)
+        let corruptStore = PresetStore(directory: corruptDir)
+        XCTAssertNotNil(corruptStore.errorMessage)
+        XCTAssertFalse(corruptStore.save(name: "New", gains: gains, speakerName: "OK"))
+        XCTAssertEqual(try Data(contentsOf: corruptFile), corruptData)
+    }
+
+    @MainActor
+    func testLocalPlayerLoadPresetProtectsMeasurementBlindTestAndRouteChanges() async throws {
+        let dir = folder
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let btA = LocalPlayer.Output(id: "bt-a", name: "Desk BT", isBluetooth: true)
+        let btB = LocalPlayer.Output(id: "bt-b", name: "Living BT", isBluetooth: true)
+        var currentOutput: LocalPlayer.Output? = btA
+        let player = LocalPlayer(outputProvider: { currentOutput })
+
+        let base = TargetProfile.default.targetDB(for: SpeakerProbe.bands).map { $0 - 30.0 }
+        let poor = [Bool](repeating: false, count: 10)
+        var boosted = base
+        boosted[2] += 5.0
+        let mainTake = SpeakerTake(report: SpeakerProbe.makeReport(measured: boosted, poor: poor), systemVolume: 0.3, rate: 48_000)
+        let verifyTake = SpeakerTake(report: SpeakerProbe.makeReport(measured: base, poor: poor), systemVolume: 0.3, rate: 48_000)
+        player.apply(mainTake, outputID: btA.id, role: .main)
+        player.apply(verifyTake, outputID: btA.id, role: .verify)
+        let measuredGains = player.gains
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
+
+        let imported = try ParametricEQImport.parse(text: """
+        Preamp: -20.0 dB
+        Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41
+        Filter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41
+        """, fileName: "ParametricEQ.txt")
+        let tempPreset = imported.makeTemporaryPreset()
+
+        // 1. 盲听进行中禁止载入且不打断盲听、不丢失测量
+        player.startBlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertFalse(player.loadPreset(tempPreset, expectedOutputID: btA.id))
+        XCTAssertNotNil(player.blindTest)
+        XCTAssertEqual(player.gains, measuredGains)
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
+        player.cancelBlindTest(silent: true)
+
+        // 2. 六轮音色偏好测试进行中同样禁止载入
+        player.startTonePreferenceTest(firstIsBoostOrders: [true, false, true, false, true, false])
+        XCTAssertFalse(player.loadPreset(tempPreset, expectedOutputID: btA.id))
+        XCTAssertNotNil(player.toneTest)
+        XCTAssertEqual(player.gains, measuredGains)
+        player.cancelTonePreferenceTest(silent: true)
+
+        // 3. 无效预设不得覆盖已有测量与增益
+        let badPreset = PresetStore.Preset(id: UUID(), name: "Bad", gains: [Float](repeating: 9.0, count: 10), saved: Date())
+        XCTAssertFalse(player.loadPreset(badPreset, expectedOutputID: btA.id))
+        XCTAssertEqual(player.gains, measuredGains)
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
+
+        // 4. 预期输出与当前输出不符时禁止载入，已有测量与设置无损保留
+        XCTAssertFalse(player.loadPreset(tempPreset, expectedOutputID: btB.id))
+        XCTAssertEqual(player.gains, measuredGains)
+        XCTAssertNotNil(player.measurement)
+        XCTAssertNotNil(player.verification)
+
+        // 5. 合法确认载入：替换十段增益、清除旧测量/复测、按本机 EQPlan 重算前级（不叠加文件前级）、不自动播放
+        XCTAssertTrue(player.loadPreset(tempPreset, expectedOutputID: btA.id))
+        XCTAssertEqual(player.gains, imported.gains)
+        XCTAssertNil(player.measurement)
+        XCTAssertNil(player.verification)
+        XCTAssertEqual(player.auditionMode, .full)
+        XCTAssertEqual(player.preampDB, imported.localPreampDB(sampleRate: player.activeSampleRate), accuracy: 0.001)
+        XCTAssertFalse(player.isPlaying)
+
+        // 6. 载入后仍可保存到本机预设库并记录当前设备显示名
+        let store = PresetStore(directory: dir)
+        XCTAssertTrue(store.save(name: "跨端导入方案", gains: player.gains, speakerName: player.output?.name))
+        let saved = try XCTUnwrap(PresetStore(directory: dir).presets.first)
+        XCTAssertEqual(saved.gains, imported.gains)
+        XCTAssertEqual(saved.speakerName, btA.name)
+
+        // 7. 未连接输出或路由变化（手动参数场景）拒绝载入且不覆盖手动设置
+        let manualPlayer = LocalPlayer(outputProvider: { currentOutput })
+        manualPlayer.setBand(4, -2.5)
+        currentOutput = nil
+        XCTAssertFalse(manualPlayer.loadPreset(tempPreset))
+        XCTAssertEqual(manualPlayer.gains[4], -2.5, accuracy: 0.001)
+
+        currentOutput = btB
+        XCTAssertFalse(manualPlayer.loadPreset(tempPreset, expectedOutputID: btA.id))
+        XCTAssertEqual(manualPlayer.gains[4], -2.5, accuracy: 0.001)
+    }
 }

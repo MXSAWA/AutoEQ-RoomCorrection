@@ -224,10 +224,26 @@ final class LocalPlayer: ObservableObject {
                          proposal.currentRMS, proposal.predictedRMS)
     }
 
-    func loadPreset(_ preset: PresetStore.Preset) {
+    @discardableResult
+    func loadPreset(_ preset: PresetStore.Preset, expectedOutputID: String? = nil) -> Bool {
+        guard !isBlindSessionActive else {
+            message = "盲听测试进行中，暂不可载入预设。"
+            return false
+        }
+        guard preset.gains.count == frequencies.count,
+              preset.gains.allSatisfy({ $0.isFinite && (-6...6).contains($0) }) else {
+            message = "预设参数无效，未修改当前设置。"
+            return false
+        }
         refreshOutput()
-        guard let output else { message = "请先选择输出设备。"; return }
-        cancelAllBlindSessions(silent: true)
+        guard let output else {
+            message = "请先选择输出设备。"
+            return false
+        }
+        if let expectedOutputID, output.id != expectedOutputID {
+            message = "输出设备已变化，未载入预设。请核对当前输出后再试。"
+            return false
+        }
         measuredOutput = output.id
         takes = []
         spatial = nil
@@ -238,6 +254,7 @@ final class LocalPlayer: ObservableObject {
         auditionMode = .full
         applyEQ()
         message = "已载入预设「\(preset.name)」"
+        return true
     }
 
     func restoreSuggestion() {

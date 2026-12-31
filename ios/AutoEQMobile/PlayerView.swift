@@ -152,7 +152,7 @@ struct PlayerView: View {
                 .tag(Tab.report)
         }
         .tint(StudioTheme.accent)
-        .sheet(isPresented: $presets) { PresetView(player: player) }
+        .sheet(isPresented: $presets) { PresetView(player: player, isMeasurementBusy: calibration.busy) }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case .success(let url) = result { player.load(url) }
         }
@@ -286,10 +286,17 @@ struct PlayerView: View {
                     Button {
                         presets = true
                     } label: {
-                        Image(systemName: "bookmark.fill")
+                        HStack(spacing: 4) {
+                            Image(systemName: "bookmark.fill")
+                                .font(.caption.weight(.semibold))
+                            Text("预设")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
                     }
                     .disabled(isNavigationLocked)
-                    .accessibilityLabel("预设库")
+                    .accessibilityLabel("预设库，保存、切换或导入参数")
 
                     if let onOpenCompanion {
                         Button {
@@ -1014,6 +1021,11 @@ struct PlayerView: View {
                 }
             }
 
+            Button { presets = true } label: {
+                Label("预设库 / 导入 ParametricEQ.txt", systemImage: "bookmark.fill")
+            }
+            .buttonStyle(StudioGlassButtonStyle())
+
             AdaptiveActionRow(spacing: 8) {
                 Button { confirmReset = true } label: {
                     Label("重置全部", systemImage: "arrow.counterclockwise")
@@ -1430,7 +1442,8 @@ struct PlayerView: View {
                 gains: player.gains,
                 referenceSampleRate: exportReferenceRate,
                 canExport: !isNavigationLocked,
-                onOpenTune: { navigate(to: .tune) }
+                onOpenTune: { navigate(to: .tune) },
+                onOpenPresets: { presets = true }
             )
 
             if let report = player.report {
@@ -2516,6 +2529,7 @@ struct ExternalEQCard: View {
     let referenceSampleRate: Double?
     let canExport: Bool
     let onOpenTune: (() -> Void)?
+    let onOpenPresets: (() -> Void)?
 
     @State private var exportSnapshot: ParametricEQExportSnapshot?
     @State private var showingExporter = false
@@ -2525,11 +2539,13 @@ struct ExternalEQCard: View {
     init(gains: [Float],
          referenceSampleRate: Double? = nil,
          canExport: Bool = true,
-         onOpenTune: (() -> Void)? = nil) {
+         onOpenTune: (() -> Void)? = nil,
+         onOpenPresets: (() -> Void)? = nil) {
         self.gains = gains
         self.referenceSampleRate = referenceSampleRate
         self.canExport = canExport
         self.onOpenTune = onOpenTune
+        self.onOpenPresets = onOpenPresets
     }
 
     private var payload: AcousticSummary.ParametricEQPayload? {
@@ -2564,7 +2580,7 @@ struct ExternalEQCard: View {
                     let gainHint = current.normalizedPreampDB == 0
                         ? "复位为 \(current.preampDisplayText)"
                         : "设为 \(current.preampDisplayText)（保留负号）"
-                    Text("10 段纯英文参数（\(current.filterCount) 段，Q 1.41）。通用接收器可保存文件；Audiomaxxer 请复制粘贴，并将全局 Gain \(gainHint)。")
+                    Text("纯英文参量 EQ（本次 \(current.filterCount) / 10 段非零，Q 1.41）。通用接收器可保存文件；Audiomaxxer 请复制粘贴，并将全局 Gain \(gainHint)。")
                         .font(.caption)
                         .foregroundStyle(StudioTheme.muted)
                         .fixedSize(horizontal: false, vertical: true)
@@ -2617,14 +2633,28 @@ struct ExternalEQCard: View {
                     .foregroundStyle(StudioTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let onOpenTune {
-                    Button {
-                        onOpenTune()
-                    } label: {
-                        Label("前往「方案」手动调音", systemImage: "slider.horizontal.3")
+                if onOpenTune != nil || onOpenPresets != nil {
+                    AdaptiveActionRow(spacing: 8) {
+                        if let onOpenTune {
+                            Button {
+                                onOpenTune()
+                            } label: {
+                                Label("前往「方案」手动调音", systemImage: "slider.horizontal.3")
+                            }
+                            .buttonStyle(StudioGlassButtonStyle(active: true))
+                            .disabled(!canExport)
+                        }
+
+                        if let onOpenPresets {
+                            Button {
+                                onOpenPresets()
+                            } label: {
+                                Label("预设库 / 导入", systemImage: "bookmark.fill")
+                            }
+                            .buttonStyle(StudioGlassButtonStyle())
+                            .disabled(!canExport)
+                        }
                     }
-                    .buttonStyle(StudioGlassButtonStyle(active: true))
-                    .disabled(!canExport)
                 }
             }
 

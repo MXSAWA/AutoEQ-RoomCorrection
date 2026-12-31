@@ -1,13 +1,291 @@
 import Foundation
 import Combine
 
+/// AutoEQ 纯英文 ParametricEQ.txt 严格子集解码与预览模型（可独立测试）。
+struct ParametricEQImport: Equatable, Sendable {
+    static let maxBytes = 64 * 1024
+    static let supportedFrequenciesHz: [Int] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+
+    private static let preampRange: ClosedRange<Double> = -60.0...0.0
+    private static let gainRange: ClosedRange<Double> = -6.0...6.0
+    private static let frequencyIndexByToken: [String: Int] = Dictionary(
+        uniqueKeysWithValues: supportedFrequenciesHz.enumerated().map { (String($0.element), $0.offset) }
+    )
+
+    enum ImportError: LocalizedError, Equatable, Sendable {
+        case unreadableFile
+        case fileTooLarge
+        case invalidEncoding
+        case unsupportedFormat
+        case emptyFile
+        case invalidPreamp
+        case missingFilters
+        case invalidFilterNumber
+        case unsupportedFilterType
+        case unsupportedFrequency
+        case duplicateFrequency
+        case invalidGain
+        case invalidQ
+        case noNonZeroGains
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadableFile: return "无法读取所选文件，请确认文件可用。"
+            case .fileTooLarge: return "文件超过 64 KiB 上限，无法导入。"
+            case .invalidEncoding: return "文件不是有效的 UTF-8 文本，无法解析。"
+            case .unsupportedFormat: return "仅支持 AutoEQ 导出的纯英文 ParametricEQ.txt，不支持其他内容。"
+            case .emptyFile: return "文件内容为空，未找到有效参数。"
+            case .invalidPreamp: return "首行前级格式有误或超限（需为 Preamp: -60 到 0 dB）。"
+            case .missingFilters: return "缺少滤波器行，至少需要 1 段非零参数。"
+            case .invalidFilterNumber: return "滤波器编号须从 1 连续递增，且不超过 10 段。"
+            case .unsupportedFilterType: return "仅支持 ON PK 类型的滤波器。"
+            case .unsupportedFrequency: return "包含不支持的频率，仅支持 31–16000 Hz 标准十段。"
+            case .duplicateFrequency: return "存在重复频段，每个标准频率最多设置一次。"
+            case .invalidGain: return "增益须为 -6.0 到 +6.0 dB 内、最多一位小数的有效数值。"
+            case .invalidQ: return "滤波器 Q 值必须为 1.41。"
+            case .noNonZeroGains: return "文件中没有有效的非零增益，无法导入。"
+            }
+        }
+    }
+
+    let sourceFileName: String?
+    let sourcePreampDB: Float
+    let gains: [Float]
+    let specifiedBands: [Bool]
+    let specifiedBandCount: Int
+    let activeBandCount: Int
+
+    var displayName: String {
+        guard let sourceFileName else { return "导入参数" }
+        let stem = sourceFileName.lowercased().hasSuffix(".txt")
+            ? String(sourceFileName.dropLast(4))
+            : sourceFileName
+        let cleaned = String.UnicodeScalarView(stem.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        let trimmed = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "导入参数" }
+        return trimmed.count > 32 ? String(trimmed.prefix(32)) : trimmed
+    }
+
+    func localPreampDB(sampleRate: Double) -> Float {
+        let value = EQPlan(gains: gains, sampleRate: sampleRate).preampDB
+        return value == 0 ? 0 : value
+    }
+
+    func makeTemporaryPreset(saved: Date = Date()) -> PresetStore.Preset {
+        PresetStore.Preset(id: UUID(), name: displayName, gains: gains, saved: saved, speakerName: nil)
+    }
+
+    static func formatPreampDB(_ value: Float) -> String {
+        let safe: Float = value.isFinite ? min(0, value) : 0
+        let normalized: Float = abs(safe) < 0.05 ? 0 : safe
+        return String(format: "%.1f dB", locale: Locale(identifier: "en_US_POSIX"), normalized)
+    }
+
+    static func formatGainDB(_ value: Float) -> String {
+        let safe: Float = value.isFinite ? value : 0
+        let normalized: Float = abs(safe) < 0.05 ? 0 : safe
+        return normalized == 0
+            ? "0.0 dB"
+            : String(format: "%+.1f dB", locale: Locale(identifier: "en_US_POSIX"), normalized)
+    }
+
+    /// 离开主线程执行有界读取与严格解码，避免 iCloud 文件阻塞 UI。
+    static func loadAsync(from url: URL) async throws -> ParametricEQImport {
+        try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            return try load(from: url)
+        }.value
+    }
+
+    static func load(from url: URL) throws -> ParametricEQImport {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let data: Data
+        do {
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        } catch {
+            throw ImportError.unreadableFile
+        }
+        return try parse(data: data, fileName: url.lastPathComponent)
+    }
+
+    static func parse(data: Data, fileName: String? = nil) throws -> ParametricEQImport {
+        guard data.count <= maxBytes else { throw ImportError.fileTooLarge }
+        guard let text = String(data: data, encoding: .utf8) else { throw ImportError.invalidEncoding }
+        return try parse(text: text, fileName: fileName)
+    }
+
+    static func parse(text: String, fileName: String? = nil) throws -> ParametricEQImport {
+        guard text.utf8.count <= maxBytes else { throw ImportError.fileTooLarge }
+        guard let lines = splitNonEmptyLines(text) else { throw ImportError.unsupportedFormat }
+        guard let firstLine = lines.first else { throw ImportError.emptyFile }
+
+        let preampTokens = splitTokens(firstLine)
+        guard preampTokens.count == 3, preampTokens[0] == "Preamp:", preampTokens[2] == "dB",
+              let preampValue = parseDecimal(preampTokens[1], allowPlus: false, maxFractionDigits: nil),
+              preampRange.contains(preampValue) else {
+            throw ImportError.invalidPreamp
+        }
+
+        let filterLines = lines.dropFirst()
+        guard !filterLines.isEmpty else { throw ImportError.missingFilters }
+
+        var gains = [Float](repeating: 0, count: supportedFrequenciesHz.count)
+        var specifiedBands = [Bool](repeating: false, count: supportedFrequenciesHz.count)
+        var seenIndices = Set<Int>()
+
+        for (offset, rawLine) in filterLines.enumerated() {
+            let expected = offset + 1
+            let tokens = splitTokens(rawLine)
+            guard tokens.first == "Filter" else { throw ImportError.unsupportedFormat }
+            guard expected <= supportedFrequenciesHz.count else { throw ImportError.invalidFilterNumber }
+            guard tokens.count == 12 else { throw ImportError.unsupportedFormat }
+            guard tokens[1] == "\(expected):" else { throw ImportError.invalidFilterNumber }
+            guard tokens[2] == "ON", tokens[3] == "PK" else { throw ImportError.unsupportedFilterType }
+            guard tokens[4] == "Fc", tokens[6] == "Hz", tokens[7] == "Gain", tokens[9] == "dB" else {
+                throw ImportError.unsupportedFormat
+            }
+            guard let bandIndex = frequencyIndexByToken[tokens[5]] else { throw ImportError.unsupportedFrequency }
+            guard seenIndices.insert(bandIndex).inserted else { throw ImportError.duplicateFrequency }
+            guard let gainValue = parseDecimal(tokens[8], allowPlus: true, maxFractionDigits: 1),
+                  gainRange.contains(gainValue) else {
+                throw ImportError.invalidGain
+            }
+            guard tokens[10] == "Q", tokens[11] == "1.41" else { throw ImportError.invalidQ }
+
+            let rounded = Float((gainValue * 10).rounded() / 10)
+            gains[bandIndex] = rounded == 0 ? 0 : rounded
+            specifiedBands[bandIndex] = true
+        }
+
+        let activeCount = gains.filter { abs($0) >= 0.05 }.count
+        guard activeCount > 0 else { throw ImportError.noNonZeroGains }
+
+        return ParametricEQImport(
+            sourceFileName: fileName,
+            sourcePreampDB: Float(preampValue == 0 ? 0 : preampValue),
+            gains: gains,
+            specifiedBands: specifiedBands,
+            specifiedBandCount: filterLines.count,
+            activeBandCount: activeCount
+        )
+    }
+
+    private static func splitTokens(_ line: String) -> [String] {
+        line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+    }
+
+    private static func splitNonEmptyLines(_ raw: String) -> [String]? {
+        let scalars = Array(raw.unicodeScalars)
+        var lines: [String] = []
+        var current: [Unicode.Scalar] = []
+        var i = scalars.first == "\u{FEFF}" ? 1 : 0
+        while i < scalars.count {
+            let s = scalars[i]
+            if s == "\r" {
+                guard i + 1 < scalars.count, scalars[i + 1] == "\n" else { return nil }
+                if let trimmed = trimASCIISpaces(current) { lines.append(trimmed) }
+                current.removeAll(keepingCapacity: true)
+                i += 2
+                continue
+            }
+            if s == "\n" {
+                if let trimmed = trimASCIISpaces(current) { lines.append(trimmed) }
+                current.removeAll(keepingCapacity: true)
+                i += 1
+                continue
+            }
+            guard s == "\t" || (s.value >= 0x20 && s.value <= 0x7E) else { return nil }
+            current.append(s)
+            i += 1
+        }
+        if let trimmed = trimASCIISpaces(current) { lines.append(trimmed) }
+        return lines
+    }
+
+    private static func trimASCIISpaces(_ scalars: [Unicode.Scalar]) -> String? {
+        var start = 0
+        var end = scalars.count
+        while start < end, scalars[start] == " " || scalars[start] == "\t" { start += 1 }
+        while end > start, scalars[end - 1] == " " || scalars[end - 1] == "\t" { end -= 1 }
+        guard start < end else { return nil }
+        var view = String.UnicodeScalarView()
+        view.reserveCapacity(end - start)
+        view.append(contentsOf: scalars[start..<end])
+        return String(view)
+    }
+
+    private static func parseDecimal(_ token: String, allowPlus: Bool, maxFractionDigits: Int?) -> Double? {
+        let scalars = Array(token.unicodeScalars)
+        guard !scalars.isEmpty else { return nil }
+        var i = 0
+        if scalars[0] == "-" {
+            i = 1
+        } else if scalars[0] == "+" {
+            guard allowPlus else { return nil }
+            i = 1
+        }
+        var intDigits = 0
+        while i < scalars.count, scalars[i].value >= 48 && scalars[i].value <= 57 {
+            intDigits += 1
+            i += 1
+        }
+        guard intDigits > 0 else { return nil }
+        if i < scalars.count {
+            guard scalars[i] == "." else { return nil }
+            i += 1
+            var fracDigits = 0
+            while i < scalars.count, scalars[i].value >= 48 && scalars[i].value <= 57 {
+                fracDigits += 1
+                i += 1
+            }
+            guard fracDigits > 0, i == scalars.count else { return nil }
+            if let maxFractionDigits, fracDigits > maxFractionDigits { return nil }
+        }
+        guard let value = Double(token), value.isFinite else { return nil }
+        return value == 0 ? 0 : value
+    }
+}
+
 @MainActor
 final class PresetStore: ObservableObject {
-    struct Preset: Codable, Identifiable, Equatable {
+    struct Preset: Codable, Identifiable, Equatable, Sendable {
+        enum OutputMatch: Equatable, Sendable {
+            case matched
+            case mismatched(presetSpeaker: String, currentOutput: String)
+            case unrecordedPreset
+            case noCurrentOutput
+        }
+
+        static let maxSpeakerNameLength = 64
+
         let id: UUID
         let name: String
         let gains: [Float]
         let saved: Date
+        let speakerName: String?
+
+        init(id: UUID, name: String, gains: [Float], saved: Date, speakerName: String? = nil) {
+            self.id = id
+            self.name = name
+            self.gains = gains
+            self.saved = saved
+            self.speakerName = speakerName
+        }
+
+        func outputMatch(currentOutputName: String?) -> OutputMatch {
+            guard let current = PresetStore.normalizedSpeakerDisplayName(currentOutputName) else {
+                return .noCurrentOutput
+            }
+            guard let recorded = PresetStore.normalizedSpeakerDisplayName(speakerName) else {
+                return .unrecordedPreset
+            }
+            return recorded.caseInsensitiveCompare(current) == .orderedSame
+                ? .matched
+                : .mismatched(presetSpeaker: recorded, currentOutput: current)
+        }
     }
 
     private struct Envelope: Codable {
@@ -28,6 +306,16 @@ final class PresetStore: ObservableObject {
     private let directoryURL: URL
     private var loadFailed = false
 
+    nonisolated static func normalizedSpeakerDisplayName(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = String.UnicodeScalarView(raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) })
+        let trimmed = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.count > Preset.maxSpeakerNameLength else { return trimmed }
+        let truncated = String(trimmed.prefix(Preset.maxSpeakerNameLength)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return truncated.isEmpty ? nil : truncated
+    }
+
     init(directory: URL? = nil) {
         let base = directory ?? FileManager.default
             .urls(for: .applicationSupportDirectory, in: .userDomainMask)
@@ -39,7 +327,7 @@ final class PresetStore: ObservableObject {
     }
 
     @discardableResult
-    func save(name: String, gains: [Float]) -> Bool {
+    func save(name: String, gains: [Float], speakerName: String? = nil) -> Bool {
         guard !loadFailed else {
             errorMessage = "暂时无法读写预设，已保留原文件。"
             return false
@@ -66,7 +354,8 @@ final class PresetStore: ObservableObject {
             errorMessage = "最多只能保存 24 个预设，请先删除旧预设。"
             return false
         }
-        let entry = Preset(id: UUID(), name: trimmed, gains: gains, saved: Date())
+        let entry = Preset(id: UUID(), name: trimmed, gains: gains, saved: Date(),
+                           speakerName: Self.normalizedSpeakerDisplayName(speakerName))
         return commit([entry] + presets)
     }
 
@@ -85,8 +374,7 @@ final class PresetStore: ObservableObject {
 
     private func commit(_ list: [Preset]) -> Bool {
         do {
-            let fm = FileManager.default
-            try fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(Envelope(version: Self.version, presets: list))
@@ -109,8 +397,7 @@ final class PresetStore: ObservableObject {
     }
 
     private func load() {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: fileURL.path) else { return }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
         do {
             let file = try FileHandle(forReadingFrom: fileURL)
             defer { try? file.close() }
@@ -143,6 +430,13 @@ final class PresetStore: ObservableObject {
                   p.gains.allSatisfy({ $0.isFinite && gainRange.contains($0) }),
                   ids.insert(p.id).inserted,
                   names.insert(n.lowercased()).inserted else { return false }
+            if let speaker = p.speakerName {
+                guard speaker == speaker.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !speaker.isEmpty, speaker.count <= Preset.maxSpeakerNameLength,
+                      !speaker.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+                    return false
+                }
+            }
         }
         return true
     }
