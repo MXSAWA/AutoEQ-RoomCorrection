@@ -13,6 +13,7 @@ struct MeasurementCard: View {
     var profile: TargetProfile = .default
     var currentGains: [Float]? = nil
     var residualProposal: Verification.ResidualProposal? = nil
+    var repeatability: SpeakerTake.Repeatability? = nil
     var onApplyRefinement: (() -> Void)? = nil
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -40,7 +41,11 @@ struct MeasurementCard: View {
         predictedDB ?? EQPlan(gains: effectiveGains, sampleRate: 48_000).predictedRelativeDB(from: report)
     }
     private var diagnosis: AcousticSummary {
-        AcousticSummary(report: report, verification: verification, predictedDB: effectivePredicted, spatial: spatial)
+        AcousticSummary(report: report,
+                        verification: verification,
+                        predictedDB: effectivePredicted,
+                        spatial: spatial,
+                        repeatability: repeatability)
     }
     private var exportString: String {
         AcousticSummary.exportText(gains: effectiveGains,
@@ -50,7 +55,8 @@ struct MeasurementCard: View {
                                    verification: verification,
                                    predictedDB: effectivePredicted,
                                    spatial: spatial,
-                                   profile: profile)
+                                   profile: profile,
+                                   repeatability: repeatability)
     }
     private var snapshotJSON: String? {
         AcousticSummary.exportSnapshotJSON(report: report,
@@ -111,6 +117,8 @@ struct MeasurementCard: View {
 
             if let verification {
                 verificationBanner(verification)
+            } else if let repSummary = diagnosis.repeatabilitySummary {
+                repeatabilityOnlyBanner(repSummary)
             }
 
             bandMetricsGrid
@@ -240,6 +248,52 @@ struct MeasurementCard: View {
                 .foregroundStyle(StudioTheme.sky)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if let rep = verification.repeatability {
+                Divider().overlay(StudioTheme.divider)
+                if rep.hasSufficientBands,
+                   let repeatRMS = rep.repeatRMS,
+                   let improvementRMS = rep.improvementRMS {
+                    Text("同位原声对照 · 三者共同可信 \(rep.included.count)/\(SpeakerProbe.bands.count) 段")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(StudioTheme.sky)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if dynamicTypeSize.isAccessibilitySize {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(String(format: "原声波动 RMS：%.2f dB", repeatRMS))
+                            Text(String(format: "同交集改善幅度：%+.2f dB", improvementRMS))
+                        }
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 12) {
+                                Text(String(format: "原声波动 RMS：%.2f dB", repeatRMS))
+                                Text(String(format: "同交集改善幅度：%+.2f dB", improvementRMS))
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(format: "原声波动 RMS：%.2f dB", repeatRMS))
+                                Text(String(format: "同交集改善幅度：%+.2f dB", improvementRMS))
+                            }
+                        }
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text("同位原声对照 · 三者共同可信 \(rep.included.count)/\(SpeakerProbe.bands.count) 段（不足 6 段，证据不足）")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(StudioTheme.amber)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let repeatNote = guidance.repeatNote {
+                    Text(repeatNote)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             Text(guidance.scopeNote)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
@@ -284,7 +338,7 @@ struct MeasurementCard: View {
                         .strokeBorder(StudioTheme.divider, lineWidth: 0.8)
                         .allowsHitTesting(false)
                 )
-        case .divergent, .worsened:
+        case .divergent, .worsened, .withinRepeatNoise, .insufficientEvidence:
             label
                 .foregroundStyle(StudioTheme.amber)
                 .background(StudioTheme.amber.opacity(0.14), in: shape)
@@ -294,6 +348,83 @@ struct MeasurementCard: View {
                         .allowsHitTesting(false)
                 )
         }
+    }
+
+    private func repeatabilityOnlyBanner(_ repSummary: AcousticSummary.RepeatabilitySummary) -> some View {
+        let titleText = "主听位原声重复波动"
+        func statusBadge(allowWrap: Bool) -> some View {
+            let shape = RoundedRectangle(cornerRadius: allowWrap ? 10 : 999, style: .continuous)
+            return Text("待带 EQ 复测")
+                .font(.caption2.bold())
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: !allowWrap, vertical: true)
+                .foregroundStyle(StudioTheme.muted)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3)
+                .background(StudioTheme.field, in: shape)
+                .overlay(
+                    shape
+                        .strokeBorder(StudioTheme.divider, lineWidth: 0.8)
+                        .allowsHitTesting(false)
+                )
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(titleText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(StudioTheme.sky)
+                        .fixedSize(horizontal: false, vertical: true)
+                    statusBadge(allowWrap: true)
+                }
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(titleText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(StudioTheme.sky)
+                            .lineLimit(1)
+                        Spacer(minLength: 6)
+                        statusBadge(allowWrap: false)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(titleText)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(StudioTheme.sky)
+                            .fixedSize(horizontal: false, vertical: true)
+                        statusBadge(allowWrap: true)
+                    }
+                }
+            }
+
+            Text(String(format: "同位原声波动 RMS：%.2f dB", repSummary.repeatRMSDB))
+                .font(.title3.bold().monospacedDigit())
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("两次原声共同可信：\(repSummary.commonBandCount)/\(repSummary.totalBandCount) 段")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(StudioTheme.sky)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text(repSummary.scopeNote)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("下一步：\(repSummary.nextStep)")
+                .font(.caption)
+                .foregroundStyle(StudioTheme.amber)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(StudioTheme.sky.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(StudioTheme.sky.opacity(0.28), lineWidth: 0.8)
+                .allowsHitTesting(false)
+        )
     }
 
     private var bandMetricsCaption: String {

@@ -11,6 +11,7 @@ final class LocalPlayer: ObservableObject {
 
     enum MeasurementRole: Equatable, Sendable {
         case main
+        case repeatMain
         case extraPoint
         case verify
     }
@@ -37,6 +38,7 @@ final class LocalPlayer: ObservableObject {
     @Published private(set) var takes: [SpeakerTake] = []
     @Published private(set) var spatial: SpeakerProbe.SpatialReport?
     @Published private(set) var targetProfile: TargetProfile = .default
+    @Published private(set) var repeatMeasurement: SpeakerTake?
     @Published private(set) var verification: Verification?
     @Published private(set) var blindTest: BlindTest?
     @Published private(set) var lastBlindResult: BlindTest?
@@ -55,6 +57,19 @@ final class LocalPlayer: ObservableObject {
     }
     var canStartVerification: Bool {
         output?.isBluetooth == true && measurement != nil && auditionMode == .full && !isBlindSessionActive
+    }
+    var canStartRepeatMain: Bool {
+        guard let output, output.isBluetooth,
+              let main = measurement,
+              measuredOutput == output.id,
+              !isBlindSessionActive else {
+            return false
+        }
+        return main.hasValidTenBandData
+    }
+    var mainSeatRepeatability: SpeakerTake.Repeatability? {
+        guard let main = measurement, let repeatMeasurement else { return nil }
+        return SpeakerTake.Repeatability(reference: main, repeated: repeatMeasurement)
     }
 
     var predictedRelativeDB: [Double]? {
@@ -138,17 +153,24 @@ final class LocalPlayer: ObservableObject {
     }
 
     func apply(_ result: SpeakerTake, outputID: String, role: MeasurementRole) {
+        if role == .repeatMain, isBlindSessionActive {
+            message = "盲听测试进行中，暂不可执行主听位原声再测。"
+            return
+        }
         refreshOutput()
         guard output?.id == outputID, output?.isBluetooth == true else {
             message = "输出设备已变更，未应用测量结果。"
             return
         }
-        cancelAllBlindSessions(silent: true)
+        if role != .repeatMain {
+            cancelAllBlindSessions(silent: true)
+        }
         switch role {
         case .main:
             let nextTakes = [result]
             takes = nextTakes
             spatial = SpeakerProbe.combine(takes: nextTakes, profile: targetProfile)
+            repeatMeasurement = nil
             verification = nil
             lastBlindResult = nil
             lastToneResult = nil
@@ -157,6 +179,45 @@ final class LocalPlayer: ObservableObject {
             auditionMode = .full
             applyEQ()
             message = "主听音位测量完成，已生成十段建议（\(targetProfile.summaryLabel)）。"
+
+        case .repeatMain:
+            guard let main = takes.first, measuredOutput == outputID else {
+                message = "请先完成同一输出设备的主听音位测量，再执行原声再测。"
+                return
+            }
+            guard main.hasValidTenBandData, result.hasValidTenBandData else {
+                message = "主听位原声再测数据不完整或含无效数值，已保留原有记录与当前方案。"
+                return
+            }
+            guard main.rate == result.rate, abs(main.systemVolume - result.systemVolume) < 0.01 else {
+                message = "原声再测采样率或系统音量与主听位不一致，已保留原有记录与当前方案。"
+                return
+            }
+            guard let rep = SpeakerTake.Repeatability(reference: main, repeated: result) else {
+                message = "原声再测与主听位共同可信频段不足 6 段，已保留原有记录与当前方案。"
+                return
+            }
+            repeatMeasurement = result
+            if let existing = verification,
+               let refreshed = Verification(reference: existing.reference,
+                                            measured: existing.measured,
+                                            targetDB: existing.targetDB,
+                                            repeated: result) {
+                verification = refreshed
+                let guidance = AcousticSummary.verificationGuidance(for: refreshed,
+                                                                    pointCount: spatial?.pointCount ?? 1)
+                if let comp = refreshed.repeatability, comp.hasSufficientBands {
+                    message = String(format: "已完成主听位原声再测（原声波动 RMS %.2f dB），已刷新复测提示：%@。",
+                                     rep.rmsDB, guidance.badgeText)
+                } else {
+                    let tripleCount = refreshed.repeatability?.included.count ?? 0
+                    message = String(format: "已完成主听位原声再测（原声波动 RMS %.2f dB），但与带 EQ 复测三者共同可信仅 %d/10 段，对比证据不足。",
+                                     rep.rmsDB, tripleCount)
+                }
+            } else {
+                message = String(format: "已完成主听位原声再测（共同可信 %d/10 段，同位波动 RMS %.2f dB），未修改当前参数与空间测点。",
+                                 rep.included.count, rep.rmsDB)
+            }
 
         case .extraPoint:
             guard let main = takes.first, measuredOutput == outputID, takes.count < 3 else {
@@ -186,7 +247,10 @@ final class LocalPlayer: ObservableObject {
                 message = "初测结果已失效，请重新测量。"
                 return
             }
-            verification = Verification(reference: main, measured: result, targetDB: activeReport.targetDB)
+            verification = Verification(reference: main,
+                                        measured: result,
+                                        targetDB: activeReport.targetDB,
+                                        repeated: repeatMeasurement)
             message = verification == nil
                 ? "主听位初测与复测共同可信频段不足，请放回主听位并保持同一音量与朝向后重试。"
                 : (takes.count > 1
@@ -248,6 +312,7 @@ final class LocalPlayer: ObservableObject {
         measuredOutput = output.id
         takes = []
         spatial = nil
+        repeatMeasurement = nil
         verification = nil
         lastBlindResult = nil
         lastToneResult = nil
@@ -347,6 +412,7 @@ final class LocalPlayer: ObservableObject {
         if isPlaying || isPaused { stop() }
         takes = []
         spatial = nil
+        repeatMeasurement = nil
         verification = nil
         lastBlindResult = nil
         lastToneResult = nil
