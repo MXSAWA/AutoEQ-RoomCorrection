@@ -1492,3 +1492,383 @@ final class SnapshotExportAndVerificationGuidanceTests: XCTestCase {
         print("AUTOEQ_FIXTURE_PEQ=\(peqBase64)")
     }
 }
+
+final class MainSeatRepeatabilityTests: XCTestCase {
+    private let allTrusted = [Bool](repeating: false, count: 10)
+
+    private func makeTake(offsets: [Double],
+                          poor: [Bool]? = nil,
+                          volume: Float = 0.35,
+                          rate: Int = 48_000,
+                          profile: TargetProfile = .default) -> SpeakerTake {
+        let target = profile.targetDB(for: SpeakerProbe.bands)
+        let measured = SpeakerProbe.bands.indices.map { target[$0] + offsets[$0] - 30.0 }
+        let report = SpeakerProbe.makeReport(
+            measured: measured,
+            poor: poor ?? allTrusted,
+            profile: profile,
+            sampleRate: Double(rate)
+        )
+        return SpeakerTake(report: report, systemVolume: volume, rate: rate)
+    }
+
+    func testRepeatabilityIdenticalSlightBoundaryImprovedAndWorsenedSemantics() throws {
+        // 基准主听位：6 个非中频段各偏离目标 +2.0 dB（beforeRMS = sqrt(0.6) * 2.0）
+        let main = makeTake(offsets: [0, 2.0, 2.0, 2.0, 0, 0, 0, 2.0, 2.0, 2.0])
+
+        // 1) 仅有两次原声（相同样本）：可见同位波动 0.00 dB，但无带 EQ 复测时不能给改善结论
+        let twoTakeSame = try XCTUnwrap(SpeakerTake.Repeatability(reference: main, repeated: main))
+        XCTAssertEqual(twoTakeSame.included, Array(0..<10))
+        XCTAssertEqual(twoTakeSame.rmsDB, 0.0, accuracy: 1e-12)
+        let summaryOnlyRaw = AcousticSummary(report: main.report, verification: nil, repeatability: twoTakeSame)
+        XCTAssertNil(summaryOnlyRaw.verificationGuidance, "没有带 EQ 复测时不得输出改善结论")
+        let repSummary = try XCTUnwrap(summaryOnlyRaw.repeatabilitySummary)
+        XCTAssertEqual(repSummary.commonBandCount, 10)
+        XCTAssertEqual(repSummary.repeatRMSDB, 0.0, accuracy: 1e-12)
+        XCTAssertTrue(repSummary.nextStep.contains("尚未执行带 EQ 复测"))
+        let rawExport = AcousticSummary.exportText(
+            gains: main.report.gains, preampDB: -1.0, speakerName: "Test BT",
+            report: main.report, verification: nil, repeatability: twoTakeSame
+        )
+        XCTAssertTrue(rawExport.contains("主听位原声重复波动：RMS 0.00 dB"))
+        XCTAssertTrue(rawExport.contains("尚未执行带 EQ 复测"))
+        XCTAssertFalse(rawExport.contains("偏差降低"))
+        XCTAssertFalse(rawExport.contains("改善超出"))
+
+        // 2) 相同原声 + 明显改善复测：改善严格超出 0.00 dB 原声波动
+        let clearAfter = makeTake(offsets: [0, 0.4, 0.4, 0.4, 0, 0, 0, 0.4, 0.4, 0.4])
+        let legacyVer = try XCTUnwrap(Verification(reference: main, measured: clearAfter))
+        let sameRepeatVer = try XCTUnwrap(Verification(reference: main, measured: clearAfter, repeated: main))
+        XCTAssertNil(legacyVer.repeatability)
+        // 原有 Verification 指标与残差建议必须保持不变
+        XCTAssertEqual(sameRepeatVer.included, legacyVer.included)
+        XCTAssertEqual(sameRepeatVer.beforeDB, legacyVer.beforeDB, accuracy: 1e-12)
+        XCTAssertEqual(sameRepeatVer.afterDB, legacyVer.afterDB, accuracy: 1e-12)
+        XCTAssertEqual(sameRepeatVer.beforeRMS, legacyVer.beforeRMS, accuracy: 1e-12)
+        XCTAssertEqual(sameRepeatVer.afterRMS, legacyVer.afterRMS, accuracy: 1e-12)
+        XCTAssertEqual(sameRepeatVer.residualRefinement(currentGains: main.report.gains, sampleRate: 48_000),
+                       legacyVer.residualRefinement(currentGains: main.report.gains, sampleRate: 48_000))
+        let sameComp = try XCTUnwrap(sameRepeatVer.repeatability)
+        XCTAssertTrue(sameComp.hasSufficientBands)
+        XCTAssertEqual(try XCTUnwrap(sameComp.repeatRMS), 0.0, accuracy: 1e-12)
+        XCTAssertTrue(sameComp.exceedsRepeatRMS)
+        let sameGuidance = AcousticSummary.verificationGuidance(for: sameRepeatVer)
+        XCTAssertEqual(sameGuidance.status, .improved)
+        XCTAssertEqual(sameGuidance.badgeText, "改善超出原声波动")
+
+        // 3) 略变（改善存在但小于重复原声波动）：不得同时肯定改善
+        let modestAfter = makeTake(offsets: [0, 1.4, 1.4, 1.4, 0, 0, 0, 1.4, 1.4, 1.4])
+        let legacyModest = try XCTUnwrap(Verification(reference: main, measured: modestAfter))
+        XCTAssertEqual(AcousticSummary.verificationGuidance(for: legacyModest).status, .improved,
+                       "无重复时该样例原本满足改善门槛")
+        let noisyRepeat = makeTake(offsets: [0, 2.7, 2.7, 2.7, 0, 0, 0, 2.7, 2.7, 2.7])
+        let withinNoiseVer = try XCTUnwrap(Verification(reference: main, measured: modestAfter, repeated: noisyRepeat))
+        let withinComp = try XCTUnwrap(withinNoiseVer.repeatability)
+        XCTAssertTrue(withinComp.hasSufficientBands)
+        XCTAssertLessThan(try XCTUnwrap(withinComp.improvementRMS), try XCTUnwrap(withinComp.repeatRMS))
+        XCTAssertFalse(withinComp.exceedsRepeatRMS)
+        let withinGuidance = AcousticSummary.verificationGuidance(for: withinNoiseVer)
+        XCTAssertEqual(withinGuidance.status, .withinRepeatNoise)
+        XCTAssertEqual(withinGuidance.badgeText, "变化在原声波动内")
+        XCTAssertFalse(withinGuidance.badgeText.contains("降低"))
+        XCTAssertFalse(withinGuidance.nextStep.contains("误差已降"))
+        let withinExport = AcousticSummary.exportText(
+            gains: main.report.gains, preampDB: -1.0, speakerName: "Test BT",
+            report: main.report, verification: withinNoiseVer,
+            repeatability: SpeakerTake.Repeatability(reference: main, repeated: noisyRepeat)
+        )
+        XCTAssertTrue(withinExport.contains("变化在原声波动内"))
+        XCTAssertFalse(withinExport.contains("改善超出原声波动"))
+
+        // 4) 相等边界：同交集改善幅度 == 重复原声 RMS（含浮点误差容忍），不得判定超出波动
+        let boundaryRepeat = makeTake(offsets: [0, 2.6, 2.6, 2.6, 0, 0, 0, 2.6, 2.6, 2.6])
+        let boundaryVer = try XCTUnwrap(Verification(reference: main, measured: modestAfter, repeated: boundaryRepeat))
+        let boundaryComp = try XCTUnwrap(boundaryVer.repeatability)
+        XCTAssertEqual(try XCTUnwrap(boundaryComp.improvementRMS),
+                       try XCTUnwrap(boundaryComp.repeatRMS),
+                       accuracy: 1e-12)
+        XCTAssertFalse(boundaryComp.exceedsRepeatRMS, "相等边界必须视为未超出原声波动")
+        let boundaryGuidance = AcousticSummary.verificationGuidance(for: boundaryVer)
+        XCTAssertEqual(boundaryGuidance.status, .withinRepeatNoise)
+        XCTAssertEqual(boundaryGuidance.badgeText, "变化在原声波动内")
+
+        // 5) 明显改善（改善大幅超过轻微原声波动）：且不出现过度声称
+        let slightRepeat = makeTake(offsets: [0, 2.2, 2.2, 2.2, 0, 0, 0, 2.2, 2.2, 2.2])
+        let clearVer = try XCTUnwrap(Verification(reference: main, measured: clearAfter, repeated: slightRepeat))
+        let clearComp = try XCTUnwrap(clearVer.repeatability)
+        XCTAssertTrue(clearComp.exceedsRepeatRMS)
+        let clearGuidance = AcousticSummary.verificationGuidance(for: clearVer)
+        XCTAssertEqual(clearGuidance.status, .improved)
+        XCTAssertEqual(clearGuidance.badgeText, "改善超出原声波动")
+        let combinedGuidanceText = [clearGuidance.badgeText, clearGuidance.scopeNote,
+                                    clearGuidance.nextStep, clearGuidance.repeatNote ?? ""].joined(separator: " ")
+        for banned in ["统计显著", "耳听必好", "更好听", "测得绝对声压"] {
+            XCTAssertFalse(combinedGuidanceText.contains(banned), "不得包含过度声称：\(banned)")
+        }
+
+        // 6) 恶化 + 有效重复原声：保持恶化判断，不误判改善
+        let worsenedAfter = makeTake(offsets: [0, 3.4, 3.4, 3.4, 0, 0, 0, 3.4, 3.4, 3.4])
+        let worsenedVer = try XCTUnwrap(Verification(reference: main, measured: worsenedAfter, repeated: slightRepeat))
+        let worsenedComp = try XCTUnwrap(worsenedVer.repeatability)
+        XCTAssertLessThan(try XCTUnwrap(worsenedComp.improvementRMS), 0)
+        XCTAssertFalse(worsenedComp.exceedsRepeatRMS)
+        let worsenedGuidance = AcousticSummary.verificationGuidance(for: worsenedVer)
+        XCTAssertEqual(worsenedGuidance.status, .worsened)
+        XCTAssertTrue(worsenedGuidance.badgeText.contains("增大"))
+        XCTAssertNotNil(worsenedGuidance.repeatNote)
+    }
+
+    func testRepeatabilityDifferingMasksAndBadDataHandling() throws {
+        // 1) 三者不同掩码且共同可信为 7 段（索引 1...7）：
+        //    8 kHz（索引 8）在 main/verify 上有巨大改善，但在 repeat 中不可信，不应混入三者同交集对比
+        let poorMain = [true, false, false, false, false, false, false, false, false, false]
+        let poorVerify = [false, false, false, false, false, false, false, false, false, true]
+        let poorRepeat = [false, false, false, false, false, false, false, false, true, false]
+        let main = makeTake(offsets: [0, 1.5, 1.5, 1.5, 0, 0, 0, 1.5, 8.0, 0], poor: poorMain)
+        let verify = makeTake(offsets: [0, 1.2, 1.2, 1.2, 0, 0, 0, 1.2, 0.2, 0], poor: poorVerify)
+        let repeatTake = makeTake(offsets: [0, 2.0, 2.0, 2.0, 0, 0, 0, 2.0, 1.0, 0], poor: poorRepeat)
+
+        let ver = try XCTUnwrap(Verification(reference: main, measured: verify, repeated: repeatTake))
+        XCTAssertEqual(ver.included, Array(1...8), "原有 Verification.included 保持初测与复测 8 段交集不变")
+        let comp = try XCTUnwrap(ver.repeatability)
+        XCTAssertEqual(comp.included, Array(1...7), "重复对比必须严格在三者 7 段共同可信交集上计算")
+        XCTAssertTrue(comp.hasSufficientBands)
+        // 在 [1...7] 上改善仅约 sqrt(4/7)*0.3 ≈ 0.227 dB，小于重复波动 sqrt(4/7)*0.5 ≈ 0.378 dB
+        let expectedRepRMS = sqrt(4.0 * 0.25 / 7.0)
+        let expectedImpRMS = sqrt(4.0 * 2.25 / 7.0) - sqrt(4.0 * 1.44 / 7.0)
+        XCTAssertEqual(try XCTUnwrap(comp.repeatRMS), expectedRepRMS, accuracy: 1e-9)
+        XCTAssertEqual(try XCTUnwrap(comp.improvementRMS), expectedImpRMS, accuracy: 1e-9)
+        XCTAssertFalse(comp.exceedsRepeatRMS)
+        let guidance = AcousticSummary.verificationGuidance(for: ver)
+        XCTAssertEqual(guidance.status, .withinRepeatNoise)
+        XCTAssertEqual(guidance.repeatCommonBandCount, 7)
+
+        // 2) 三者共同可信 < 6（5 段）：保留原 Verification，但明确「证据不足」且不肯定改善
+        let poorM2 = [true, false, false, false, false, false, false, false, false, true] // 1..8 (8)
+        let poorV2 = [true, true, false, false, false, false, false, false, true, true]   // 2..7 (6)
+        let poorR2 = [true, false, false, false, false, false, false, true, true, true]   // 1..6 (6)
+        let m2 = makeTake(offsets: [0, 2.0, 2.0, 2.0, 0, 0, 0, 2.0, 2.0, 0], poor: poorM2)
+        let v2 = makeTake(offsets: [0, 0.4, 0.4, 0.4, 0, 0, 0, 0.4, 0.4, 0], poor: poorV2)
+        let r2 = makeTake(offsets: [0, 2.0, 2.0, 2.0, 0, 0, 0, 2.0, 2.0, 0], poor: poorR2)
+        XCTAssertNotNil(SpeakerTake.Repeatability(reference: m2, repeated: r2))
+        let verFew = try XCTUnwrap(Verification(reference: m2, measured: v2, repeated: r2))
+        XCTAssertEqual(verFew.included, [2, 3, 4, 5, 6, 7])
+        let fewComp = try XCTUnwrap(verFew.repeatability)
+        XCTAssertEqual(fewComp.included, [2, 3, 4, 5, 6])
+        XCTAssertFalse(fewComp.hasSufficientBands)
+        XCTAssertNil(fewComp.repeatRMS)
+        XCTAssertNil(fewComp.improvementRMS)
+        XCTAssertFalse(fewComp.exceedsRepeatRMS)
+        let fewGuidance = AcousticSummary.verificationGuidance(for: verFew)
+        XCTAssertEqual(fewGuidance.status, .insufficientEvidence)
+        XCTAssertEqual(fewGuidance.badgeText, "证据不足")
+        XCTAssertEqual(fewGuidance.repeatCommonBandCount, 5)
+        XCTAssertTrue(fewGuidance.nextStep.contains("证据不足"))
+        XCTAssertFalse(fewGuidance.badgeText.contains("降低"))
+
+        // 3) 坏数据：短数组、非有限值、采样率/音量不一致均不得崩溃且必须被安全拒绝
+        let shortReport = SpeakerProbe.Report(relativeDB: [0, 1, 2], targetDB: [0, 1, 2],
+                                              trusted: [true, true, true], gains: [0, 0, 0])
+        let shortTake = SpeakerTake(report: shortReport, systemVolume: 0.35, rate: 48_000)
+        var nanRel = main.report.relativeDB
+        nanRel[2] = .nan
+        let nanTake = SpeakerTake(
+            report: SpeakerProbe.Report(relativeDB: nanRel, targetDB: main.report.targetDB,
+                                        trusted: main.report.trusted, gains: main.report.gains),
+            systemVolume: 0.35, rate: 48_000
+        )
+        var infGains = main.report.gains
+        infGains[3] = .infinity
+        let infGainTake = SpeakerTake(
+            report: SpeakerProbe.Report(relativeDB: main.report.relativeDB, targetDB: main.report.targetDB,
+                                        trusted: main.report.trusted, gains: infGains),
+            systemVolume: 0.35, rate: 48_000
+        )
+        let nanVolTake = SpeakerTake(report: main.report, systemVolume: .nan, rate: 48_000)
+        let wrongRateTake = makeTake(offsets: [0, 2, 2, 2, 0, 0, 0, 2, 2, 2], rate: 44_100)
+        let wrongVolTake = makeTake(offsets: [0, 2, 2, 2, 0, 0, 0, 2, 2, 2], volume: 0.365)
+
+        for bad in [shortTake, nanTake, infGainTake, nanVolTake, wrongRateTake, wrongVolTake] {
+            XCTAssertNil(SpeakerTake.Repeatability(reference: main, repeated: bad))
+            let verWithBadRep = try XCTUnwrap(Verification(reference: main, measured: verify, repeated: bad))
+            let badComp = try XCTUnwrap(verWithBadRep.repeatability)
+            XCTAssertFalse(badComp.hasSufficientBands)
+            XCTAssertFalse(badComp.exceedsRepeatRMS)
+            XCTAssertEqual(AcousticSummary.verificationGuidance(for: verWithBadRep).status, .insufficientEvidence)
+        }
+        XCTAssertNil(Verification(reference: shortTake, measured: verify))
+        XCTAssertNil(Verification(reference: main, measured: shortTake))
+        XCTAssertNil(Verification(reference: nanVolTake, measured: verify))
+    }
+
+    @MainActor
+    func testLocalPlayerRepeatMainLifecycleMultiPointPresetDeviceBlindResetAndOrder() throws {
+        let btA = LocalPlayer.Output(id: "bt-a", name: "Speaker A", isBluetooth: true)
+        let btB = LocalPlayer.Output(id: "bt-b", name: "Speaker B", isBluetooth: true)
+        let wired = LocalPlayer.Output(id: "speaker", name: "Speaker", isBluetooth: false)
+        var currentOutput: LocalPlayer.Output? = btA
+        let player = LocalPlayer(outputProvider: { currentOutput })
+
+        let main = makeTake(offsets: [0, 2.0, 4.0, -3.0, 0, 0, 0, 2.0, 2.0, 2.0])
+        let repeatSmall = makeTake(offsets: [0, 2.15, 4.15, -2.85, 0, 0, 0, 2.15, 2.15, 2.15])
+        let repeatNoisy = makeTake(offsets: [0, 4.5, 6.5, -0.5, 0, 0, 0, 4.5, 4.5, 4.5])
+        let left = makeTake(offsets: [0, 1.0, 2.0, 1.5, 0, 0, 0, 0.5, 1.0, 1.0])
+        let right = makeTake(offsets: [0, 1.2, 2.4, 1.8, 0, 0, 0, 0.6, 1.1, 1.1])
+        let verifiedGood = makeTake(offsets: [0, 0.5, 0.8, -0.6, 0, 0, 0, 0.5, 0.5, 0.5])
+
+        // 1) 无主听位时不可执行原声再测
+        XCTAssertFalse(player.canStartRepeatMain)
+        player.apply(repeatSmall, outputID: btA.id, role: .repeatMain)
+        XCTAssertNil(player.repeatMeasurement)
+
+        // 2) 完成主听位后，在非完整模式与手动微调状态下执行原声再测：不改 takes/gains/mode/target
+        player.apply(main, outputID: btA.id, role: .main)
+        XCTAssertTrue(player.canStartRepeatMain)
+        player.setAuditionMode(.bassOnly)
+        player.setBand(2, -1.5)
+        let savedGains = player.gains
+        let savedSpatial = player.spatial
+        player.apply(repeatSmall, outputID: btA.id, role: .repeatMain)
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+        XCTAssertEqual(player.takes, [main], "原声再测不得计入 takes")
+        XCTAssertEqual(player.spatial, savedSpatial, "原声再测不得改变空间拟合")
+        XCTAssertEqual(player.gains, savedGains, "原声再测不得修改当前增益")
+        XCTAssertEqual(player.auditionMode, .bassOnly, "原声再测不得修改监听模式")
+        XCTAssertNotNil(player.mainSeatRepeatability)
+
+        // 3) 拒绝无效原声再测并保留先前有效重复与当前方案
+        let wrongRate = makeTake(offsets: [0, 2, 4, -3, 0, 0, 0, 2, 2, 2], rate: 44_100)
+        let wrongVol = makeTake(offsets: [0, 2, 4, -3, 0, 0, 0, 2, 2, 2], volume: 0.40)
+        let shortBad = SpeakerTake(
+            report: SpeakerProbe.Report(relativeDB: [0, 1], targetDB: [0, 1], trusted: [true, true], gains: [0, 0]),
+            systemVolume: 0.35, rate: 48_000
+        )
+        var nanVals = main.report.relativeDB
+        nanVals[1] = .nan
+        let nanBad = SpeakerTake(
+            report: SpeakerProbe.Report(relativeDB: nanVals, targetDB: main.report.targetDB,
+                                        trusted: main.report.trusted, gains: main.report.gains),
+            systemVolume: 0.35, rate: 48_000
+        )
+        let tooFewTrusted = makeTake(
+            offsets: [0, 2, 4, -3, 0, 0, 0, 2, 2, 2],
+            poor: [true, true, true, true, false, false, false, false, false, true] // 仅 5 段可信
+        )
+        for bad in [wrongRate, wrongVol, shortBad, nanBad, tooFewTrusted] {
+            player.apply(bad, outputID: btA.id, role: .repeatMain)
+            XCTAssertEqual(player.repeatMeasurement, repeatSmall, "无效样本必须保留先前有效重复")
+            XCTAssertEqual(player.gains, savedGains)
+            XCTAssertEqual(player.takes, [main])
+        }
+        // 错误 outputID 也必须拒绝并保留
+        player.apply(repeatNoisy, outputID: btB.id, role: .repeatMain)
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+
+        // 4) 双点与三点追加仍保留同次原声重复，复测仅对比第一主听位而非三点区域平均
+        player.apply(left, outputID: btA.id, role: .extraPoint)
+        XCTAssertEqual(player.takes.count, 2)
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+        player.apply(right, outputID: btA.id, role: .extraPoint)
+        XCTAssertEqual(player.takes.count, 3)
+        XCTAssertEqual(player.spatial?.pointCount, 3)
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+
+        player.apply(verifiedGood, outputID: btA.id, role: .verify)
+        let mpVer = try XCTUnwrap(player.verification)
+        XCTAssertEqual(mpVer.reference, main, "三点方案复测仍以第一主听位为基准")
+        XCTAssertEqual(mpVer.repeatability?.repeated, repeatSmall)
+        let mpGuidance = AcousticSummary.verificationGuidance(for: mpVer, pointCount: player.spatial?.pointCount ?? 1)
+        XCTAssertEqual(mpGuidance.status, .improved)
+        XCTAssertTrue(mpGuidance.scopeNote.contains("不推及 3 点全区"))
+
+        // 5) 手动调音作废带 EQ 复测，但保留原声重复
+        player.setBand(3, -1.2)
+        XCTAssertNil(player.verification)
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+
+        // 6) 先验证后补测原声重复：不删验证，而是刷新对应提示（波动内 -> 明显改善 -> 证据不足）
+        player.apply(main, outputID: btA.id, role: .main)
+        XCTAssertNil(player.repeatMeasurement, "主位被覆盖时应清除原声重复")
+        player.apply(verifiedGood, outputID: btA.id, role: .verify)
+        let preRepeatVer = try XCTUnwrap(player.verification)
+        XCTAssertNil(preRepeatVer.repeatability)
+        XCTAssertEqual(AcousticSummary.verificationGuidance(for: preRepeatVer).status, .improved)
+
+        player.apply(repeatNoisy, outputID: btA.id, role: .repeatMain)
+        let afterNoisyVer = try XCTUnwrap(player.verification, "补测原声重复不得删除既有有效验证")
+        XCTAssertEqual(afterNoisyVer.repeatability?.repeated, repeatNoisy)
+        XCTAssertEqual(AcousticSummary.verificationGuidance(for: afterNoisyVer).status, .withinRepeatNoise)
+
+        player.apply(repeatSmall, outputID: btA.id, role: .repeatMain)
+        let afterSmallVer = try XCTUnwrap(player.verification)
+        XCTAssertEqual(afterSmallVer.repeatability?.repeated, repeatSmall)
+        XCTAssertEqual(AcousticSummary.verificationGuidance(for: afterSmallVer).status, .improved)
+
+        // 6b) 既有验证后补测原声重复（两者各 >= 6，但三者交集仅 5 段 < 6）：不删验证，刷新为「证据不足」
+        let mMask = [true, false, false, false, false, false, false, false, false, true]  // 1..8 (8)
+        let vMask = [true, true, false, false, false, false, false, false, true, true]    // 2..7 (6)
+        let rMask = [true, false, false, false, false, false, false, true, true, true]    // 1..6 (6) -> triple 2..6 (5)
+        let mainMasked = makeTake(offsets: [0, 2.0, 4.0, -3.0, 0, 0, 0, 2.0, 2.0, 0], poor: mMask)
+        let verMasked = makeTake(offsets: [0, 0.5, 0.8, -0.6, 0, 0, 0, 0.5, 0.5, 0], poor: vMask)
+        let repMasked = makeTake(offsets: [0, 2.1, 4.1, -2.9, 0, 0, 0, 2.1, 2.1, 0], poor: rMask)
+        player.apply(mainMasked, outputID: btA.id, role: .main)
+        player.apply(verMasked, outputID: btA.id, role: .verify)
+        XCTAssertEqual(AcousticSummary.verificationGuidance(for: try XCTUnwrap(player.verification)).status, .improved)
+        player.apply(repMasked, outputID: btA.id, role: .repeatMain)
+        XCTAssertEqual(player.repeatMeasurement, repMasked)
+        let afterFewTriple = try XCTUnwrap(player.verification)
+        XCTAssertEqual(afterFewTriple.repeatability?.included, [2, 3, 4, 5, 6])
+        XCTAssertEqual(AcousticSummary.verificationGuidance(for: afterFewTriple).status, .insufficientEvidence)
+
+        // 恢复为全可信样例继续检查后续生命周期
+        player.apply(main, outputID: btA.id, role: .main)
+        player.apply(repeatSmall, outputID: btA.id, role: .repeatMain)
+
+        // 7) 盲听与个人偏好测试期间不得执行原声再测，且不得中断盲听会话
+        player.startBlindTest(compareMode: .full, roundOrders: [true, false, true])
+        XCTAssertFalse(player.canStartRepeatMain)
+        player.apply(repeatNoisy, outputID: btA.id, role: .repeatMain)
+        XCTAssertNotNil(player.blindTest, "盲听期间拒绝原声再测不得误取消盲听")
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+        player.cancelBlindTest()
+
+        player.startTonePreferenceTest(firstIsBoostOrders: [true, false, true, false, true, false])
+        XCTAssertFalse(player.canStartRepeatMain)
+        player.apply(repeatNoisy, outputID: btA.id, role: .repeatMain)
+        XCTAssertNotNil(player.toneTest)
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+        player.cancelTonePreferenceTest()
+
+        // 8) 预设：无效预设保留原声重复，有效预设清除原声重复
+        let badPreset = PresetStore.Preset(id: UUID(), name: "Bad", gains: [0, 1], saved: Date())
+        XCTAssertFalse(player.loadPreset(badPreset, expectedOutputID: btA.id))
+        XCTAssertEqual(player.repeatMeasurement, repeatSmall)
+        let goodPreset = PresetStore.Preset(id: UUID(), name: "Flat", gains: Array(repeating: -1.0, count: 10), saved: Date())
+        XCTAssertTrue(player.loadPreset(goodPreset, expectedOutputID: btA.id))
+        XCTAssertNil(player.repeatMeasurement, "载入预设时应清除原声重复")
+
+        // 9) 换设备与非蓝牙输出：清除原声重复并拒绝应用
+        player.apply(main, outputID: btA.id, role: .main)
+        player.apply(repeatSmall, outputID: btA.id, role: .repeatMain)
+        XCTAssertNotNil(player.repeatMeasurement)
+        currentOutput = btB
+        player.refreshOutput()
+        XCTAssertNil(player.repeatMeasurement, "切换输出设备时应清除原声重复")
+        XCTAssertTrue(player.takes.isEmpty)
+
+        currentOutput = wired
+        player.refreshOutput()
+        XCTAssertFalse(player.canStartRepeatMain)
+        player.apply(repeatSmall, outputID: wired.id, role: .repeatMain)
+        XCTAssertNil(player.repeatMeasurement)
+
+        // 10) reset 清除原声重复
+        currentOutput = btB
+        player.refreshOutput()
+        player.apply(main, outputID: btB.id, role: .main)
+        player.apply(repeatSmall, outputID: btB.id, role: .repeatMain)
+        XCTAssertNotNil(player.repeatMeasurement)
+        player.reset()
+        XCTAssertNil(player.repeatMeasurement, "reset 时应清除原声重复")
+    }
+}
