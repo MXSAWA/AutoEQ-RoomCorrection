@@ -186,11 +186,12 @@ final class LocalPlayer: ObservableObject {
                 message = "初测结果已失效，请重新测量。"
                 return
             }
-            let reference = SpeakerTake(report: activeReport, systemVolume: main.systemVolume, rate: main.rate)
-            verification = Verification(reference: reference, measured: result, targetDB: activeReport.targetDB)
+            verification = Verification(reference: main, measured: result, targetDB: activeReport.targetDB)
             message = verification == nil
-                ? "两次测量可比较的稳定频段不足，请保持位置与音量一致后重试。"
-                : "已完成带 EQ 复测，保留当前均衡参数。"
+                ? "主听位初测与复测共同可信频段不足，请放回主听位并保持同一音量与朝向后重试。"
+                : (takes.count > 1
+                    ? "已完成主听位带 EQ 复测（仅对比原主听位，不推及其余测点），保留当前均衡参数。"
+                    : "已完成主听位带 EQ 复测，保留当前均衡参数。")
         }
     }
 

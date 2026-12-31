@@ -1,11 +1,11 @@
-# AutoEQ for iPhone · 0.2.0 开发预览
+# AutoEQ for iPhone · 0.2.0 (Build 12) 开发预览
 
 本目录是 SwiftUI 工程。普通版面向 iOS 17 及以上（iOS 26+ 使用 Liquid Glass 材质），以**蓝牙音箱声学工作台**为主入口，电脑联测收纳在右上角二维码按钮中。
 
 - **蓝牙音箱工作台（底部四步：测量 / 方案 / 试听 / 应用）**：底噪自检、1–3 点扫频测量、目标曲线、十段参量均衡、应用内试听与盲听、带 EQ 复测。
 - **连接电脑测量（右上角二维码）**：iPhone 作为测量麦克风和遥控，电脑播放扫频、计算并应用系统 EQ。
 
-> 状态：尚未签名分发，**未做 iPhone 真机验收**。扫码、真实设备路由、房间声学效果和 iOS 27 系统音频接收均需真机验证。只想用 iPhone 给电脑音箱测量时，可使用 [Windows 1.20.0](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/tag/v1.20.0) 自带的 Safari 测量页，无需安装原生 App。
+> 状态：双工程统一为 `0.2.0`（`Build 12`），尚未签名分发，**未签名构建与模拟器检查不等于真机测过**（真机验收尚未执行）。扫码、真实设备路由、房间声学效果和 iOS 27 系统音频接收均需真机验证。只想用 iPhone 给电脑音箱测量时，可使用 [Windows 1.20.0](https://github.com/MXSAWA/AutoEQ-RoomCorrection/releases/tag/v1.20.0) 自带的 Safari 测量页，无需安装原生 App。
 
 ## 两条使用路径
 
@@ -16,7 +16,13 @@
 | 应用内 | 测量、调音、试听、复测 | 同左 |
 | 其他 App 音乐 | 在「应用」导出 `ParametricEQ.txt`，由 iOS 27 外部 EQ 接收 App 使用 | 同样可导出；另可在「应用」点 **「使用 AutoEQ 播放其他 App 的音乐」** 打开接收面板 |
 
-普通版不显示接收入口，只提供「应用内播放 + 导出 EQ 文件」。媒体输出版的构建、权限与排障见 [MediaOutput/README.md](MediaOutput/README.md)，Apple 文档见 [MediaDeviceExtension](https://developer.apple.com/documentation/mediadevice/mediadeviceextension)。
+普通版不显示接收入口，**不能自动接管其他 App 的音频输出，也不含 Media Device Extension 权限**，只提供「应用内播放 + 导出 EQ 文件」。媒体输出版的构建、权限与排障见 [MediaOutput/README.md](MediaOutput/README.md)，Apple 文档见 [MediaDeviceExtension](https://developer.apple.com/documentation/mediadevice/mediadeviceextension)。
+
+### 电脑与手机文件互通（仅适用于同一台音箱与摆位）
+
+- **电脑 → 手机（`ParametricEQ.txt`）**：电脑端可从手机方案转换并保存 `ParametricEQ.txt`；手机端在预设库导入后先预览再确认载入，载入时会自动重新计算前级余量（Preamp）并替换当前调音与复测记录。
+- **手机 → 电脑（`AutoEQ-Mobile.json`）**：在「应用」页声学报告点 **「保存电脑对比快照」** 保存匿名 `AutoEQ-Mobile.json`（保留文本分享选项）；电脑端从对比入口读取该 `.json` 对照查看。
+- **数据边界**：快照仅记录匿名十段相对频响（多点时 `relativeDB`/`trusted` 为区域平均；存在复测时附带 `verifiedDB`/`verifiedTrusted`；当 `pointCount > 1` 且存在复测时额外携带原始主听位十段 `mainDB`/`mainTrusted`，其余情况省略），不含原始录音、设备标识、声道延时、声像或左右独立声道信息，也不是可恢复的工程文件；跨端文件互通与对比适合同一台音箱和相近摆位。
 
 ### 路径 A：导出 EQ 给外部接收 App（两个版本均可）
 
@@ -39,10 +45,10 @@
 
 ## 构建
 
-- 普通版：在 Mac 用 Xcode 26+ 打开 `AutoEQMobile.xcodeproj`，选择共享方案 `AutoEQMobile`。免费自测在 Signing & Capabilities 选自己的 Personal Team 并设置可用 Bundle Identifier，详见 [Apple 开发者账户说明](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)。
-- 媒体输出版：见 [MediaOutput/README.md](MediaOutput/README.md)（XcodeGen 生成 `AutoEQOutput`，已定义 `AUTOEQ_MEDIA_OUTPUT`，最低 iOS 27；两版 Bundle ID 相同，同一台 iPhone 只能装其中一个）。
+- 普通版（`0.2.0` / Build 12）：在 Mac 用 Xcode 26+ 打开 `AutoEQMobile.xcodeproj`，选择共享方案 `AutoEQMobile`。免费自测在 Signing & Capabilities 选自己的 Personal Team 并设置可用 Bundle Identifier，详见 [Apple 开发者账户说明](https://developer.apple.com/cn/help/account/basics/about-your-developer-account/)。
+- 媒体输出版（`0.2.0` / Build 12）：见 [MediaOutput/README.md](MediaOutput/README.md)（XcodeGen 生成 `AutoEQOutput`，已定义 `AUTOEQ_MEDIA_OUTPUT`，最低 iOS 27；两版 Bundle ID 相同，同一台 iPhone 只能装其中一个）。
 - TestFlight 需要 Apple Developer Program 有效会员与匹配的 App Store Connect 记录，参见 [构建要求](https://developer.apple.com/support/upcoming-requirements/requirement-20260428a/) 与 [添加内部测试员](https://developer.apple.com/help/app-store-connect/test-a-beta-version/add-internal-testers/)。
-- GitHub Actions 仅生成未签名 IPA 和模拟器截图，无法直接安装。截图中的报告页使用 Debug 模拟器的模拟数据，不代表真实测量。请勿提交私钥、证书、描述文件或账号凭据。
+- GitHub Actions 仅生成未签名 IPA 和模拟器截图，无法直接安装，**未签名构建通过不等于真机测过**。截图中的报告页使用 Debug 模拟器的模拟数据，不代表真实测量。请勿提交私钥、证书、描述文件或账号凭据。
 - 模拟器只能检查界面与离线信号处理，不能确认真实收音、外放或系统音频接收。
 
 ## 自动化测试
@@ -65,7 +71,7 @@
 2. **测量**：可先「检查当前环境底噪」。把手机固定在日常听音位置、耳朵高度，保持底部麦克风无遮挡。测量播放 22 Hz–20 kHz 对数正弦扫频（约 4 秒），用中频匹配滤波对齐起点，沿扫频轨迹做 1/4 倍频程带内功率积分并扣除基线底噪，输出十个评估频段（31 Hz–16 kHz）。信噪比不足的频段标为不可信并保持 0 dB。可选补测左、右侧（各平移约 15–20 cm），多点按功率域平均；若某频段点间跨度超过 5 dB，会进入空间保护并禁止该频段正向提升。
 3. **方案**：以 500 Hz–2 kHz 均值为 0 dB 基准，可切换稳态斜率、150 Hz 低架与校正强度，即时重算十段增益。增益限制在 −5 至 +3 dB，31 Hz 与 16 kHz 不提升。拟合时考虑相邻滤波器叠加，并用全目标误差保护：拟合结果不优于逐段基准时退回基准。
 4. **试听**：内置参考信号或导入本地音频，可在 A 原声 / 仅低频 / B 完整之间切换且前级余量一致；提供三轮原声 vs 校正盲听与六轮音色偏好学习（均为参考性的个人听感检验）。
-5. **应用**：带 EQ 复测（保持位置、朝向和音量）、共同稳定频段对比与保守的残差微调；复制或分享十段 EQ 与 Equalizer APO 参量格式、导出匿名曲线快照 JSON，以及预设库（最多 24 个本机预设）。切换输出时会清除前一台音箱的临时校准。手机麦克风未经单独标定，结果只反映相对频响趋势，不含绝对声压级或声道延时。
+5. **应用**：带 EQ 复测需放回主听位并保持同一朝向和音量（单点与多点均以原始主听位为复测基准，验证结论仅说明主听位，不推及全区）；提供共同可信频段 MAE/RMS 对比与下一步提示（单点支持保守残差微调）；支持复制或分享十段 EQ 与 Equalizer APO 参量格式、保存匿名 `AutoEQ-Mobile.json` 电脑对比快照（及文本分享），以及预设库（最多 24 个本机预设）。切换输出时会清除前一台音箱的临时校准。手机麦克风未经单独标定，结果只反映相对频响趋势，不含绝对声压级、声道延时、声像或左右独立声道。
 
 ## 真机检查（尚未执行）
 
