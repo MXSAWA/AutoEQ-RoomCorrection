@@ -2,9 +2,32 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct PresetView: View {
-    private struct ImportPreviewSession: Identifiable {
+    fileprivate struct ImportPreviewSession: Identifiable {
+        enum Source: Equatable {
+            case file
+            case qrCode
+        }
+
         let id = UUID()
         let imported: ParametricEQImport
+        let source: Source
+
+        init(imported: ParametricEQImport, source: Source = .file) {
+            self.imported = imported
+            self.source = source
+        }
+    }
+
+    private enum ActiveSheet: Identifiable {
+        case scanner(UUID)
+        case preview(ImportPreviewSession)
+
+        var id: UUID {
+            switch self {
+            case .scanner(let sessionID): return sessionID
+            case .preview(let session): return session.id
+            }
+        }
     }
 
     private struct PendingPresetLoad: Identifiable {
@@ -17,6 +40,7 @@ struct PresetView: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var store = PresetStore()
     @ObservedObject var player: LocalPlayer
     let isMeasurementBusy: Bool
@@ -27,8 +51,10 @@ struct PresetView: View {
     @State private var isReadingImport = false
     @State private var importTask: Task<Void, Never>?
     @State private var importGeneration: UInt64 = 0
+    @State private var qrTransitionGeneration: UInt64 = 0
+    @State private var qrImport = QRImportSessionState()
     @State private var notice: String?
-    @State private var importPreview: ImportPreviewSession?
+    @State private var activeSheet: ActiveSheet?
     @State private var pendingLoad: PendingPresetLoad?
 
     init(player: LocalPlayer, isMeasurementBusy: Bool = false) {
@@ -57,7 +83,7 @@ struct PresetView: View {
                 StudioCanvas()
                 List {
                     if isLocked {
-                        Text("测量或盲听进行中，暂不可载入预设或导入文件。")
+                        Text("测量或盲听进行中，暂不可载入预设或导入参数。")
                             .font(.caption)
                             .foregroundStyle(StudioTheme.amber)
                             .fixedSize(horizontal: false, vertical: true)
@@ -72,6 +98,7 @@ struct PresetView: View {
                             if store.save(name: name, gains: player.gains, speakerName: player.output?.name) {
                                 name = ""
                                 notice = nil
+                                qrImport.clearNotice()
                             }
                         } label: {
                             Label("保存当前十段参数", systemImage: "plus.circle.fill")
@@ -91,22 +118,36 @@ struct PresetView: View {
                             .frame(minHeight: 44)
                         } else {
                             Button {
+                                startQRImport()
+                            } label: {
+                                Label("扫码导入十段 EQ", systemImage: "qrcode.viewfinder")
+                                    .foregroundStyle(StudioTheme.accent)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .frame(minHeight: 44, alignment: .leading)
+                            }
+                            .disabled(isLocked)
+
+                            Button {
+                                cancelQRImport(clearNotice: true, closePreview: true)
                                 notice = nil
                                 showingImporter = true
                             } label: {
                                 Label("从文件导入 ParametricEQ.txt", systemImage: "square.and.arrow.down")
                                     .foregroundStyle(StudioTheme.accent)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .frame(minHeight: 44, alignment: .leading)
                             }
                             .disabled(isLocked)
                         }
                     } footer: {
                         let speakerNote = player.output.map { "与设备名「\($0.name)」" } ?? ""
-                        Text("保存仅存本机（名称、十段增益、时间\(speakerNote)），不存录音、配对码或设备 ID。导入支持 ≤ 64 KiB 纯文本，预览确认后再载入，不读剪贴板。")
+                        Text("保存仅存本机（名称、十段增益、时间\(speakerNote)），不存录音、配对码或设备 ID。扫码导入仅读取 Windows 离线「AutoEQ」十段 EQ 码（≤ 2048 字节，电脑联测请用主页右上角入口）；文件导入支持 ≤ 64 KiB 纯文本。均在预览确认后再载入，不读剪贴板、不存相机画面或二维码原文。")
                     }
                     .listRowBackground(Color.white.opacity(0.06))
 
-                    if let feedback = notice ?? store.errorMessage {
+                    if let feedback = notice ?? qrImport.notice ?? store.errorMessage {
                         Text(feedback)
                             .font(.caption)
                             .foregroundStyle(StudioTheme.amber)
@@ -140,24 +181,55 @@ struct PresetView: View {
             .onAppear {
                 if !isLocked { player.refreshOutput() }
             }
-            .onDisappear { cancelImportRead() }
+            .onDisappear {
+                cancelImportRead()
+                cancelQRImport(clearNotice: false, closePreview: true)
+                showingImporter = false
+                pendingLoad = nil
+            }
+            .onChange(of: scenePhase) { _, phase in
+                guard phase == .background else { return }
+                cancelImportRead()
+                cancelQRImport(clearNotice: false, closePreview: false)
+            }
             .onChange(of: isLocked) { _, locked in
                 guard locked else { return }
                 cancelImportRead()
+                cancelQRImport(clearNotice: false, closePreview: true)
                 showingImporter = false
                 pendingLoad = nil
-                importPreview = nil
+                activeSheet = nil
             }
             .fileImporter(isPresented: $showingImporter, allowedContentTypes: [.plainText, .text]) { result in
                 handleFileSelection(result)
             }
-            .sheet(item: $importPreview) { session in
-                ParametricEQPreviewSheet(
-                    player: player,
-                    imported: session.imported,
-                    isMeasurementBusy: isMeasurementBusy,
-                    onLoaded: { dismiss() }
-                )
+            .sheet(item: $activeSheet, onDismiss: handleActiveSheetDismiss) { sheet in
+                switch sheet {
+                case .scanner(let sessionID):
+                    ParametricEQQRScannerSheet(
+                        onCode: { raw in
+                            if qrImport.handleScannedCode(raw, sessionID: sessionID, isLocked: isLocked) {
+                                activeSheet = nil
+                            }
+                        },
+                        onError: { error in
+                            if qrImport.handleScannerError(error, sessionID: sessionID) {
+                                activeSheet = nil
+                            }
+                        },
+                        onCancel: {
+                            cancelQRImport(clearNotice: false, closePreview: false)
+                        }
+                    )
+                case .preview(let session):
+                    ParametricEQPreviewSheet(
+                        player: player,
+                        imported: session.imported,
+                        source: session.source,
+                        isMeasurementBusy: isMeasurementBusy,
+                        onLoaded: { dismiss() }
+                    )
+                }
             }
             .alert(loadAlertTitle, isPresented: Binding(
                 get: { pendingLoad != nil }, set: { if !$0 { pendingLoad = nil } }
@@ -261,6 +333,52 @@ struct PresetView: View {
         isReadingImport = false
     }
 
+    private func startQRImport() {
+        notice = nil
+        guard !isLocked, !isReadingImport else {
+            notice = "当前操作进行中，暂不可扫码导入。"
+            return
+        }
+        guard activeSheet == nil, let sessionID = qrImport.beginScan(isLocked: isLocked) else { return }
+        showingImporter = false
+        qrTransitionGeneration &+= 1
+        activeSheet = .scanner(sessionID)
+    }
+
+    private func cancelQRImport(clearNotice: Bool = false, closePreview: Bool = true) {
+        qrTransitionGeneration &+= 1
+        switch activeSheet {
+        case .scanner:
+            activeSheet = nil
+            qrImport.cancel(clearNotice: clearNotice)
+        case .preview:
+            if closePreview {
+                activeSheet = nil
+                qrImport.cancel(clearNotice: clearNotice)
+            } else {
+                qrImport.clearPendingTransition()
+                if clearNotice { qrImport.clearNotice() }
+            }
+        case nil:
+            qrImport.cancel(clearNotice: clearNotice)
+        }
+    }
+
+    private func handleActiveSheetDismiss() {
+        guard let imported = qrImport.handleSheetDismissed(isLocked: isLocked) else { return }
+        let generation = qrTransitionGeneration
+        Task { @MainActor in
+            await Task.yield()
+            guard generation == qrTransitionGeneration else { return }
+            guard !isLocked, activeSheet == nil, qrImport.previewImport == imported else {
+                qrImport.cancel(clearNotice: false)
+                return
+            }
+            player.refreshOutput()
+            activeSheet = .preview(ImportPreviewSession(imported: imported, source: .qrCode))
+        }
+    }
+
     private func handleFileSelection(_ result: Result<URL, Error>) {
         switch result {
         case .success(let url):
@@ -288,8 +406,9 @@ struct PresetView: View {
                 }
                 switch outcome {
                 case .success(let imported):
+                    guard activeSheet == nil else { return }
                     player.refreshOutput()
-                    importPreview = ImportPreviewSession(imported: imported)
+                    activeSheet = .preview(ImportPreviewSession(imported: imported, source: .file))
                 case .failure(let error):
                     if error is CancellationError { return }
                     notice = (error as? ParametricEQImport.ImportError)?.localizedDescription
@@ -305,6 +424,7 @@ struct PresetView: View {
 
     private func requestPresetLoad(_ item: PresetStore.Preset) {
         notice = nil
+        qrImport.clearNotice()
         guard !isLocked, !isReadingImport else {
             notice = "当前操作进行中，暂不可载入预设。"
             return
@@ -359,11 +479,61 @@ struct PresetView: View {
     }
 }
 
+private struct ParametricEQQRScannerSheet: View {
+    let onCode: (String) -> Void
+    let onError: (String) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                QRScanner(onCode: onCode, onError: onError)
+                    .ignoresSafeArea(edges: .bottom)
+
+                VStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("仅扫描 Windows 离线「AutoEQ」十段参数码")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("仅读取本地二维码文本并在预览确认后载入，不联网、不打开链接。电脑联测请返回主页点右上角扫码。")
+                            .font(.caption)
+                            .foregroundStyle(StudioTheme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .studioGlassCard()
+                    .padding(.horizontal, 14)
+                    .padding(.top, 10)
+
+                    Spacer(minLength: 12)
+
+                    Button("取消") { onCancel() }
+                        .buttonStyle(StudioPrimaryButtonStyle(fullWidth: false))
+                        .padding(.bottom, 20)
+                }
+            }
+            .navigationTitle("扫码导入十段 EQ")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { onCancel() }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .tint(StudioTheme.accent)
+    }
+}
+
 private struct ParametricEQPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var player: LocalPlayer
     let imported: ParametricEQImport
+    let source: PresetView.ImportPreviewSession.Source
     let isMeasurementBusy: Bool
     let onLoaded: () -> Void
 
@@ -371,6 +541,18 @@ private struct ParametricEQPreviewSheet: View {
     @State private var notice: String?
     @State private var confirmClearMeasurement = false
     @State private var pendingExpectedOutputID: String?
+
+    init(player: LocalPlayer,
+         imported: ParametricEQImport,
+         source: PresetView.ImportPreviewSession.Source = .file,
+         isMeasurementBusy: Bool,
+         onLoaded: @escaping () -> Void) {
+        self.player = player
+        self.imported = imported
+        self.source = source
+        self.isMeasurementBusy = isMeasurementBusy
+        self.onLoaded = onLoaded
+    }
 
     private var isLocked: Bool { isMeasurementBusy || player.isBlindSessionActive }
     private var hasExistingMeasurement: Bool { player.hasMeasuredAutoTuneData || player.verification != nil }
@@ -466,10 +648,11 @@ private struct ParametricEQPreviewSheet: View {
     }
 
     private var summaryCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isFromQR = source == .qrCode
+        return VStack(alignment: .leading, spacing: 8) {
             StudioCardHeader(
-                title: imported.sourceFileName ?? "ParametricEQ.txt",
-                systemImage: "doc.text",
+                title: isFromQR ? "扫码导入十段 EQ" : (imported.sourceFileName ?? "ParametricEQ.txt"),
+                systemImage: isFromQR ? "qrcode" : "doc.text",
                 telemetry: "\(imported.activeBandCount) / 10 段有效"
             )
             if let output = player.output {
@@ -485,9 +668,11 @@ private struct ParametricEQPreviewSheet: View {
 
             Divider().overlay(StudioTheme.divider)
 
-            metricRow(label: "文件前级", value: ParametricEQImport.formatPreampDB(imported.sourcePreampDB), tint: StudioTheme.muted)
+            metricRow(label: isFromQR ? "二维码前级" : "文件前级", value: ParametricEQImport.formatPreampDB(imported.sourcePreampDB), tint: StudioTheme.muted)
             metricRow(label: "本机重算前级", value: ParametricEQImport.formatPreampDB(localPreampDB), tint: StudioTheme.accent)
-            Text("载入后由本机重新计算防削波前级，不叠加文件前级。")
+            Text(isFromQR
+                 ? "载入后由本机重新计算防削波前级，不叠加二维码前级。"
+                 : "载入后由本机重新计算防削波前级，不叠加文件前级。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)

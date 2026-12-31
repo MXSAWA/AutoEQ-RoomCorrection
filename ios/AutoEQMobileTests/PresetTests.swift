@@ -399,4 +399,211 @@ final class PresetTests: XCTestCase {
         XCTAssertFalse(manualPlayer.loadPreset(tempPreset, expectedOutputID: btA.id))
         XCTAssertEqual(manualPlayer.gains[4], -2.5, accuracy: 0.001)
     }
+
+    func testQRImportMatchesFileImportForCrossPlatformSampleTenBandAndCRLF() throws {
+        let sample = """
+        Preamp: -3.8 dB
+        Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41
+        Filter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41
+        """
+        let fromQR = try ParametricEQImport.parseQRCode(sample)
+        let fromText = try ParametricEQImport.parse(text: sample)
+        let fromFile = try ParametricEQImport.parse(text: sample, fileName: "ParametricEQ.txt")
+        XCTAssertEqual(fromQR, fromText)
+        XCTAssertEqual(fromQR.sourcePreampDB, fromFile.sourcePreampDB, accuracy: 0.001)
+        XCTAssertEqual(fromQR.gains, [0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(fromQR.gains, fromFile.gains)
+        XCTAssertEqual(fromQR.specifiedBands, fromFile.specifiedBands)
+        XCTAssertEqual(fromQR.specifiedBandCount, fromFile.specifiedBandCount)
+        XCTAssertEqual(fromQR.activeBandCount, fromFile.activeBandCount)
+        XCTAssertEqual(fromQR.localPreampDB(sampleRate: 48_000), fromFile.localPreampDB(sampleRate: 48_000), accuracy: 0.001)
+
+        // 十段满载 + CRLF 与文件解析结果完全一致
+        let fullGains: [Float] = [-1.5, 2.2, -3.4, 1.0, -0.5, 1.8, -2.0, 0.5, -1.2, 2.5]
+        let crlfLines = ["Preamp: -4.2 dB"] + ParametricEQImport.supportedFrequenciesHz.enumerated().map { idx, hz in
+            let gainText = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), fullGains[idx])
+            return "Filter \(idx + 1): ON PK Fc \(hz) Hz Gain \(gainText) dB Q 1.41"
+        }
+        let crlfPayload = crlfLines.joined(separator: "\r\n") + "\r\n"
+        XCTAssertLessThanOrEqual(crlfPayload.utf8.count, ParametricEQImport.maxQRBytes)
+        let qrFull = try ParametricEQImport.parseQRCode(crlfPayload)
+        let fileFull = try ParametricEQImport.parse(text: crlfPayload, fileName: "ParametricEQ.txt")
+        XCTAssertEqual(qrFull.gains, fullGains)
+        XCTAssertEqual(qrFull.gains, fileFull.gains)
+        XCTAssertEqual(qrFull.specifiedBandCount, 10)
+        XCTAssertEqual(qrFull.activeBandCount, 10)
+        XCTAssertEqual(qrFull.localPreampDB(sampleRate: 48_000), fileFull.localPreampDB(sampleRate: 48_000), accuracy: 0.001)
+
+        // 导出的 ParametricEQ 文本经扫码解码与文件解码一致
+        let exported = try XCTUnwrap(AcousticSummary.parametricEQPayload(gains: fullGains, referenceSampleRate: 48_000))
+        XCTAssertEqual(try ParametricEQImport.parseQRCode(exported.text), try ParametricEQImport.parse(text: exported.text))
+    }
+
+    func testQRImportRejectsPairingLinksMissingPreampGarbledAndOversizeWithoutEchoingRawText() throws {
+        func assertQRRejected(_ raw: String,
+                              expected: ParametricEQImport.ImportError,
+                              requiredHint: String? = nil,
+                              forbiddenRawToken: String? = nil,
+                              file: StaticString = #filePath,
+                              line: UInt = #line) {
+            XCTAssertThrowsError(try ParametricEQImport.parseQRCode(raw), file: file, line: line) { error in
+                XCTAssertEqual(error as? ParametricEQImport.ImportError, expected, file: file, line: line)
+                let description = error.localizedDescription
+                XCTAssertFalse(description.isEmpty, file: file, line: line)
+                if let requiredHint {
+                    XCTAssertTrue(description.contains(requiredHint),
+                                  "提示应包含引导关键词「\(requiredHint)」: \(description)", file: file, line: line)
+                }
+                if let forbiddenRawToken {
+                    XCTAssertFalse(description.contains(forbiddenRawToken),
+                                   "错误提示不得回显二维码原文: \(forbiddenRawToken)", file: file, line: line)
+                }
+            }
+        }
+
+        // 错误配对码与链接：拒绝并引导使用右上角联测
+        let pairingCode = "https://192.168.1.20:54321/#" + String(repeating: "A", count: 43) + "." + String(repeating: "a", count: 64)
+        assertQRRejected(pairingCode, expected: .pairingOrLinkQR, requiredHint: "右上角", forbiddenRawToken: "192.168.1.20")
+        assertQRRejected("https://example.com/secret_path", expected: .pairingOrLinkQR, requiredHint: "右上角", forbiddenRawToken: "secret_path")
+        assertQRRejected("http://192.168.1.1/eq", expected: .pairingOrLinkQR, requiredHint: "右上角", forbiddenRawToken: "192.168.1.1")
+        assertQRRejected("autoeq://pair/secret_token", expected: .pairingOrLinkQR, requiredHint: "右上角", forbiddenRawToken: "secret_token")
+        assertQRRejected("WIFI:T:WPA;S:StudioNet;P:SuperSecret;;", expected: .pairingOrLinkQR, requiredHint: "右上角", forbiddenRawToken: "SuperSecret")
+
+        // 缺前级的外部接收器专用码：拒绝并提示改用「AutoEQ」码
+        assertQRRejected(
+            "Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nFilter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41",
+            expected: .missingPreampQR,
+            requiredHint: "AutoEQ",
+            forbiddenRawToken: "Filter 1"
+        )
+        assertQRRejected(
+            "Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\r\nFilter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41\r\n",
+            expected: .missingPreampQR,
+            requiredHint: "AutoEQ"
+        )
+        assertQRRejected(
+            "Filter: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41",
+            expected: .missingPreampQR,
+            requiredHint: "AutoEQ"
+        )
+
+        // 乱码、控制字符、空白与任意文本
+        assertQRRejected("乱码内容_SECRET_999 🎵", expected: .unsupportedFormat, forbiddenRawToken: "SECRET_999")
+        assertQRRejected("NOT_EQ_SECRET_TOKEN", expected: .unsupportedFormat, forbiddenRawToken: "SECRET_TOKEN")
+        assertQRRejected("Preamp: -3.8 dB\0\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41", expected: .unsupportedFormat)
+        assertQRRejected("Preamp: -3.8 dB\rFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41", expected: .unsupportedFormat)
+        assertQRRejected("   \r\n\t ", expected: .emptyFile)
+
+        // 长度边界：恰好 2048 字节允许，2049 字节拒绝
+        let base = "Preamp: -3.8 dB\nFilter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41\nFilter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41\n"
+        let exact2048 = base + String(repeating: " ", count: ParametricEQImport.maxQRBytes - base.utf8.count)
+        XCTAssertEqual(exact2048.utf8.count, ParametricEQImport.maxQRBytes)
+        let parsedExact = try ParametricEQImport.parseQRCode(exact2048)
+        XCTAssertEqual(parsedExact.gains, [0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0])
+
+        let over2049 = exact2048 + " "
+        XCTAssertEqual(over2049.utf8.count, ParametricEQImport.maxQRBytes + 1)
+        assertQRRejected(over2049, expected: .qrPayloadTooLarge, forbiddenRawToken: "Filter 1")
+        assertQRRejected("https://example.com/" + String(repeating: "x", count: ParametricEQImport.maxQRBytes),
+                         expected: .qrPayloadTooLarge, forbiddenRawToken: "example.com")
+    }
+
+    @MainActor
+    func testQRImportSessionStateHandlesCancelDuplicateCallbacksLockAndPlayerSafety() async throws {
+        let btA = LocalPlayer.Output(id: "bt-a", name: "Desk BT", isBluetooth: true)
+        var currentOutput: LocalPlayer.Output? = btA
+        let player = LocalPlayer(outputProvider: { currentOutput })
+
+        let base = TargetProfile.default.targetDB(for: SpeakerProbe.bands).map { $0 - 30.0 }
+        let poor = [Bool](repeating: false, count: 10)
+        var boosted = base
+        boosted[2] += 5.0
+        let mainTake = SpeakerTake(report: SpeakerProbe.makeReport(measured: boosted, poor: poor), systemVolume: 0.3, rate: 48_000)
+        player.apply(mainTake, outputID: btA.id, role: .main)
+        let initialGains = player.gains
+
+        let sampleA = """
+        Preamp: -3.8 dB
+        Filter 1: ON PK Fc 63 Hz Gain 2.2 dB Q 1.41
+        Filter 2: ON PK Fc 125 Hz Gain -3.4 dB Q 1.41
+        """
+        let sampleB = """
+        Preamp: -2.0 dB
+        Filter 1: ON PK Fc 250 Hz Gain -2.0 dB Q 1.41
+        """
+
+        // 1. 取消扫码后，迟到的有效回调不会误导入或打开预览
+        var state = QRImportSessionState()
+        let cancelledID = try XCTUnwrap(state.beginScan(isLocked: false))
+        XCTAssertTrue(state.isScanning)
+        state.cancel()
+        XCTAssertEqual(state.step, .idle)
+        XCTAssertFalse(state.handleScannedCode(sampleA, sessionID: cancelledID, isLocked: false))
+        XCTAssertNil(state.handleSheetDismissed(isLocked: false))
+        XCTAssertEqual(state.step, .idle)
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertNotNil(player.measurement)
+
+        // 2. 连续重复回调仅受理首次，先结束扫码，待 scanner dismiss 后再进入预览
+        let scanID = try XCTUnwrap(state.beginScan(isLocked: false))
+        XCTAssertTrue(state.handleScannedCode(sampleA, sessionID: scanID, isLocked: false))
+        XCTAssertEqual(state.step, .idle)
+        XCTAssertNotNil(state.pendingPreviewAfterDismiss)
+        // 重复回调与后续错误回调均被忽略，不覆盖首个结果
+        XCTAssertFalse(state.handleScannedCode(sampleB, sessionID: scanID, isLocked: false))
+        XCTAssertFalse(state.handleScannerError("相机异常", sessionID: scanID))
+        XCTAssertNil(state.notice)
+
+        let previewed = try XCTUnwrap(state.handleSheetDismissed(isLocked: false))
+        XCTAssertEqual(previewed.gains, [0, 2.2, -3.4, 0, 0, 0, 0, 0, 0, 0])
+        XCTAssertEqual(state.previewImport, previewed)
+        // 仅打开预览时不得提前改写播放器测量或增益
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertNotNil(player.measurement)
+
+        // 预览关闭回到空闲，旧回调仍被忽略
+        XCTAssertNil(state.handleSheetDismissed(isLocked: false))
+        XCTAssertEqual(state.step, .idle)
+        XCTAssertFalse(state.handleScannedCode(sampleB, sessionID: scanID, isLocked: false))
+
+        // 3. 首次扫描无效码后紧跟合法回调不会误入预览，也不影响已有测量
+        let invalidScanID = try XCTUnwrap(state.beginScan(isLocked: false))
+        XCTAssertTrue(state.handleScannedCode("https://192.168.1.9:5000/#invalid", sessionID: invalidScanID, isLocked: false))
+        XCTAssertNil(state.pendingPreviewAfterDismiss)
+        XCTAssertTrue(state.notice?.contains("右上角") == true)
+        XCTAssertFalse(state.handleScannedCode(sampleA, sessionID: invalidScanID, isLocked: false))
+        XCTAssertNil(state.handleSheetDismissed(isLocked: false))
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertNotNil(player.measurement)
+
+        // 4. 相机权限拒绝提示直接改用文件导入
+        let deniedID = try XCTUnwrap(state.beginScan(isLocked: false))
+        XCTAssertTrue(state.handleScannerError("未获得相机权限，请在设置中开启", sessionID: deniedID))
+        XCTAssertEqual(state.step, .idle)
+        XCTAssertTrue(state.notice?.contains("从文件导入") == true)
+
+        // 5. 测量忙态/盲听锁定阻止启动扫码，且在 dismiss 过渡前锁定时丢弃待预览项
+        XCTAssertNil(state.beginScan(isLocked: true))
+        XCTAssertEqual(state.step, .idle)
+        let lockRaceID = try XCTUnwrap(state.beginScan(isLocked: false))
+        XCTAssertTrue(state.handleScannedCode(sampleA, sessionID: lockRaceID, isLocked: false))
+        XCTAssertNil(state.handleSheetDismissed(isLocked: true))
+        XCTAssertEqual(state.step, .idle)
+        XCTAssertNil(state.pendingPreviewAfterDismiss)
+
+        // 6. 输出变更时拒绝载入且不破坏原测量，切回原输出后明确确认载入并与文件导入一致
+        let btB = LocalPlayer.Output(id: "bt-b", name: "Living BT", isBluetooth: true)
+        currentOutput = btB
+        XCTAssertFalse(player.loadPreset(previewed.makeTemporaryPreset(), expectedOutputID: btA.id))
+        XCTAssertEqual(player.gains, initialGains)
+        XCTAssertNotNil(player.measurement)
+
+        currentOutput = btA
+        let fileImported = try ParametricEQImport.parse(text: sampleA, fileName: "ParametricEQ.txt")
+        XCTAssertTrue(player.loadPreset(previewed.makeTemporaryPreset(), expectedOutputID: btA.id))
+        XCTAssertEqual(player.gains, fileImported.gains)
+        XCTAssertEqual(player.preampDB, fileImported.localPreampDB(sampleRate: player.activeSampleRate), accuracy: 0.001)
+        XCTAssertNil(player.measurement)
+        XCTAssertFalse(player.isPlaying)
+    }
 }

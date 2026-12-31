@@ -4,6 +4,7 @@ import Combine
 /// AutoEQ 纯英文 ParametricEQ.txt 严格子集解码与预览模型（可独立测试）。
 struct ParametricEQImport: Equatable, Sendable {
     static let maxBytes = 64 * 1024
+    static let maxQRBytes = 2048
     static let supportedFrequenciesHz: [Int] = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
     private static let preampRange: ClosedRange<Double> = -60.0...0.0
@@ -27,6 +28,9 @@ struct ParametricEQImport: Equatable, Sendable {
         case invalidGain
         case invalidQ
         case noNonZeroGains
+        case qrPayloadTooLarge
+        case pairingOrLinkQR
+        case missingPreampQR
 
         var errorDescription: String? {
             switch self {
@@ -44,6 +48,12 @@ struct ParametricEQImport: Equatable, Sendable {
             case .invalidGain: return "增益须为 -6.0 到 +6.0 dB 内、最多一位小数的有效数值。"
             case .invalidQ: return "滤波器 Q 值必须为 1.41。"
             case .noNonZeroGains: return "文件中没有有效的非零增益，无法导入。"
+            case .qrPayloadTooLarge:
+                return "二维码内容超过 2048 字节上限，无法导入。请核对是否为 AutoEQ 十段参数码，或改用文件导入。"
+            case .pairingOrLinkQR:
+                return "这是网页链接或电脑联测配对码，不能在此导入十段 EQ。电脑联测请用主页右上角扫码入口；导入参数请扫描 Windows「AutoEQ」十段参数码，或改用文件导入。"
+            case .missingPreampQR:
+                return "该二维码缺少首行 Preamp（疑似外部接收器专用码）。请在 Windows 上改用「AutoEQ」码后重扫，或改用文件导入。"
             }
         }
     }
@@ -117,6 +127,17 @@ struct ParametricEQImport: Equatable, Sendable {
         return try parse(text: text, fileName: fileName)
     }
 
+    /// 解码 Windows 离线十段 EQ 二维码文本：限定 2048 UTF-8 字节，拒绝链接/联测码与缺前级外部接收器码，并复用 ParametricEQImport.parse。
+    static func parseQRCode(_ text: String) throws -> ParametricEQImport {
+        guard text.utf8.count <= maxQRBytes else { throw ImportError.qrPayloadTooLarge }
+        if looksLikeURLOrPairingCode(text) { throw ImportError.pairingOrLinkQR }
+        guard let lines = splitNonEmptyLines(text) else { throw ImportError.unsupportedFormat }
+        guard let firstLine = lines.first else { throw ImportError.emptyFile }
+        if looksLikeMissingPreampExternalReceiver(lines) { throw ImportError.missingPreampQR }
+        guard splitTokens(firstLine).first == "Preamp:" else { throw ImportError.unsupportedFormat }
+        return try parse(text: text, fileName: nil)
+    }
+
     static func parse(text: String, fileName: String? = nil) throws -> ParametricEQImport {
         guard text.utf8.count <= maxBytes else { throw ImportError.fileTooLarge }
         guard let lines = splitNonEmptyLines(text) else { throw ImportError.unsupportedFormat }
@@ -175,6 +196,52 @@ struct ParametricEQImport: Equatable, Sendable {
 
     private static func splitTokens(_ line: String) -> [String] {
         line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+    }
+
+    private static func looksLikeURLOrPairingCode(_ raw: String) -> Bool {
+        let withoutBOM = raw.hasPrefix("\u{FEFF}") ? String(raw.dropFirst()) : raw
+        let trimmed = withoutBOM.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let firstLineSlice = trimmed.split(whereSeparator: { $0 == "\n" || $0 == "\r" }).first else {
+            return false
+        }
+        let lower = firstLineSlice.trimmingCharacters(in: .whitespaces).lowercased()
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.hasPrefix("www.")
+            || lower.hasPrefix("autoeq:") || lower.hasPrefix("wifi:")
+            || lower.hasPrefix("mailto:") || lower.hasPrefix("tel:")
+            || lower.hasPrefix("sms:") || lower.hasPrefix("ftp://") || lower.hasPrefix("file://") {
+            return true
+        }
+        if let schemeRange = lower.range(of: "://") {
+            let scalars = Array(lower[..<schemeRange.lowerBound].unicodeScalars)
+            if let first = scalars.first,
+               (97...122).contains(first.value),
+               scalars.allSatisfy({
+                   (97...122).contains($0.value) || (48...57).contains($0.value)
+                       || $0 == "+" || $0 == "-" || $0 == "."
+               }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func isFilterLineHead(_ line: String) -> Bool {
+        guard let head = splitTokens(line).first?.lowercased() else { return false }
+        return head == "filter" || head == "filter:"
+    }
+
+    private static func looksLikeMissingPreampExternalReceiver(_ lines: [String]) -> Bool {
+        guard let firstLine = lines.first else { return false }
+        if isFilterLineHead(firstLine) { return true }
+        if firstLine.hasPrefix("#") {
+            return lines.dropFirst().contains { line in
+                guard isFilterLineHead(line) else { return false }
+                let tokens = splitTokens(line)
+                return tokens.contains("Fc") && tokens.contains("Gain")
+            }
+        }
+        return false
     }
 
     private static func splitNonEmptyLines(_ raw: String) -> [String]? {
@@ -246,6 +313,118 @@ struct ParametricEQImport: Equatable, Sendable {
         }
         guard let value = Double(token), value.isFinite else { return nil }
         return value == 0 ? 0 : value
+    }
+}
+
+/// 预设库扫码导入状态机：串行管理扫码页、单次有效回调与关闭后过渡到预览，避免多 sheet 竞争与重复回调误导入。
+struct QRImportSessionState: Equatable, Sendable {
+    enum Step: Equatable, Sendable {
+        case idle
+        case scanning(sessionID: UUID)
+        case preview(imported: ParametricEQImport)
+    }
+
+    private(set) var step: Step = .idle
+    private(set) var pendingPreviewAfterDismiss: ParametricEQImport?
+    private(set) var notice: String?
+
+    var isScanning: Bool {
+        if case .scanning = step { return true }
+        return false
+    }
+
+    var activeSessionID: UUID? {
+        if case .scanning(let id) = step { return id }
+        return nil
+    }
+
+    var previewImport: ParametricEQImport? {
+        if case .preview(let imported) = step { return imported }
+        return nil
+    }
+
+    mutating func clearNotice() {
+        notice = nil
+    }
+
+    /// 仅在空闲且未锁定时启动新一次扫码会话。
+    @discardableResult
+    mutating func beginScan(isLocked: Bool, sessionID: UUID = UUID()) -> UUID? {
+        guard !isLocked else {
+            cancel(clearNotice: false)
+            notice = "测量或盲听进行中，暂不可扫码导入。"
+            return nil
+        }
+        guard step == .idle, pendingPreviewAfterDismiss == nil else { return nil }
+        notice = nil
+        step = .scanning(sessionID: sessionID)
+        return sessionID
+    }
+
+    /// 处理相机单次回调：同一会话仅接受首个有效回调，立即结束扫码并暂存合法结果等待 sheet 关闭后再打开预览。
+    @discardableResult
+    mutating func handleScannedCode(_ rawText: String, sessionID: UUID, isLocked: Bool) -> Bool {
+        guard case .scanning(let activeID) = step, activeID == sessionID else { return false }
+        step = .idle
+        pendingPreviewAfterDismiss = nil
+        guard !isLocked else {
+            notice = "测量或盲听进行中，已取消扫码导入。"
+            return true
+        }
+        do {
+            pendingPreviewAfterDismiss = try ParametricEQImport.parseQRCode(rawText)
+            notice = nil
+        } catch let error as ParametricEQImport.ImportError {
+            notice = error.localizedDescription
+        } catch {
+            notice = "无法解析二维码内容，请核对后重试或改用文件导入。"
+        }
+        return true
+    }
+
+    /// 处理相机授权拒绝或硬件错误：同一会话仅处理一次，清理扫码状态并提示改用文件导入。
+    @discardableResult
+    mutating func handleScannerError(_ message: String, sessionID: UUID) -> Bool {
+        guard case .scanning(let activeID) = step, activeID == sessionID else { return false }
+        step = .idle
+        pendingPreviewAfterDismiss = nil
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            notice = "无法访问相机，可直接改用「从文件导入 ParametricEQ.txt」。"
+        } else if trimmed.hasSuffix("。") {
+            notice = "\(trimmed)可直接改用「从文件导入 ParametricEQ.txt」。"
+        } else {
+            notice = "\(trimmed)。可直接改用「从文件导入 ParametricEQ.txt」。"
+        }
+        return true
+    }
+
+    /// 在当前 sheet 完全关闭后调用：若存在待展示的合法扫码结果且未锁定，则稳定过渡到预览态。
+    @discardableResult
+    mutating func handleSheetDismissed(isLocked: Bool) -> ParametricEQImport? {
+        if let pending = pendingPreviewAfterDismiss {
+            pendingPreviewAfterDismiss = nil
+            guard !isLocked else {
+                step = .idle
+                notice = "测量或盲听进行中，已取消扫码导入。"
+                return nil
+            }
+            step = .preview(imported: pending)
+            return pending
+        }
+        step = .idle
+        return nil
+    }
+
+    /// 主动取消、切后台、页面消失或锁定态清理：丢弃当前扫码与待过渡预览，不误导入。
+    mutating func cancel(clearNotice: Bool = false) {
+        step = .idle
+        pendingPreviewAfterDismiss = nil
+        if clearNotice { notice = nil }
+    }
+
+    mutating func clearPendingTransition() {
+        pendingPreviewAfterDismiss = nil
     }
 }
 

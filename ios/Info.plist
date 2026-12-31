@@ -31,7 +31,7 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>使用相机扫描电脑上的 AutoEQ 配对二维码。</string>
+	<string>使用相机扫描本地 AutoEQ 十段 EQ 参数二维码，或扫描电脑上的 AutoEQ 联测配对二维码。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接同一局域网内的配对电脑，传输测量录音并控制扫频与试听。</string>
 	<key>NSMicrophoneUsageDescription</key>
