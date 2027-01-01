@@ -30,6 +30,8 @@
 		CB725E2C996A7FDAADB21B29 /* LiquidGlassStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F29 /* LiquidGlassStyle.swift */; };
 		CB725E2C996A7FDAADB21B2A /* TonePreferenceTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */; };
 		CB725E2C996A7FDAADB21B2B /* AmbientMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */; };
+		CB725E2C996A7FDAADB21B2C /* MeasurementHistory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2C /* MeasurementHistory.swift */; };
+		CB725E2C996A7FDAADB21B2E /* MeasurementHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2E /* MeasurementHistoryView.swift */; };
 		CB725E2C996A7FDAADB21B11 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F11 /* Assets.xcassets */; };
 		CB725E2C996A7FDAADB21B12 /* Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F12 /* Tests.swift */; };
 		CB725E2C996A7FDAADB21B23 /* PresetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F23 /* PresetTests.swift */; };
@@ -37,6 +39,7 @@
 		CB725E2C996A7FDAADB21B17 /* ProbeRegressionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F17 /* ProbeRegressionTests.swift */; };
 		CB725E2C996A7FDAADB21B15 /* CompanionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F15 /* CompanionTests.swift */; };
 		CB725E2C996A7FDAADB21B26 /* DiagnosisAndAuditionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F26 /* DiagnosisAndAuditionTests.swift */; };
+		CB725E2C996A7FDAADB21B2D /* MeasurementHistoryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F2D /* MeasurementHistoryTests.swift */; };
 		CB725E2C996A7FDAADB21B16 /* Loopback.json in Resources */ = {isa = PBXBuildFile; fileRef = 4C100F073EDD8CBD69104F16 /* Loopback.json */; };
 /* End PBXBuildFile section */
 
@@ -75,6 +78,8 @@
 		4C100F073EDD8CBD69104F29 /* LiquidGlassStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassStyle.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TonePreferenceTest.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AmbientMeter.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F2C /* MeasurementHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementHistory.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F2E /* MeasurementHistoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementHistoryView.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F11 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F12 /* Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Tests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F23 /* PresetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PresetTests.swift; sourceTree = "<group>"; };
@@ -82,6 +87,7 @@
 		4C100F073EDD8CBD69104F17 /* ProbeRegressionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProbeRegressionTests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F15 /* CompanionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CompanionTests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F26 /* DiagnosisAndAuditionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosisAndAuditionTests.swift; sourceTree = "<group>"; };
+		4C100F073EDD8CBD69104F2D /* MeasurementHistoryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeasurementHistoryTests.swift; sourceTree = "<group>"; };
 		4C100F073EDD8CBD69104F16 /* Loopback.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = Loopback.json; sourceTree = "<group>"; };
 		F45A34AB6B8B4E854C7E203D /* AutoEQMobile.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AutoEQMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		F61D3C256D5ED4144DC5C883 /* AutoEQMobileTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AutoEQMobileTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -141,6 +147,8 @@
 				4C100F073EDD8CBD69104F29 /* LiquidGlassStyle.swift */,
 				4C100F073EDD8CBD69104F2A /* TonePreferenceTest.swift */,
 				4C100F073EDD8CBD69104F2B /* AmbientMeter.swift */,
+				4C100F073EDD8CBD69104F2C /* MeasurementHistory.swift */,
+				4C100F073EDD8CBD69104F2E /* MeasurementHistoryView.swift */,
 				4C100F073EDD8CBD69104F11 /* Assets.xcassets */,
 			);
 			path = AutoEQMobile;
@@ -155,6 +163,7 @@
 				4C100F073EDD8CBD69104F17 /* ProbeRegressionTests.swift */,
 				4C100F073EDD8CBD69104F15 /* CompanionTests.swift */,
 				4C100F073EDD8CBD69104F26 /* DiagnosisAndAuditionTests.swift */,
+				4C100F073EDD8CBD69104F2D /* MeasurementHistoryTests.swift */,
 				4C100F073EDD8CBD69104F16 /* Loopback.json */,
 			);
 			path = AutoEQMobileTests;
@@ -290,6 +299,8 @@
 				CB725E2C996A7FDAADB21B29 /* LiquidGlassStyle.swift in Sources */,
 				CB725E2C996A7FDAADB21B2A /* TonePreferenceTest.swift in Sources */,
 				CB725E2C996A7FDAADB21B2B /* AmbientMeter.swift in Sources */,
+				CB725E2C996A7FDAADB21B2C /* MeasurementHistory.swift in Sources */,
+				CB725E2C996A7FDAADB21B2E /* MeasurementHistoryView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -303,6 +314,7 @@
 				CB725E2C996A7FDAADB21B17 /* ProbeRegressionTests.swift in Sources */,
 				CB725E2C996A7FDAADB21B15 /* CompanionTests.swift in Sources */,
 				CB725E2C996A7FDAADB21B26 /* DiagnosisAndAuditionTests.swift in Sources */,
+				CB725E2C996A7FDAADB21B2D /* MeasurementHistoryTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

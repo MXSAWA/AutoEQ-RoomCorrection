@@ -107,6 +107,25 @@ struct PresetView: View {
                         }
                         .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
+                        NavigationLink {
+                            MeasurementHistoryView(
+                                player: player,
+                                isMeasurementBusy: isMeasurementBusy,
+                                onLoadedParameters: { dismiss() }
+                            )
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Label("测量历史", systemImage: "clock.arrow.circlepath")
+                                    .foregroundStyle(StudioTheme.accent)
+                                Text("保存与查看完整测点、曲线和复测档案（预设仅保存十段增益）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 4)
+                            .frame(minHeight: 44, alignment: .leading)
+                        }
+
                         if isReadingImport {
                             HStack(spacing: 10) {
                                 ProgressView().tint(StudioTheme.accent)
@@ -143,7 +162,7 @@ struct PresetView: View {
                         }
                     } footer: {
                         let speakerNote = player.output.map { "与设备名「\($0.name)」" } ?? ""
-                        Text("保存仅存本机（名称、十段增益、时间\(speakerNote)），不存录音、配对码或设备 ID。扫码导入仅读取 Windows 离线「AutoEQ」十段 EQ 码（≤ 2048 字节，电脑联测请用主页右上角入口）；文件导入支持 ≤ 64 KiB 纯文本。均在预览确认后再载入，不读剪贴板、不存相机画面或二维码原文。")
+                        Text("预设仅存本机十段参数\(speakerNote)（不含录音与设备 ID）；完整测点与复测请用「测量历史」。扫码读取 Windows「AutoEQ」十段码（≤ 2048 B，联测用主页右上角），文件支持 ≤ 64 KiB 纯文本，均在预览确认后载入。")
                     }
                     .listRowBackground(Color.white.opacity(0.06))
 
