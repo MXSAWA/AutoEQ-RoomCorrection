@@ -119,14 +119,14 @@ static int RunTransportTest(const char *credPath) {
         FAIL(10, "credential file existed before receiver start");
     }
 
-    // 1. Receiver binds loopback first, then publishes a private 64-byte credential file.
+    // 1. Publish two 32-byte credentials followed by an independent session identifier.
     if (![receiver start]) {
         FAIL(11, "receiver failed to start on %s:%d", MDP_LINK_HOST, MDP_LINK_PORT);
     }
     if (!receiver.listening) {
         FAIL(12, "receiver.listening is NO after start");
     }
-    if (lstat(credPathPtr, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 64) {
+    if (lstat(credPathPtr, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != 64 + sizeof(uint64_t)) {
         FAIL(13, "credential file missing or wrong size after receiver start");
     }
     if ((st.st_mode & 0077) != 0) {

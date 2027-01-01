@@ -140,13 +140,20 @@ static NSURL *_Nullable CredURL(void) {
 
 // Identify an atomically replaced session file without exposing any credential bytes.
 // An abandoned file expires after a crash. Discovery never opens a socket or touches audio.
-static uint64_t FreshSession(const struct stat *st) {
+static uint64_t FreshSession(int fd) {
+    // File birth time can change when modification time moves backwards. Use
+    // an independent public nonce. Discovery never reads the handshake bytes.
+    struct stat st;
     time_t now = time(NULL);
-    if (!S_ISREG(st->st_mode) || st->st_size != MDP_CRED_FILE_BYTES ||
-        st->st_nlink != 1 || now < st->st_mtime || now - st->st_mtime > 6) return 0;
-    uint64_t value = (uint64_t)st->st_ino ^ ((uint64_t)st->st_birthtimespec.tv_sec << 32)
-                   ^ (uint64_t)st->st_birthtimespec.tv_nsec;
-    return value ?: 1;
+    uint64_t sessionID = 0;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_size != MDP_CRED_FILE_BYTES + sizeof(sessionID) ||
+        now < st.st_mtime || now - st.st_mtime > 6) return 0;
+    ssize_t count;
+    do {
+        count = pread(fd, &sessionID, sizeof(sessionID), MDP_CRED_FILE_BYTES);
+    } while (count < 0 && errno == EINTR);
+    return count == sizeof(sessionID) ? sessionID : 0;
 }
 
 /// Read and check the lease on the very same descriptor, including on retries.
@@ -157,9 +164,8 @@ static BOOL ReadCredFile(uint8_t out[MDP_CRED_FILE_BYTES], uint64_t sessionID) {
     if (!path || !path[0]) return NO;
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return NO;
-    struct stat st;
     BOOL ok = NO;
-    if (sessionID && fstat(fd, &st) == 0 && FreshSession(&st) == sessionID) {
+    if (sessionID && FreshSession(fd) == sessionID) {
         size_t off = 0;
         while (off < MDP_CRED_FILE_BYTES) {
             ssize_t r = read(fd, out + off, MDP_CRED_FILE_BYTES - off);
@@ -229,9 +235,13 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
 
 + (uint64_t)advertisedSessionID {
     NSURL *u = CredURL();
-    struct stat st;
     const char *path = u.fileSystemRepresentation;
-    return path && lstat(path, &st) == 0 ? FreshSession(&st) : 0;
+    if (!path) return 0;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    uint64_t value = FreshSession(fd);
+    close(fd);
+    return value;
 }
 
 - (void)startForSession:(uint64_t)sessionID {
@@ -542,12 +552,16 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
 
     uint8_t cred[MDP_CRED_FILE_BYTES];
     NSURL *u = CredURL();
-    if (!u || SecRandomCopyBytes(kSecRandomDefault, sizeof(cred), cred) != errSecSuccess || !CredsValid(cred)) {
+    uint64_t sessionID = 0;
+    if (!u || SecRandomCopyBytes(kSecRandomDefault, sizeof(sessionID), (uint8_t *)&sessionID) != errSecSuccess ||
+        !sessionID || SecRandomCopyBytes(kSecRandomDefault, sizeof(cred), cred) != errSecSuccess || !CredsValid(cred)) {
         SecureZero(cred, sizeof(cred));
         close(fd);
         return NO;
     }
-    NSMutableData *data = [NSMutableData dataWithBytes:cred length:sizeof(cred)];
+    NSMutableData *data = [NSMutableData dataWithCapacity:sizeof(cred) + sizeof(sessionID)];
+    [data appendBytes:cred length:sizeof(cred)];
+    [data appendBytes:&sessionID length:sizeof(sessionID)];
     NSError *err = nil;
 #if TARGET_OS_OSX && defined(AUTOEQ_LINK_TEST)
     NSDataWritingOptions writeOpts = NSDataWritingAtomic;

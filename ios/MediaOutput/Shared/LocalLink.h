@@ -11,7 +11,7 @@
 //    - Binds / connects to 127.0.0.1 only. Nothing is ever sent to the LAN.
 //    - The receiver binds first; only then does it create two random 32-byte one-time
 //      credentials (SecRandomCopyBytes) and atomically store them in an App Group file
-//      (credentials only, never PCM). The file is removed on stop. The extension only reads it.
+//      (credentials plus a public session identifier, never PCM). Removed on stop, read-only to extension.
 //    - Handshake (off the realtime thread, bounded timeouts, independent of PCM):
 //        sender -> cred1 ; receiver verifies, -> cred2 ; sender verifies; only then PCM flows.
 //      Any failure closes the socket, discards stale samples, and keeps output silent.
@@ -25,7 +25,7 @@ NS_ASSUME_NONNULL_BEGIN
 #define MDP_LINK_PORT 47931
 #define MDP_LINK_HOST "127.0.0.1"
 #define MDP_LINK_APP_GROUP "group.com.mxsawa.AutoEQMobile"
-#define MDP_LINK_CRED_FILE "AutoEQLinkSession.v1"
+#define MDP_LINK_CRED_FILE "AutoEQLinkSession.v2"
 
 /// Sender (extension side). Performs loopback handshake on a private non-realtime queue;
 /// discards buffered samples on disconnect and drops pushes while unauthenticated.
