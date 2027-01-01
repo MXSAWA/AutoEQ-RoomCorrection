@@ -2,6 +2,37 @@ import XCTest
 @testable import AutoEQMobile
 
 final class PresetTests: XCTestCase {
+    func testBluetoothTransferIsShortLivedAndBoundToPhysicalRoute() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let gains: [Float] = [-6, 4, 1, -1, 0, -2, 1, 3, 2, 6]
+        let id = "test-output-private-id"
+        let text = try BluetoothTransfer.copyText(gains: gains, outputID: id, bluetooth: true, now: now)
+        XCTAssertFalse(text.contains(id))
+        XCTAssertNotEqual(text, try BluetoothTransfer.copyText(gains: gains, outputID: id, bluetooth: true, now: now))
+        let preview = try BluetoothTransfer.preview(text, outputID: id, bluetooth: true, now: now.addingTimeInterval(299))
+        XCTAssertEqual(preview.gains, gains)
+        XCTAssertThrowsError(try preview.validate(outputID: id, bluetooth: false, now: now))
+        XCTAssertThrowsError(try preview.validate(outputID: "other", bluetooth: true, now: now))
+        XCTAssertThrowsError(try preview.validate(outputID: id, bluetooth: true, now: now.addingTimeInterval(300)))
+        XCTAssertThrowsError(try BluetoothTransfer.preview(text, outputID: id, bluetooth: true, now: now.addingTimeInterval(-1)))
+        XCTAssertThrowsError(try BluetoothTransfer.preview(text, outputID: nil, bluetooth: true, now: now))
+    }
+
+    func testBluetoothTransferFailsClosedOnInvalidOrEmptyPlans() throws {
+        for values: [Float] in [[1], Array(repeating: 0, count: 10), Array(repeating: 6.1, count: 10),
+                               Array(repeating: Float.nan, count: 10)] {
+            XCTAssertThrowsError(try BluetoothTransfer.copyText(gains: values, outputID: "a", bluetooth: true))
+        }
+        let gains: [Float] = Array(repeating: -1, count: 10)
+        XCTAssertThrowsError(try BluetoothTransfer.copyText(gains: gains, outputID: "a", bluetooth: false))
+        XCTAssertThrowsError(try BluetoothTransfer.copyText(gains: gains, outputID: " ", bluetooth: true))
+        let text = try BluetoothTransfer.copyText(gains: gains, outputID: "a", bluetooth: true)
+        for invalid in ["", "AutoEQ.Bluetooth.1 {}", text + String(repeating: " ", count: 2049),
+                        text.replacingOccurrences(of: "Bluetooth.1", with: "Bluetooth.2")] {
+            XCTAssertThrowsError(try BluetoothTransfer.preview(invalid, outputID: "a", bluetooth: true))
+        }
+    }
+
     private var folder: URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
 
     @MainActor

@@ -57,7 +57,10 @@ struct PresetView: View {
     @State private var activeSheet: ActiveSheet?
     @State private var pendingLoad: PendingPresetLoad?
 
-    init(player: LocalPlayer, isMeasurementBusy: Bool = false) {
+    @State private var openScannerOnce: Bool
+
+    init(player: LocalPlayer, isMeasurementBusy: Bool = false, startWithScanner: Bool = false) {
+        _openScannerOnce = State(initialValue: startWithScanner)
         self.player = player
         self.isMeasurementBusy = isMeasurementBusy
     }
@@ -162,7 +165,7 @@ struct PresetView: View {
                         }
                     } footer: {
                         let speakerNote = player.output.map { "与设备名「\($0.name)」" } ?? ""
-                        Text("预设仅存本机十段参数\(speakerNote)（不含录音与设备 ID）；完整测点与复测请用「测量历史」。扫码读取 Windows「AutoEQ」十段码（≤ 2048 B，联测用主页右上角），文件支持 ≤ 64 KiB 纯文本，均在预览确认后载入。")
+                        Text("预设仅存本机十段参数\(speakerNote)（不含录音与设备 ID）；完整测点与复测请用「测量历史」。扫码读取 Windows「AutoEQ」十段码（≤ 2048 B，联测请在主页扫码菜单选择「连接电脑测量」），文件支持 ≤ 64 KiB 纯文本，均在预览确认后载入。")
                     }
                     .listRowBackground(Color.white.opacity(0.06))
 
@@ -199,6 +202,12 @@ struct PresetView: View {
             .toolbar { Button("完成") { dismiss() } }
             .onAppear {
                 if !isLocked { player.refreshOutput() }
+            }
+            .task {
+                guard openScannerOnce else { return }
+                openScannerOnce = false
+                await Task.yield()
+                if !Task.isCancelled && !isLocked { startQRImport() }
             }
             .onDisappear {
                 cancelImportRead()
@@ -516,7 +525,7 @@ private struct ParametricEQQRScannerSheet: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("仅读取本地二维码文本并在预览确认后载入，不联网、不打开链接。电脑联测请返回主页点右上角扫码。")
+                        Text("仅读取本地二维码文本并在预览确认后载入，不联网、不打开链接。电脑联测请在主页的扫码菜单选择「连接电脑测量」。")
                             .font(.caption)
                             .foregroundStyle(StudioTheme.muted)
                             .fixedSize(horizontal: false, vertical: true)
@@ -528,10 +537,6 @@ private struct ParametricEQQRScannerSheet: View {
                     .padding(.top, 10)
 
                     Spacer(minLength: 12)
-
-                    Button("取消") { onCancel() }
-                        .buttonStyle(StudioPrimaryButtonStyle(fullWidth: false))
-                        .padding(.bottom, 20)
                 }
             }
             .navigationTitle("扫码导入十段 EQ")
@@ -611,8 +616,6 @@ private struct ParametricEQPreviewSheet: View {
                         }
 
                         AdaptiveActionRow(spacing: 8) {
-                            Button("取消") { dismiss() }
-                                .buttonStyle(StudioGlassButtonStyle())
                             Button {
                                 handleConfirmTap()
                             } label: {

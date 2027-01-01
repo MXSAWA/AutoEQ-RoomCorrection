@@ -164,17 +164,15 @@ struct MeasurementCard: View {
     }
 
     private var layerToggleBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 10) {
-                layerChip(title: isMultiPoint ? "区域初测" : "实测", color: StudioTheme.accent, active: $showMeasured)
-                layerChip(title: "目标", color: StudioTheme.amber, active: $showTarget)
-                layerChip(title: isMultiPoint ? "区域预估" : "预估", color: .white.opacity(0.85), active: $showPredicted)
-                if verification != nil {
-                    layerChip(title: "主听位复测", color: StudioTheme.sky, active: $showVerified)
-                }
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 8)], spacing: 8) {
+            layerChip(title: isMultiPoint ? "区域初测" : "实测", color: StudioTheme.accent, active: $showMeasured)
+            layerChip(title: "目标", color: StudioTheme.amber, active: $showTarget)
+            layerChip(title: isMultiPoint ? "区域预估" : "预估", color: .white.opacity(0.85), active: $showPredicted)
+            if verification != nil {
+                layerChip(title: "主听位复测", color: StudioTheme.sky, active: $showVerified)
             }
-            .padding(.vertical, 2)
         }
+        .padding(.vertical, 2)
     }
 
     private func layerChip(title: String, color: Color, active: Binding<Bool>) -> some View {
@@ -188,9 +186,11 @@ struct MeasurementCard: View {
                 Text(title)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(active.wrappedValue ? Color.primary : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 12)
-            .frame(minHeight: 38)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: 44)
             .background(active.wrappedValue ? color.opacity(0.16) : Color.white.opacity(0.06), in: Capsule())
             .overlay(
                 Capsule()
