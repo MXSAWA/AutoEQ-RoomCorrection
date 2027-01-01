@@ -6,6 +6,133 @@ final class AuditionLevelTests: XCTestCase {
 
     // MARK: - BS.1770 K-Weighting Numeric Verification
 
+    @MainActor
+    func testPlayerPreparesFromAnchorWithoutStartingOutputAndPreservesPlan() async throws {
+        let output = LocalPlayer.Output(id: "one", name: "Test", isBluetooth: true)
+        var captured: AuditionLevel.Request?
+        let player = LocalPlayer(levelMatcher: { request in
+            captured = request
+            return .combine(originalLKFS: -20, correctedLKFS: -23,
+                            compareMode: request.compareMode, analyzedSeconds: 4)
+        }, outputProvider: { output })
+        player.setBand(0, 4)
+        player.setAuditionMode(.original)
+        player.selectBuiltIn(.chords)
+        player.seek(to: 1)
+        let initial = player.preampDB
+        let original = player.gains
+        let task = try XCTUnwrap(player.startBlindTest(compareMode: .bassOnly))
+        XCTAssertEqual(player.blindTest?.isPreparing, true)
+        player.auditionBlindSlot(.first)
+        player.voteBlind(choiceSlot: .first)
+        XCTAssertNil(player.blindTest?.activeSlot)
+        XCTAssertFalse(player.isPlaying)
+        player.setLoop(false)
+        player.setBand(0, -2)
+        await task.value
+        XCTAssertEqual(captured, .init(source: .builtin(.chords), startTime: 1, gains: original,
+                                       compareMode: .bassOnly, loop: true))
+        XCTAssertEqual(player.blindTest?.canAudition, true)
+        XCTAssertEqual(player.blindTest?.extraGainDB(for: .original), -3)
+        XCTAssertEqual(player.blindTest?.extraGainDB(for: .bassOnly), 0)
+        XCTAssertNil(player.blindTest?.resultLevelSummary)
+        XCTAssertFalse(player.isPlaying)
+        player.cancelBlindTest()
+        XCTAssertEqual(player.auditionMode, .original)
+        XCTAssertEqual(player.preampDB, initial)
+        XCTAssertEqual(player.gains, original)
+        XCTAssertNil(player.blindTest)
+    }
+
+    @MainActor
+    func testLateLevelResultAfterCancelCannotReplaceNewSession() async throws {
+        let (stream, start) = AsyncStream<Void>.makeStream()
+        var waiting: CheckedContinuation<AuditionLevel, Never>?
+        var calls = 0
+        let player = LocalPlayer(levelMatcher: { request in
+            calls += 1
+            if calls == 1 {
+                return await withCheckedContinuation { continuation in
+                    waiting = continuation
+                    start.yield(())
+                }
+            }
+            return .unavailable(.silentOrBelowGate, compareMode: request.compareMode)
+        }, outputProvider: { nil })
+        let old = try XCTUnwrap(player.startBlindTest(compareMode: .full))
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+        start.finish()
+        player.cancelBlindTest()
+        let new = try XCTUnwrap(player.startBlindTest(compareMode: .bassOnly))
+        waiting?.resume(returning: .combine(originalLKFS: -17, correctedLKFS: -14,
+                                            compareMode: .full, analyzedSeconds: 1))
+        await old.value
+        await new.value
+        XCTAssertEqual(player.blindTest?.compareMode, .bassOnly)
+        XCTAssertEqual(player.blindTest?.canAudition, false)
+        XCTAssertEqual(player.blindTest?.isUnavailablePendingChoice, true)
+        player.continueBlindWithoutMatching()
+        XCTAssertEqual(player.blindTest?.canAudition, true)
+        XCTAssertEqual(player.blindTest?.extraGainDB(for: .bassOnly), 0)
+        XCTAssertNil(player.blindTest?.matchedLevel)
+        XCTAssertFalse(player.isPlaying)
+        player.close()
+        XCTAssertFalse(player.isBlindSessionActive)
+    }
+
+    @MainActor
+    func testRouteOrSourceChangeDuringAnalysisInvalidatesBlindTest() async throws {
+        var route: LocalPlayer.Output? = .init(id: "a", name: "Same", isBluetooth: true)
+        let player = LocalPlayer(levelMatcher: { request in
+            .combine(originalLKFS: -20, correctedLKFS: -19, compareMode: request.compareMode, analyzedSeconds: 3)
+        }, outputProvider: { route })
+        let switched = try XCTUnwrap(player.startBlindTest())
+        route = .init(id: "b", name: "Same", isBluetooth: true)
+        await switched.value
+        XCTAssertNil(player.blindTest)
+        let switchedTransport = try XCTUnwrap(player.startBlindTest())
+        route = .init(id: "b", name: "Same", isBluetooth: false)
+        player.refreshOutput()
+        await switchedTransport.value
+        XCTAssertNil(player.blindTest)
+        let changed = try XCTUnwrap(player.startBlindTest())
+        player.selectBuiltIn(.chords)
+        await changed.value
+        XCTAssertNil(player.blindTest)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    func testPreparationRealProgressAndThreeRoundSummary() {
+        var test = BlindTest(compareMode: .full, roundOrders: [true, false, true], levelState: .preparing)
+        XCTAssertFalse(test.canAudition)
+        test.markHeard(.first)
+        XCTAssertTrue(test.heardSlots.isEmpty)
+        test.applyLevelResult(.combine(originalLKFS: -21, correctedLKFS: -18, compareMode: .full, analyzedSeconds: 6))
+        XCTAssertEqual(test.extraGainDB(for: .full), -3)
+        XCTAssertEqual(test.extraGainDB(for: .original), 0)
+        XCTAssertEqual(test.extraGainDB(for: .bassOnly), 0)
+        for _ in 0..<3 {
+            XCTAssertNil(test.resultLevelSummary)
+            XCTAssertFalse(test.canVote)
+            _ = test.select(.first)
+            for elapsed in [Double.nan, .infinity, -1, 0.599] {
+                test.recordListenProgress(for: .first, elapsedSeconds: elapsed)
+            }
+            test.recordListenProgress(for: .second, elapsedSeconds: 1)
+            XCTAssertTrue(test.heardSlots.isEmpty)
+            test.recordListenProgress(for: .first, elapsedSeconds: 0.6)
+            _ = test.select(.second)
+            XCTAssertFalse(test.canVote)
+            test.recordListenProgress(for: .second, elapsedSeconds: 0.61)
+            XCTAssertTrue(test.submit(choiceSlot: .first))
+        }
+        XCTAssertEqual(test.correctedVotes, 2)
+        XCTAssertTrue(test.isFinished)
+        XCTAssertNotNil(test.resultLevelSummary)
+        XCTAssertFalse(test.canAudition)
+    }
+
     func testBS1770LoudnessAt48kHzMatchesDesktopReference() throws {
         let rate = 48_000.0
         let cases: [(hz: Double, expectedLKFS: Double)] = [

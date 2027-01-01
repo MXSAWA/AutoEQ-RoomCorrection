@@ -278,8 +278,8 @@ struct AuditionLevel: Equatable, Sendable {
         guard frameCount > 0, channels.allSatisfy({ $0.count == frameCount }) else {
             return nil
         }
-        let blockLength = Int((minimumExcerptSeconds * sampleRate).rounded())
-        guard frameCount >= blockLength,
+        let minFrames = minimumFrames(for: sampleRate)
+        guard frameCount >= minFrames,
               var meter = BS1770Meter(sampleRate: sampleRate, channelCount: channels.count) else {
             return nil
         }
@@ -318,7 +318,10 @@ struct AuditionLevel: Equatable, Sendable {
               !format.isInterleaved else {
             return .failure(.unsupportedFormat)
         }
-        let minFrames = AVAudioFrameCount(Int((minimumExcerptSeconds * sampleRate).rounded()))
+        if let floor = globalGainFloor, !floor.isFinite {
+            return .failure(.nonFiniteSignal)
+        }
+        let minFrames = AVAudioFrameCount(minimumFrames(for: sampleRate))
         guard totalFrames >= minFrames else {
             return .failure(.tooShort)
         }
@@ -372,7 +375,7 @@ struct AuditionLevel: Equatable, Sendable {
         var rendered: AVAudioFrameCount = 0
         var stalledRetries = 0
         var iterations = 0
-        let maxIterations = Int(totalFrames / maxFrames) + 64
+        let maxIterations = max(2048, Int(totalFrames / 128) + 64)
 
         while rendered < totalFrames {
             if isCancelled() { return .failure(.cancelled) }
@@ -392,7 +395,9 @@ struct AuditionLevel: Equatable, Sendable {
             case .success:
                 stalledRetries = 0
                 let produced = outBuffer.frameLength
-                guard produced > 0, let channelData = outBuffer.floatChannelData else {
+                guard produced > 0,
+                      outBuffer.format.channelCount == renderFormat.channelCount,
+                      let channelData = outBuffer.floatChannelData else {
                     return .failure(.renderFailed)
                 }
                 let usable = Int(min(produced, totalFrames - rendered))
@@ -439,7 +444,7 @@ struct AuditionLevel: Equatable, Sendable {
         let sampleRate = AuditionTrack.sampleRate
         let mono = track.samples(sampleRate: Int(sampleRate.rounded()))
         let totalFrames = mono.count
-        let minFrames = Int((minimumExcerptSeconds * sampleRate).rounded())
+        let minFrames = minimumFrames(for: sampleRate)
         let maxFrames = Int((maximumExcerptSeconds * sampleRate).rounded())
         guard totalFrames >= minFrames else {
             return .failure(.tooShort)
@@ -451,14 +456,19 @@ struct AuditionLevel: Equatable, Sendable {
         if loop {
             let wrapped = startTime.truncatingRemainder(dividingBy: duration)
             let normalized = wrapped < 0 ? wrapped + duration : wrapped
-            let candidate = max(0, Int((normalized * sampleRate).rounded()))
-            startFrame = candidate >= totalFrames ? 0 : candidate
+            guard normalized.isFinite else { return .failure(.invalidSource) }
+            let rawCandidate = (normalized * sampleRate).rounded()
+            guard rawCandidate.isFinite, rawCandidate >= 0 else { return .failure(.invalidSource) }
+            let candidate = rawCandidate >= Double(totalFrames) ? 0 : Int(rawCandidate)
+            startFrame = candidate
             targetFrames = min(totalFrames, maxFrames)
         } else {
             guard startTime < duration else { return .failure(.tooShort) }
-            let candidate = Int((startTime * sampleRate).rounded())
-            guard candidate < totalFrames else { return .failure(.tooShort) }
-            startFrame = candidate
+            let rawCandidate = (startTime * sampleRate).rounded()
+            guard rawCandidate.isFinite, rawCandidate >= 0, rawCandidate < Double(totalFrames) else {
+                return .failure(.tooShort)
+            }
+            startFrame = Int(rawCandidate)
             targetFrames = min(totalFrames - startFrame, maxFrames)
         }
 
@@ -531,7 +541,7 @@ struct AuditionLevel: Equatable, Sendable {
         }
 
         let totalFrames = file.length
-        let minFrames = AVAudioFramePosition(Int((minimumExcerptSeconds * sampleRate).rounded()))
+        let minFrames = AVAudioFramePosition(minimumFrames(for: sampleRate))
         let maxFrames = AVAudioFramePosition(Int((maximumExcerptSeconds * sampleRate).rounded()))
         guard totalFrames >= minFrames else {
             return .failure(.tooShort)
@@ -543,14 +553,21 @@ struct AuditionLevel: Equatable, Sendable {
         if loop {
             let wrapped = startTime.truncatingRemainder(dividingBy: duration)
             let normalized = wrapped < 0 ? wrapped + duration : wrapped
-            let candidate = max(0, AVAudioFramePosition((normalized * sampleRate).rounded()))
+            guard normalized.isFinite else { return .failure(.invalidSource) }
+            let rawCandidate = (normalized * sampleRate).rounded()
+            guard rawCandidate.isFinite, rawCandidate >= 0 else { return .failure(.invalidSource) }
+            let candidate: AVAudioFramePosition = rawCandidate >= Double(totalFrames)
+                ? 0
+                : AVAudioFramePosition(rawCandidate)
             startFrame = candidate >= totalFrames ? 0 : candidate
             targetFrames = min(totalFrames, maxFrames)
         } else {
             guard startTime < duration else { return .failure(.tooShort) }
-            let candidate = AVAudioFramePosition((startTime * sampleRate).rounded())
-            guard candidate < totalFrames else { return .failure(.tooShort) }
-            startFrame = candidate
+            let rawCandidate = (startTime * sampleRate).rounded()
+            guard rawCandidate.isFinite, rawCandidate >= 0, rawCandidate < Double(totalFrames) else {
+                return .failure(.tooShort)
+            }
+            startFrame = AVAudioFramePosition(rawCandidate)
             targetFrames = min(totalFrames - startFrame, maxFrames)
         }
 
@@ -571,7 +588,7 @@ struct AuditionLevel: Equatable, Sendable {
         var written = 0
         var didWrap = false
         var iterations = 0
-        let maxIterations = (targetCount / Int(chunkCapacity)) + 32
+        let maxIterations = max(2048, (targetCount / 128) + 64)
 
         while written < targetCount {
             if isCancelled() { return .failure(.cancelled) }
@@ -579,7 +596,9 @@ struct AuditionLevel: Equatable, Sendable {
             guard iterations <= maxIterations else { return .failure(.renderFailed) }
 
             let remainingTarget = targetCount - written
-            let remainingInFile = totalFrames - file.framePosition
+            let currentPos = file.framePosition
+            guard currentPos >= 0 else { return .failure(.renderFailed) }
+            let remainingInFile = totalFrames - currentPos
             if remainingInFile <= 0 {
                 if loop && !didWrap && startFrame > 0 {
                     didWrap = true
@@ -638,6 +657,11 @@ struct AuditionLevel: Equatable, Sendable {
 
     private static func isSupportedSampleRate(_ sampleRate: Double) -> Bool {
         sampleRate.isFinite && sampleRate >= minimumSampleRate && sampleRate <= maximumSampleRate
+    }
+
+    private static func minimumFrames(for sampleRate: Double) -> Int {
+        max(Int((minimumExcerptSeconds * sampleRate).rounded()),
+            Int(ceil(minimumExcerptSeconds * sampleRate)))
     }
 
     private static func normalizeNonPositive(_ value: Float) -> Float {

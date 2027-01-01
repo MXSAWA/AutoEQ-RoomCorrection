@@ -1177,7 +1177,7 @@ struct PlayerView: View {
                     label: { $0.shortLabel }
                 )
             } else {
-                Label("盲听进行中：已隐藏方案标签，各对比方案保持相同前级余量。", systemImage: "eye.slash")
+                Label("盲听中，方案身份已隐藏。请在下方切换试听。", systemImage: "eye.slash")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.accent)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1283,7 +1283,20 @@ struct PlayerView: View {
 
     @ViewBuilder
     private func activeABBlindBody(_ blind: BlindTest) -> some View {
-        Text("每轮随机隐藏原声与校正映射，起播位置与前级余量完全一致。两段各听满 ≥ 0.6 秒后解锁投票。")
+        if blind.isPreparing {
+            ProgressView("正在估计同一片段的响度差…").font(.caption)
+        } else if blind.isUnavailablePendingChoice {
+            Text(blind.levelState.unavailableLevel?.statusSummary ?? "暂时无法估计响度差。")
+                .font(.caption).foregroundStyle(StudioTheme.amber)
+            Button("使用相同前级余量继续") { player.continueBlindWithoutMatching() }
+                .buttonStyle(StudioGlassButtonStyle())
+        } else {
+            Text(blind.matchedLevel != nil ? "已按片段估计并减小音量差。"
+                 : "两段使用相同前级余量，听感音量可能不同。")
+                .font(.caption).foregroundStyle(StudioTheme.accent)
+        }
+
+        Text("每轮随机排列，从同一位置起播。两段各听至少 0.6 秒后再选偏好。")
             .font(.caption)
             .foregroundStyle(StudioTheme.muted)
             .fixedSize(horizontal: false, vertical: true)
@@ -1301,6 +1314,7 @@ struct PlayerView: View {
                 .buttonStyle(StudioGlassButtonStyle(active: active || heard))
             }
         }
+        .disabled(!blind.canAudition)
 
         AdaptiveActionRow(spacing: 8) {
             Button("偏好方案 1") { player.voteBlind(choiceSlot: .first) }
@@ -1361,7 +1375,7 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var idleABBlindBody: some View {
-        Text("排除视觉与心理预期干扰，客观检验当前方案在参考音频上的实际改善。")
+        Text("用同一段音频比较原声和校正。开始前会估计响度差，仅在盲听时降低较响一方的音量。")
             .font(.caption)
             .foregroundStyle(StudioTheme.muted)
             .fixedSize(horizontal: false, vertical: true)
@@ -1375,7 +1389,7 @@ struct PlayerView: View {
         Button {
             player.startBlindTest(compareMode: blindCompareMode)
         } label: {
-            Label("开始三轮双盲校验", systemImage: "shuffle")
+            Label("开始三轮盲听", systemImage: "shuffle")
         }
         .buttonStyle(StudioGlassButtonStyle(active: hasNonZeroEQ && player.canPlay))
         .disabled(!hasNonZeroEQ || !player.canPlay)
@@ -1392,6 +1406,9 @@ struct PlayerView: View {
                 Text("最近一次三轮盲听统计").font(.caption.bold()).foregroundStyle(StudioTheme.accent)
                 Text(result.resultHeadline).font(.subheadline.weight(.semibold).monospacedDigit())
                 Text(result.conclusion).font(.caption).foregroundStyle(StudioTheme.muted)
+                if let summary = result.resultLevelSummary {
+                    Text(summary).font(.caption2).foregroundStyle(StudioTheme.muted)
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
