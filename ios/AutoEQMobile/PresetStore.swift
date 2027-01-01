@@ -1,5 +1,69 @@
 import Foundation
 import Combine
+import CryptoKit
+
+/// An explicit same-phone transfer. The salted route check prevents accidental cross-device use.
+/// This is a user-reviewed clipboard payload, not proof of who created it.
+struct BluetoothTransfer: Codable, Equatable, Sendable {
+    static let lifetime: TimeInterval = 300
+    private static let prefix = "AutoEQ.Bluetooth.1 "
+    private let started: TimeInterval
+    private let nonce: UUID
+    private let route: Data
+    let gains: [Float]
+
+    enum Issue: LocalizedError {
+        case invalid, expired, bluetooth, mismatch, noCorrection
+
+        var errorDescription: String? {
+            switch self {
+            case .invalid: return "只支持普通版「复制到 AutoEQ 接收端」生成的方案。"
+            case .expired: return "这份方案已过期，请返回普通版重新复制。"
+            case .bluetooth: return "请先选择已调音的蓝牙音箱作为唯一的立体声输出。"
+            case .mismatch: return "无法确认是同一台蓝牙音箱。请核对输出后重新复制，或在接收端直接调音。"
+            case .noCorrection: return "请先完成调音，确认十段增益有效。"
+            }
+        }
+    }
+
+    private static func fingerprint(_ outputID: String, nonce: UUID) -> Data {
+        Data(SHA256.hash(data: Data("AutoEQ/1/\(nonce.uuidString)/\(outputID)".utf8)))
+    }
+
+    private static func requireBluetooth(_ id: String?, _ bluetooth: Bool) throws -> String {
+        guard bluetooth, let id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw Issue.bluetooth
+        }
+        return id
+    }
+
+    static func copyText(gains: [Float], outputID: String?, bluetooth: Bool, now: Date = Date()) throws -> String {
+        let id = try requireBluetooth(outputID, bluetooth)
+        let nonce = UUID()
+        let plan = Self(started: now.timeIntervalSince1970, nonce: nonce,
+                        route: fingerprint(id, nonce: nonce), gains: gains)
+        try plan.validate(outputID: outputID, bluetooth: bluetooth, now: now)
+        return prefix + String(decoding: try JSONEncoder().encode(plan), as: UTF8.self)
+    }
+
+    static func preview(_ text: String, outputID: String?, bluetooth: Bool, now: Date = Date()) throws -> Self {
+        guard text.utf8.count <= 2048, text.hasPrefix(prefix),
+              let plan = try? JSONDecoder().decode(Self.self, from: Data(text.dropFirst(prefix.count).utf8))
+        else { throw Issue.invalid }
+        try plan.validate(outputID: outputID, bluetooth: bluetooth, now: now)
+        return plan
+    }
+
+    func validate(outputID: String?, bluetooth: Bool, now: Date = Date()) throws {
+        let id = try Self.requireBluetooth(outputID, bluetooth)
+        let age = now.timeIntervalSince1970 - started
+        guard age.isFinite, age >= 0, age < Self.lifetime else { throw Issue.expired }
+        guard route == Self.fingerprint(id, nonce: nonce) else { throw Issue.mismatch }
+        guard gains.count == EQPlan.centers.count,
+              gains.allSatisfy({ $0.isFinite && (-6...6).contains($0) }),
+              gains.contains(where: { abs($0) >= 0.05 }) else { throw Issue.noCorrection }
+    }
+}
 
 /// AutoEQ 纯英文 ParametricEQ.txt 严格子集解码与预览模型（可独立测试）。
 struct ParametricEQImport: Equatable, Sendable {

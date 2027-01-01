@@ -84,6 +84,8 @@ struct PlayerView: View {
     @State private var tab: Tab
     @State private var importing = false
     @State private var presets = false
+    @State private var scanFromMenu = false
+    @State private var transferNotice: String?
     @State private var pendingMeasure: PendingMeasurement?
     @State private var confirmAutoTune = false
     @State private var autoTuneFeedback: (outcome: LocalPlayer.AutoTuneOutcome, text: String)?
@@ -102,6 +104,7 @@ struct PlayerView: View {
         let outputName: String
     }
 
+    @State private var transferPreview: BluetoothTransfer?
     @State private var mediaRequest: MediaOutputRequest?
     @State private var mediaNotice: String?
     #endif
@@ -156,7 +159,16 @@ struct PlayerView: View {
                 .tag(Tab.report)
         }
         .tint(StudioTheme.accent)
-        .sheet(isPresented: $presets) { PresetView(player: player, isMeasurementBusy: calibration.busy) }
+        .sheet(isPresented: $presets, onDismiss: { scanFromMenu = false }) {
+            PresetView(player: player, isMeasurementBusy: calibration.busy, startWithScanner: scanFromMenu)
+        }
+        .onChange(of: player.output) { _, _ in
+            transferNotice = nil
+            #if AUTOEQ_MEDIA_OUTPUT
+            transferPreview = nil
+            #endif
+        }
+        .onChange(of: player.gains) { _, _ in transferNotice = nil }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio]) { result in
             if case .success(let url) = result { player.load(url) }
         }
@@ -302,16 +314,29 @@ struct PlayerView: View {
                     .disabled(isNavigationLocked)
                     .accessibilityLabel("预设库，保存、切换或导入参数")
 
-                    if let onOpenCompanion {
+                    Menu {
                         Button {
+                            guard !isNavigationLocked else { return }
                             ambientMeter.stop()
-                            onOpenCompanion()
+                            scanFromMenu = true
+                            presets = true
                         } label: {
-                            Image(systemName: "qrcode.viewfinder")
+                            Label("扫码导入十段 EQ", systemImage: "slider.horizontal.3")
                         }
-                        .disabled(isNavigationLocked)
-                        .accessibilityLabel("连接电脑测量")
+                        if let onOpenCompanion {
+                            Button {
+                                guard !isNavigationLocked else { return }
+                                ambientMeter.stop()
+                                onOpenCompanion()
+                            } label: {
+                                Label("连接电脑测量", systemImage: "desktopcomputer")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
                     }
+                    .disabled(isNavigationLocked)
+                    .accessibilityLabel("扫码，导入 EQ 或连接电脑")
                 }
             }
         }
@@ -321,7 +346,7 @@ struct PlayerView: View {
         #if AUTOEQ_MEDIA_OUTPUT
         return "应用内调音与试听作用于参考信号和本地音频，不修改原文件。其他 App 音乐可在「应用」导出 ParametricEQ.txt 给兼容接收器；自带接收面板为实验原型（未通过真机与分发验证），不保证兼容所有第三方 App。"
         #else
-        return "本版提供应用内调音、试听，并在「应用」导出 ParametricEQ.txt 给兼容的外部 EQ 接收器；不修改原文件，也不直接接管系统声音。"
+        return "测量、试听和复测都能在本机完成。要让其他 App 使用 EQ，请到「应用」查看可用的输出方式。"
         #endif
     }
 
@@ -1177,7 +1202,7 @@ struct PlayerView: View {
                     label: { $0.shortLabel }
                 )
             } else {
-                Label("盲听进行中：已隐藏方案标签，各对比方案保持相同前级余量。", systemImage: "eye.slash")
+                Label("盲听中，方案身份已隐藏。请在下方切换试听。", systemImage: "eye.slash")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.accent)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1283,7 +1308,20 @@ struct PlayerView: View {
 
     @ViewBuilder
     private func activeABBlindBody(_ blind: BlindTest) -> some View {
-        Text("每轮随机隐藏原声与校正映射，起播位置与前级余量完全一致。两段各听满 ≥ 0.6 秒后解锁投票。")
+        if blind.isPreparing {
+            ProgressView("正在估计同一片段的响度差…").font(.caption)
+        } else if blind.isUnavailablePendingChoice {
+            Text(blind.levelState.unavailableLevel?.statusSummary ?? "暂时无法估计响度差。")
+                .font(.caption).foregroundStyle(StudioTheme.amber)
+            Button("使用相同前级余量继续") { player.continueBlindWithoutMatching() }
+                .buttonStyle(StudioGlassButtonStyle())
+        } else {
+            Text(blind.matchedLevel != nil ? "已按片段估计并减小音量差。"
+                 : "两段使用相同前级余量，听感音量可能不同。")
+                .font(.caption).foregroundStyle(StudioTheme.accent)
+        }
+
+        Text("每轮随机排列，从同一位置起播。两段各听至少 0.6 秒后再选偏好。")
             .font(.caption)
             .foregroundStyle(StudioTheme.muted)
             .fixedSize(horizontal: false, vertical: true)
@@ -1301,6 +1339,7 @@ struct PlayerView: View {
                 .buttonStyle(StudioGlassButtonStyle(active: active || heard))
             }
         }
+        .disabled(!blind.canAudition)
 
         AdaptiveActionRow(spacing: 8) {
             Button("偏好方案 1") { player.voteBlind(choiceSlot: .first) }
@@ -1361,7 +1400,7 @@ struct PlayerView: View {
 
     @ViewBuilder
     private var idleABBlindBody: some View {
-        Text("排除视觉与心理预期干扰，客观检验当前方案在参考音频上的实际改善。")
+        Text("用同一段音频比较原声和校正。开始前会估计响度差，仅在盲听时降低较响一方的音量。")
             .font(.caption)
             .foregroundStyle(StudioTheme.muted)
             .fixedSize(horizontal: false, vertical: true)
@@ -1375,7 +1414,7 @@ struct PlayerView: View {
         Button {
             player.startBlindTest(compareMode: blindCompareMode)
         } label: {
-            Label("开始三轮双盲校验", systemImage: "shuffle")
+            Label("开始三轮盲听", systemImage: "shuffle")
         }
         .buttonStyle(StudioGlassButtonStyle(active: hasNonZeroEQ && player.canPlay))
         .disabled(!hasNonZeroEQ || !player.canPlay)
@@ -1392,6 +1431,9 @@ struct PlayerView: View {
                 Text("最近一次三轮盲听统计").font(.caption.bold()).foregroundStyle(StudioTheme.accent)
                 Text(result.resultHeadline).font(.subheadline.weight(.semibold).monospacedDigit())
                 Text(result.conclusion).font(.caption).foregroundStyle(StudioTheme.muted)
+                if let summary = result.resultLevelSummary {
+                    Text(summary).font(.caption2).foregroundStyle(StudioTheme.muted)
+                }
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1453,12 +1495,12 @@ struct PlayerView: View {
             #if AUTOEQ_MEDIA_OUTPUT
             mediaOutputCard
             #else
-            Text("本版支持应用内调音、试听，并导出 ParametricEQ.txt 或复制纯参数给兼容的外部 EQ 接收器；不支持直接接管其他 App 音频。")
-                .font(.caption2)
-                .foregroundStyle(StudioTheme.muted)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 2)
+            if #available(iOS 27.0, *) {
+                bluetoothTransferCard
+            } else {
+                Text("本版校正作用于应用内播放与复测。其他播放器可使用下方导出功能。")
+                    .font(.caption).foregroundStyle(StudioTheme.muted)
+            }
             #endif
             ExternalEQCard(
                 gains: player.gains,
@@ -1527,8 +1569,99 @@ struct PlayerView: View {
         }
     }
 
+    #if !AUTOEQ_MEDIA_OUTPUT
+    private var bluetoothTransferCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            StudioCardHeader(title: "用当前音箱播放其他 App", systemImage: "hifispeaker.2",
+                             telemetry: "需授权组件", telemetryColor: StudioTheme.amber)
+            Text("普通版本身只处理应用内音频。跨 App 试验需要另装已授权的「AutoEQ 接收端」和「AutoEQ 输出组件」。")
+                .font(.caption).foregroundStyle(StudioTheme.muted)
+            if let output = player.output, output.isBluetooth, !output.id.isEmpty, hasNonZeroEQ {
+                Text("保持「\(output.name)」连接。复制后，5 分钟内在接收端的「应用」页粘贴。只传十段参数和临时设备校验值。")
+                    .font(.caption).foregroundStyle(StudioTheme.muted)
+                Button {
+                    guard !isNavigationLocked else { return }
+                    player.refreshOutput()
+                    guard player.output == output else {
+                        transferNotice = "输出已变更，请重新确认音箱。"
+                        return
+                    }
+                    do {
+                        let now = Date()
+                        let text = try BluetoothTransfer.copyText(gains: player.gains, outputID: output.id,
+                                                                  bluetooth: output.isBluetooth, now: now)
+                        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]],
+                            options: [.localOnly: true, .expirationDate: now.addingTimeInterval(BluetoothTransfer.lifetime)])
+                        transferNotice = "已复制到本机剪贴板。此操作不会启动系统播放。"
+                    } catch {
+                        transferNotice = error.localizedDescription
+                    }
+                } label: {
+                    Label("复制到 AutoEQ 接收端", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(StudioGlassButtonStyle(active: true))
+                .disabled(isNavigationLocked)
+            } else {
+                Text("连接目标蓝牙音箱并调音后，可在这里复制方案。")
+                    .font(.caption).foregroundStyle(StudioTheme.muted)
+            }
+            if let transferNotice {
+                Text(transferNotice).font(.caption).foregroundStyle(StudioTheme.accent)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(14)
+        .studioGlassCard()
+    }
+    #endif
+
     #if AUTOEQ_MEDIA_OUTPUT
     // MARK: - iOS 27 Media Output Entry
+
+    private var transferControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            AdaptiveActionRow {
+                Text("从普通版接收方案").font(.subheadline.bold())
+                PasteButton(payloadType: String.self) { values in
+                    guard !isNavigationLocked, mediaRequest == nil else { return }
+                    player.refreshOutput()
+                    transferPreview = nil
+                    do {
+                        guard values.count == 1, let text = values.first else { throw BluetoothTransfer.Issue.invalid }
+                        transferPreview = try BluetoothTransfer.preview(text, outputID: player.output?.id,
+                                                                       bluetooth: player.output?.isBluetooth == true)
+                        transferNotice = nil
+                    } catch {
+                        transferNotice = error.localizedDescription
+                    }
+                }
+                .disabled(isNavigationLocked)
+            }
+            if let transferNotice {
+                Text(transferNotice).font(.caption).foregroundStyle(StudioTheme.amber)
+            }
+            if let plan = transferPreview, let output = player.output {
+                Text("普通版 · \(output.name) · 仅本次接收，不覆盖本机测量")
+                    .font(.caption.bold())
+                Text(transferBandSummary(plan)).font(.caption.monospacedDigit()).foregroundStyle(StudioTheme.muted)
+                AdaptiveActionRow {
+                    Button("使用粘贴的方案") { requestMediaOutput(transferred: plan) }
+                        .buttonStyle(StudioGlassButtonStyle(active: true))
+                    Button("取消") { transferPreview = nil }
+                        .buttonStyle(StudioGlassButtonStyle())
+                }
+                .disabled(isNavigationLocked)
+            }
+        }
+    }
+
+    private func transferBandSummary(_ plan: BluetoothTransfer) -> String {
+        let bands = zip(EQPlan.centers, plan.gains).map { frequency, gain in
+            String(format: "%d Hz %+.1f", Int(frequency), gain)
+        }.joined(separator: "  ·  ")
+        let trim = EQPlan(gains: plan.gains, sampleRate: 48_000).preampDB
+        return String(format: "前级 %.1f dB\n", trim) + bands + "（dB）"
+    }
 
     private var eqReferenceRate: Double? {
         (player.measurement ?? player.verification?.reference).map { Double($0.rate) }
@@ -1554,17 +1687,19 @@ struct PlayerView: View {
         let output = player.output
         return VStack(alignment: .leading, spacing: 10) {
             StudioCardHeader(
-                title: "使用 AutoEQ 播放其他 App 的音乐",
+                title: "跨 App 蓝牙输出",
                 systemImage: "hifispeaker.and.homepodmini",
-                telemetry: guidance == nil ? "可开启" : "未就绪",
+                telemetry: guidance == nil ? "可配置" : "待选择",
                 telemetryColor: guidance == nil ? StudioTheme.accent : StudioTheme.amber
             )
-            Text("实验原型 · 未通过真机与分发验证")
+            Text("需要已授权的「AutoEQ 输出组件」，同机蓝牙回送待实测。")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(StudioTheme.amber)
                 .fixedSize(horizontal: false, vertical: true)
+            transferControls
+            Divider()
             if let output, output.isBluetooth {
-                Text("将绑定当前蓝牙输出「\(output.name)」与完整十段 EQ（含匹配预衰减）。进入面板后需手动点「开启系统音频接收」，再在控制中心选择 AutoEQ。")
+                Text("接收端本地方案将绑定当前蓝牙输出「\(output.name)」与完整十段 EQ（含匹配预衰减）。进入面板后需手动点「开启系统音频接收」，再在控制中心选择 AutoEQ。")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1594,10 +1729,10 @@ struct PlayerView: View {
             Button {
                 requestMediaOutput()
             } label: {
-                Label("使用 AutoEQ 播放其他 App 的音乐", systemImage: "play.circle.fill")
+                Label("使用接收端本地方案", systemImage: "hifispeaker.2.fill")
             }
             .buttonStyle(StudioPrimaryButtonStyle())
-            .disabled(guidance != nil)
+            .disabled(guidance != nil || transferPreview != nil)
 
             if let mediaNotice {
                 Text(mediaNotice)
@@ -1605,7 +1740,7 @@ struct PlayerView: View {
                     .foregroundStyle(StudioTheme.amber)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("实验原型暂不满足公开分发要求，接收时请勿叠加外部 EQ；复测前先在面板点「停止」并切回物理蓝牙音箱，不保证兼容所有第三方 App 与系统声音。")
+            Text("只处理系统交付的兼容媒体音频。避免叠加外部 EQ，复测前请停止接收并切回物理音箱。")
                 .font(.caption2)
                 .foregroundStyle(StudioTheme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1614,7 +1749,7 @@ struct PlayerView: View {
         .studioGlassCard()
     }
 
-    private func requestMediaOutput() {
+    private func requestMediaOutput(transferred: BluetoothTransfer? = nil) {
         guard mediaRequest == nil, !isNavigationLocked else { return }
         guard !presets, !importing, pendingMeasure == nil, !confirmAutoTune,
               !confirmReset, !confirmRefinement else { return }
@@ -1625,6 +1760,20 @@ struct PlayerView: View {
         let gainsBefore = player.gains
         let outputBefore = player.output?.id
         player.refreshOutput()
+        if let transferred {
+            defer { transferPreview = nil }
+            do {
+                guard let output = player.output else { throw BluetoothTransfer.Issue.bluetooth }
+                try transferred.validate(outputID: output.id, bluetooth: output.isBluetooth)
+                guard outputBefore == output.id else { throw BluetoothTransfer.Issue.mismatch }
+                transferNotice = nil
+                mediaRequest = MediaOutputRequest(gains: transferred.gains,
+                                                  outputID: output.id, outputName: output.name)
+            } catch {
+                transferNotice = error.localizedDescription
+            }
+            return
+        }
         if gainsBefore.contains(where: { abs($0) >= 0.05 }),
            !player.gains.contains(where: { abs($0) >= 0.05 }) {
             mediaNotice = "输出设备已变化，原校正方案已失效，请重新测量或载入预设。"
@@ -2839,7 +2988,7 @@ struct ExternalEQCard: View {
                 }
                 Text(amx.requiresZeroReset
                      ? "无正向提升，请在 Audiomaxxer 明确复位为 0.0 dB。"
-                     : "按原负号设为 \(amx.globalGainDisplayText)，避免剪辑或音量偏差。")
+                     : "按原负号设为 \(amx.globalGainDisplayText)，避免削波或音量偏差。")
                     .font(.caption)
                     .foregroundStyle(StudioTheme.muted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -2862,7 +3011,7 @@ struct ExternalEQCard: View {
                 UIPasteboard.general.string = frozenAmx.filterOnlyText
                 feedback = .copiedAudiomaxxerFilters(export: frozenAmx)
             } label: {
-                Label("复制仅 Filter 行（\(amx.filterCount) 段）", systemImage: "doc.on.doc.fill")
+                Label("仅复制滤波器行（\(amx.filterCount) 段）", systemImage: "doc.on.doc.fill")
             }
             .buttonStyle(StudioPrimaryButtonStyle())
             .disabled(!canExport)
@@ -2891,7 +3040,7 @@ struct ExternalEQCard: View {
                 )
 
             Button {} label: {
-                Label("复制仅 Filter 行（当前不可用）", systemImage: "doc.on.doc")
+                Label("仅复制滤波器行（当前不可用）", systemImage: "doc.on.doc")
             }
             .buttonStyle(StudioPrimaryButtonStyle())
             .disabled(true)

@@ -106,6 +106,9 @@ final class LocalPlayer: ObservableObject {
     private var startFrameOffset: AVAudioFramePosition = 0
     private var preBlindMode: EQPlan.AuditionMode = .full
     private var blindAnchorTime: Double = 0
+    private let levelMatcher: @MainActor (AuditionLevel.Request) async -> AuditionLevel
+    private var blindEpoch: UInt64 = 0
+    nonisolated(unsafe) private var blindLevelTask: Task<Void, Never>?
     private var preToneGains: [Float]?
     private var preToneMode: EQPlan.AuditionMode = .full
     private var toneAnchorTime: Double = 0
@@ -129,7 +132,8 @@ final class LocalPlayer: ObservableObject {
 
     func refreshOutput() {
         let next = outputProvider()
-        if (isPlaying || isPaused), let playingOutput, next?.id != playingOutput {
+        if (isBlindSessionActive && (next?.id != output?.id || next?.isBluetooth != output?.isBluetooth))
+            || ((isPlaying || isPaused) && next?.id != playingOutput) {
             cancelAllBlindSessions(silent: true)
             stop()
             message = "输出设备已切换，已停止播放。"
@@ -370,7 +374,13 @@ final class LocalPlayer: ObservableObject {
     nonisolated(unsafe) private var hasScope = false
     nonisolated(unsafe) private var tokens: [NSObjectProtocol] = []
 
-    init(outputProvider: (() -> Output?)? = nil) {
+    convenience init(outputProvider: (() -> Output?)? = nil) {
+        self.init(levelMatcher: { await AuditionLevel.match($0) }, outputProvider: outputProvider)
+    }
+
+    init(levelMatcher: @escaping @MainActor (AuditionLevel.Request) async -> AuditionLevel,
+         outputProvider: (() -> Output?)? = nil) {
+        self.levelMatcher = levelMatcher
         self.outputProvider = outputProvider ?? Self.currentOutput
         engine.attach(player)
         engine.attach(eq)
@@ -379,6 +389,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     deinit {
+        blindLevelTask?.cancel()
         progressTask?.cancel()
         blindListenTask?.cancel()
         tokens.forEach { NotificationCenter.default.removeObserver($0) }
@@ -430,39 +441,84 @@ final class LocalPlayer: ObservableObject {
 
     // MARK: - Blind Test (3-round randomized comparison)
 
-    func startBlindTest(compareMode: EQPlan.AuditionMode = .full, roundOrders: [Bool]? = nil) {
-        guard !isBlindSessionActive else { return }
+    @discardableResult
+    func startBlindTest(compareMode: EQPlan.AuditionMode = .full,
+                        roundOrders: [Bool]? = nil) -> Task<Void, Never>? {
+        guard !isBlindSessionActive else { return nil }
+        let previousOutput = output
+        refreshOutput()
+        guard output?.id == previousOutput?.id, output?.isBluetooth == previousOutput?.isBluetooth else {
+            message = "输出已切换，请核对当前方案后重新开始。"
+            return nil
+        }
+        guard canPlay, duration >= BlindTest.minimumListenSeconds else {
+            message = "盲听需要至少 0.6 秒的音频，请换一段参考音频。"
+            return nil
+        }
+        let input: AuditionLevel.Source
+        switch source {
+        case .builtin(let track): input = .builtin(track)
+        case .file:
+            guard let scopedURL else { return nil }
+            input = .file(scopedURL)
+        }
         preBlindMode = auditionMode
         blindAnchorTime = currentTime >= max(0, duration - 1.0) ? 0 : currentTime
         lastBlindResult = nil
         stop()
-        blindTest = BlindTest(compareMode: compareMode, roundOrders: roundOrders)
-        message = "三轮盲听已就绪：每轮须听满方案 1 与方案 2（各 ≥ 0.6 秒）"
+        let session = BlindTest(compareMode: compareMode, roundOrders: roundOrders, levelState: .preparing)
+        blindTest = session
+        message = "正在估计同一片段的响度差…"
+        let request = AuditionLevel.Request(source: input, startTime: blindAnchorTime, gains: gains,
+                                             compareMode: session.compareMode, loop: loop)
+        blindEpoch &+= 1
+        let epoch = blindEpoch
+        let work = Task { [weak self, levelMatcher] in
+            guard !Task.isCancelled else { return }
+            let result = await levelMatcher(request)
+            guard let self, self.blindEpoch == epoch else { return }
+            self.refreshOutput()
+            guard self.blindEpoch == epoch, var current = self.blindTest, current.isPreparing else { return }
+            self.blindLevelTask = nil
+            guard !Task.isCancelled, self.gains == request.gains, self.loop == request.loop else {
+                self.cancelBlindTest()
+                return
+            }
+            current.applyLevelResult(result)
+            self.blindTest = current
+            self.message = current.canAudition ? "请依次试听两个方案，每段至少 0.6 秒。" : "响度估计不可用，请选择如何继续。"
+        }
+        blindLevelTask = work
+        return work
+    }
+
+    func continueBlindWithoutMatching() {
+        refreshOutput()
+        guard var session = blindTest, session.isUnavailablePendingChoice else { return }
+        session.useEqualPreampFallback()
+        blindTest = session
+        message = "已改用相同前级余量，听感音量可能不同。"
     }
 
     func auditionBlindSlot(_ slot: BlindTest.Slot) {
-        guard var session = blindTest, !session.isFinished else { return }
-        let slotMode = session.select(slot)
+        refreshOutput()
+        guard var session = blindTest, session.canAudition else { return }
+        _ = session.select(slot)
+        // Keep the public audition mode and indicators fixed until the identity is revealed.
         blindTest = session
-        auditionMode = slotMode
-        applyEQ()
-        blindListenTask?.cancel()
         play(from: blindAnchorTime)
-        guard isPlaying else { return }
-        let roundIdx = session.currentRoundIndex
-        let playGen = gen
-        blindListenTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(BlindTest.minimumListenSeconds * 1_000_000_000))
-            guard !Task.isCancelled, let self, self.isPlaying, self.gen == playGen,
-                  var current = self.blindTest,
-                  current.currentRoundIndex == roundIdx,
-                  current.activeSlot == slot else { return }
-            current.markHeard(slot)
-            self.blindTest = current
-        }
+    }
+
+    // Measure rendered player frames. A paused clock or a previous slot cannot unlock voting.
+    private func recordRenderedBlindAudio(seconds: Double, generation: UInt64) {
+        guard gen == generation, isPlaying, var session = blindTest, let slot = session.activeSlot,
+              !session.heardSlots.contains(slot) else { return }
+        session.recordListenProgress(for: slot, elapsedSeconds: seconds)
+        blindTest = session
     }
 
     func voteBlind(choiceSlot: BlindTest.Slot?) {
+        refreshOutput()
         guard var session = blindTest, session.canVote else { return }
         blindListenTask?.cancel()
         blindListenTask = nil
@@ -476,14 +532,16 @@ final class LocalPlayer: ObservableObject {
             message = "三轮盲听完成：\(session.resultHeadline)"
         } else {
             blindTest = session
+            applyEQ()
             message = "第 \(session.currentRoundNumber) / \(BlindTest.totalRounds) 轮：请依次监听方案 1 与方案 2"
         }
     }
 
     func cancelBlindTest(silent: Bool = false) {
-        blindListenTask?.cancel()
-        blindListenTask = nil
         guard blindTest != nil else { return }
+        blindEpoch &+= 1
+        blindLevelTask?.cancel()
+        blindLevelTask = nil
         stop()
         blindTest = nil
         auditionMode = preBlindMode
@@ -666,6 +724,7 @@ final class LocalPlayer: ObservableObject {
             return
         }
         refreshOutput()
+        guard isPaused else { return }
         guard let output else {
             stop()
             message = "请先选择一个音频输出设备。"
@@ -688,7 +747,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     func setLoop(_ value: Bool) {
-        guard loop != value else { return }
+        guard !isBlindSessionActive, loop != value else { return }
         loop = value
         if isPlaying {
             let pos = sampleProgress()
@@ -697,7 +756,7 @@ final class LocalPlayer: ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard duration > 0, seconds.isFinite else { return }
+        guard !isBlindSessionActive, duration > 0, seconds.isFinite else { return }
         let upper = max(0, duration - 0.05)
         let target = min(max(0, seconds), upper)
         currentTime = target
@@ -719,6 +778,8 @@ final class LocalPlayer: ObservableObject {
     }
 
     func play(from seconds: Double) {
+        if let blindTest, !blindTest.canAudition || blindTest.activeSlot == nil { return }
+        let wasBlind = isBlindSessionActive
         stopInternal()
         do {
             let expected = output
@@ -727,6 +788,7 @@ final class LocalPlayer: ObservableObject {
             try s.setActive(true)
             playbackActive = true
             refreshOutput()
+            guard !wasBlind || isBlindSessionActive else { return }
             guard let output else {
                 stop()
                 message = "请先选择一个音频输出设备。"
@@ -767,9 +829,11 @@ final class LocalPlayer: ObservableObject {
                     }
                 } else {
                     let clip = sliceBuffer(full, from: startFrame) ?? full
+                    let secondsPlayed = Double(clip.frameLength) / format.sampleRate
                     player.scheduleBuffer(clip, at: nil, options: [], completionCallbackType: .dataPlayedBack) { [weak self] _ in
                         Task { @MainActor in
                             guard let self, self.gen == id else { return }
+                            self.recordRenderedBlindAudio(seconds: secondsPlayed, generation: id)
                             self.stop()
                             self.message = "播放完成"
                         }
@@ -791,10 +855,12 @@ final class LocalPlayer: ObservableObject {
                 currentTime = Double(startFrame) / format.sampleRate
                 connectGraph(format: format)
                 try engine.start()
+                let secondsPlayed = Double(count) / format.sampleRate
                 player.scheduleSegment(file, startingFrame: startFrame, frameCount: count, at: nil,
                                        completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     Task { @MainActor in
                         guard let self, self.gen == id else { return }
+                        self.recordRenderedBlindAudio(seconds: secondsPlayed, generation: id)
                         if self.loop {
                             self.play(from: 0)
                         } else {
@@ -848,7 +914,13 @@ final class LocalPlayer: ObservableObject {
         let plan = EQPlan(gains: effectiveGains, sampleRate: activeSampleRate)
         let floor = activeToneHeadroomDB
         preampDB = min(plan.preampDB, floor ?? plan.preampDB)
-        plan.apply(to: eq, mode: auditionMode, globalGainFloor: floor)
+        if let blindTest, let slot = blindTest.activeSlot {
+            let mode = blindTest.auditionMode(for: slot)
+            let gain = preampDB + blindTest.extraGainDB(for: mode)
+            plan.apply(to: eq, mode: mode, globalGainFloor: gain)
+        } else {
+            plan.apply(to: eq, mode: auditionMode, globalGainFloor: floor)
+        }
     }
 
     private func connectGraph(format: AVAudioFormat) {
@@ -918,11 +990,18 @@ final class LocalPlayer: ObservableObject {
 
     private func startProgressTicker() {
         stopProgressTicker()
+        let generation = gen
         progressTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 120_000_000)
-                guard !Task.isCancelled, let self, self.isPlaying else { break }
+                guard !Task.isCancelled, let self, self.isPlaying, self.gen == generation else { break }
                 self.currentTime = self.sampleProgress()
+                if self.blindTest != nil, let node = self.player.lastRenderTime,
+                   let time = self.player.playerTime(forNodeTime: node),
+                   time.isSampleTimeValid, time.sampleRate > 0 {
+                    self.recordRenderedBlindAudio(seconds: Double(time.sampleTime) / time.sampleRate,
+                                                  generation: generation)
+                }
             }
         }
     }
@@ -944,8 +1023,10 @@ final class LocalPlayer: ObservableObject {
             guard let r = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   AVAudioSession.InterruptionType(rawValue: r) == .began else { return }
             Task { @MainActor in
-                guard let self, self.isPlaying || self.isPaused else { return }
-                self.stop(); self.message = "播放已中断"
+                guard let self, self.isPlaying || self.isPaused || self.isBlindSessionActive else { return }
+                self.cancelAllBlindSessions(silent: true)
+                self.stop()
+                self.message = "播放已中断"
             }
         })
         tokens.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
