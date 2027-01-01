@@ -34,7 +34,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES only after the mutual handshake succeeded and while the peer connection is alive.
 @property (nonatomic, readonly) BOOL connected;
 @property (nonatomic, readonly) uint64_t sentFrames;
-- (void)start;
+/// A short-lived file identity for discovery only. Never a substitute for authentication.
+@property (class, nonatomic, readonly) uint64_t advertisedSessionID;
+- (void)startForSession:(uint64_t)sessionID NS_SWIFT_NAME(start(sessionID:));
 - (void)stop;
 /// Realtime-safe: lock-free ring write only (dropped immediately if not authenticated).
 - (void)pushInterleaved:(const float *)samples frames:(uint32_t)frames channels:(uint32_t)channels;
@@ -47,6 +49,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// YES only for an authenticated peer. UI can use this to detect connect/auth failure.
 @property (nonatomic, readonly) BOOL hasPeer;
 @property (nonatomic, readonly) uint64_t receivedFrames;
+/// Frames actually consumed by the render source, excluding prebuffer waits and zero fill.
+@property (nonatomic, readonly) uint64_t consumedFrames;
+/// Call from the validated route monitor, never from the audio callback.
+- (void)renewAdvertisement;
 @property (nonatomic, readonly) uint32_t bufferedFrames;
 @property (class, nonatomic, readonly) uint32_t targetFrames;
 /// Binds first, then publishes fresh credentials. Returns NO (and stays closed) on any failure.

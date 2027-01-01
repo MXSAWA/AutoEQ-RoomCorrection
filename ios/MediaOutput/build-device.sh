@@ -29,7 +29,7 @@ for arg in "$@"; do
       ;;
     -h|--help)
       echo "Usage: bash ios/MediaOutput/build-device.sh [--test-only | --generate]"
-      echo "  (default)    Run offline macOS link test, generate project, build unsigned iOS 27 IPA, and verify bundle."
+      echo "  (default)    Run offline macOS link test, generate project, build and verify both unsigned iOS 27 packages."
       echo "  --test-only  Run only the offline macOS LocalLink loopback test (no XcodeGen download or xcodebuild)."
       echo "  --generate   Download/verify pinned XcodeGen in a temp dir and generate AutoEQOutput.xcodeproj only."
       exit 0
@@ -122,9 +122,16 @@ check_ios27_sdk() {
 
 verify_bundle() {
   local app="$1"
-  local appex="$app/Extensions/AutoEQMediaDevice.appex"
+  local host="$2"
+  local appex="$host/Extensions/AutoEQMediaDevice.appex"
 
-  echo "==> Verifying compiled AutoEQOutput.app and embedded AutoEQMediaDevice.appex"
+  echo "==> Verifying separate receiver and installer bundles"
+  test -x "$host/AutoEQInstaller"
+  test -f "$host/Info.plist"
+  test -f "$host/Assets.car"
+  test ! -e "$host/_CodeSignature"
+  test -z "$(find "$app" -name '*.appex' -print)"
+  test "$(find "$host" -name '*.appex' -print)" = "$appex"
   test -d "$app"
   test -x "$app/AutoEQOutput"
   test -f "$app/Info.plist"
@@ -136,18 +143,20 @@ verify_bundle() {
   test ! -e "$appex/_CodeSignature"
 
   local leaked
-  leaked="$(find "$app" \( -name '*.h' -o -name '*.entitlements' \))"
+  leaked="$(find "$app" "$host" \( -name '*.h' -o -name '*.entitlements' \))"
   if [ -n "$leaked" ]; then
     echo "ERROR: Header or entitlements files leaked into app bundle:" >&2
     echo "$leaked" >&2
     exit 1
   fi
 
-  python3 - "$app/Info.plist" "$appex/Info.plist" <<'PY'
+  python3 - "$app/Info.plist" "$appex/Info.plist" "$host/Info.plist" <<'PY'
 import plistlib
 import sys
 
-app_plist_path, ext_plist_path = sys.argv[1], sys.argv[2]
+from pathlib import Path
+app_plist_path, ext_plist_path, host_path = sys.argv[1:]
+host = plistlib.loads(Path(host_path).read_bytes())
 with open(app_plist_path, "rb") as f:
     app = plistlib.load(f)
 with open(ext_plist_path, "rb") as f:
@@ -157,11 +166,11 @@ def expect(cond, msg):
     if not cond:
         raise SystemExit(f"ERROR: Bundle verification failed: {msg}")
 
-expect(app.get("CFBundleIdentifier") == "com.mxsawa.AutoEQMobile",
+expect(app.get("CFBundleIdentifier") == "com.mxsawa.AutoEQReceiver",
        f"unexpected app bundle id: {app.get('CFBundleIdentifier')!r}")
 expect(app.get("CFBundleShortVersionString") == "0.2.0",
        f"unexpected app short version: {app.get('CFBundleShortVersionString')!r}")
-expect(str(app.get("CFBundleVersion")) == "12",
+expect(str(app.get("CFBundleVersion")) == "13",
        f"unexpected app build version: {app.get('CFBundleVersion')!r}")
 
 app_family = app.get("UIDeviceFamily")
@@ -179,7 +188,7 @@ icon_files = primary.get("CFBundleIconFiles") if isinstance(primary, dict) else 
 expect(icon_name == "AppIcon" or (isinstance(icon_files, list) and len(icon_files) > 0),
        f"app Info.plist missing AppIcon metadata: {icons!r}")
 
-expect(ext.get("CFBundleIdentifier") == "com.mxsawa.AutoEQMobile.media-output",
+expect(ext.get("CFBundleIdentifier") == "com.mxsawa.AutoEQInstaller.media-output",
        f"unexpected extension bundle id: {ext.get('CFBundleIdentifier')!r}")
 expect(ext.get("CFBundleShortVersionString") == app.get("CFBundleShortVersionString"),
        f"version mismatch: app={app.get('CFBundleShortVersionString')!r} ext={ext.get('CFBundleShortVersionString')!r}")
@@ -206,7 +215,21 @@ for item in exported:
             break
 expect(proto_ok, f"extension missing expected protocol declaration: {exported!r}")
 
-print("PASS: Verified AutoEQOutput.app (0.2.0/12, UIDeviceFamily=[1], AppIcon, audio bg) + Extensions/AutoEQMediaDevice.appex (0.2.0/12, UIDeviceFamily=[1], media-device-protocol.com.mxsawa.autoeq)")
+expect(host.get("CFBundleIdentifier") == "com.mxsawa.AutoEQInstaller", "wrong host ID")
+for k in ("CFBundleShortVersionString", "CFBundleVersion", "UIDeviceFamily"):
+    expect(host.get(k) == app.get(k), f"host {k} mismatch")
+for k in ("UIBackgroundModes", "NSMicrophoneUsageDescription", "NSCameraUsageDescription",
+          "NSLocalNetworkUsageDescription", "NSBonjourServices"):
+    expect(k not in host, f"unexpected capability in install-only app: {k}")
+expect(host.get("CFBundleIcons", {}).get("CFBundlePrimaryIcon", {}).get("CFBundleIconName") == "AppIcon",
+       "no host icon")
+protocol = {"com.apple.developer.media-device-extension": ["media-device-protocol.com.mxsawa.autoeq"]}
+group = {"com.apple.security.application-groups": ["group.com.mxsawa.AutoEQMobile"]}
+for path, expected in (("App/AutoEQOutput.entitlements", group),
+                       ("Installer/AutoEQInstaller.entitlements", protocol),
+                       ("Extension/AutoEQMediaDevice.entitlements", {**group, **protocol})):
+    expect(plistlib.loads(Path(path).read_bytes()) == expected, f"unexpected source entitlements: {path}")
+print("PASS: AutoEQ 0.2.0/13 receiver, install-only host, single Media Device extension and entitlement sources (unsigned)")
 PY
 }
 
@@ -218,7 +241,7 @@ fi
 if [ "$MODE" = "generate" ]; then
   generate_project
   echo "==> Generated $SCRIPT_DIR/AutoEQOutput.xcodeproj"
-  echo "Open it in Xcode 27 and select your signing team on AutoEQOutput and AutoEQMediaDevice."
+  echo "Open it in Xcode 27 and select your signing team on AutoEQOutput, AutoEQInstaller and AutoEQMediaDevice."
   exit 0
 fi
 
@@ -227,33 +250,26 @@ run_transport_test
 generate_project
 
 DERIVED_DATA="$WORK_TMP/DerivedData"
-echo "==> Building AutoEQOutput (Release, generic/platform=iOS, unsigned)"
-xcodebuild \
-  -project "$SCRIPT_DIR/AutoEQOutput.xcodeproj" \
-  -scheme AutoEQOutput \
-  -configuration Release \
-  -destination 'generic/platform=iOS' \
-  -derivedDataPath "$DERIVED_DATA" \
-  CODE_SIGNING_ALLOWED=NO \
-  CODE_SIGNING_REQUIRED=NO \
-  build
+for scheme in AutoEQOutput AutoEQInstaller; do
+  echo "==> Building $scheme (Release, generic/platform=iOS, unsigned)"
+  xcodebuild -quiet -project "$SCRIPT_DIR/AutoEQOutput.xcodeproj" \
+    -scheme "$scheme" -configuration Release -destination 'generic/platform=iOS' \
+    -derivedDataPath "$DERIVED_DATA" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+done
+PRODUCTS="$DERIVED_DATA/Build/Products/Release-iphoneos"
+verify_bundle "$PRODUCTS/AutoEQOutput.app" "$PRODUCTS/AutoEQInstaller.app"
 
-APP_PATH="$DERIVED_DATA/Build/Products/Release-iphoneos/AutoEQOutput.app"
-verify_bundle "$APP_PATH"
-
-if [ -n "${RUNNER_TEMP:-}" ]; then
-  OUT_DIR="$RUNNER_TEMP"
-else
-  OUT_DIR="$SCRIPT_DIR/.build"
-fi
+OUT_DIR="${RUNNER_TEMP:-$SCRIPT_DIR/.build}"
 mkdir -p "$OUT_DIR"
-OUT_IPA="$OUT_DIR/AutoEQ-iOS27-unsigned.ipa"
-
-STAGE="$WORK_TMP/ipa-stage"
-mkdir -p "$STAGE/Payload"
-cp -R "$APP_PATH" "$STAGE/Payload/AutoEQOutput.app"
-rm -f "$OUT_IPA"
-(cd "$STAGE" && zip -qry "$OUT_IPA" Payload)
-test -s "$OUT_IPA"
-echo "==> Packaged unsigned IPA: $OUT_IPA"
-ls -lh "$OUT_IPA"
+package() {
+  local stage="$WORK_TMP/ipa-$1"
+  local archive="$OUT_DIR/$2"
+  mkdir -p "$stage/Payload"
+  cp -R "$PRODUCTS/$1.app" "$stage/Payload/"
+  (cd "$stage" && zip -qry "$WORK_TMP/$2" Payload)
+  test -s "$WORK_TMP/$2"
+  mv "$WORK_TMP/$2" "$archive"
+  ls -lh "$archive"
+}
+package AutoEQOutput AutoEQ-iOS27-unsigned.ipa
+package AutoEQInstaller AutoEQ-Output-Installer-unsigned.ipa

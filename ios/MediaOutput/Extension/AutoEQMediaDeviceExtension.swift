@@ -39,6 +39,11 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
     private static let activationPollMs: Int = 40
     private static let activationPollLeewayMs: Int = 10
 
+    private var discoveryTask: Task<Void, Never>?
+    private var discoveryToken: UInt64 = 0
+    private var visible = false
+    private var offeredSession: UInt64 = 0
+    private var selectedSession: UInt64 = 0
     private var activationToken: UInt64 = 0
     private var activationTask: Task<Void, Never>?
     private var quitTask: Task<Void, Never>?
@@ -93,6 +98,8 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
     private func quit(_ why: String) {
         guard !isQuitting else { return }
         isQuitting = true
+        stopDeviceDiscovery()
+        selectedSession = 0
         cancelPendingActivation(reportFailure: false)
         isActivated = false
         log.notice("quit: \(why, privacy: .public)")
@@ -165,20 +172,46 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
             routingManager.discoveryFailed(MediaDeviceError(.discoveryFailed))
             return
         }
-        routingManager.foundDevice(dev)
+        guard discoveryTask == nil else { return }
+        discoveryToken &+= 1
+        let token = discoveryToken
+        discoveryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                let current = await Task.detached(priority: .utility) {
+                    MDPLinkSender.advertisedSessionID
+                }.value
+                guard !Task.isCancelled, let self, self.discoveryToken == token, !self.isQuitting else { return }
+                if self.visible && current != self.offeredSession {
+                    self.visible = false
+                    self.routingManager.lostDevice(dev)
+                }
+                self.offeredSession = current
+                if current != 0 && !self.visible {
+                    self.visible = true
+                    self.routingManager.foundDevice(dev)
+                }
+                try? await Task.sleep(for: .milliseconds(750))
+            }
+        }
     }
 
     func stopDeviceDiscovery() {
-        if let dev = localDevice {
+        discoveryToken &+= 1
+        discoveryTask?.cancel()
+        discoveryTask = nil
+        if visible, let dev = localDevice {
+            visible = false
             routingManager.lostDevice(dev)
         }
+        // Keep the offered identity for a selection delivered just after discovery stops.
+        // The sender verifies it again on each connection attempt.
     }
 
     func activateDevice(_ device: MediaOutputDevice,
                         session: MediaOutputSession,
                         for deviceFeatures: MediaOutputDevice.Capabilities) {
         // Only reached after explicit user selection; reject duplicates or unknown device ids.
-        guard !isQuitting, !isActivated, device.id == Self.deviceUUID else {
+        guard !isQuitting, !isActivated, offeredSession != 0, device.id == Self.deviceUUID else {
             routingManager.failedToActivateDevice(
                 device, session: session, error: MediaDeviceError(.connectionFailed)
             )
@@ -194,12 +227,13 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
             return
         }
 
+        selectedSession = offeredSession
         let token = activationToken
         pendingActivation = (device, session)
 
         // Restart sender so connected becomes true only after a fresh mutual handshake.
         MDPLinkSender.shared.stop()
-        MDPLinkSender.shared.start()
+        MDPLinkSender.shared.start(sessionID: selectedSession)
 
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .milliseconds(Self.activationTimeoutMs))
@@ -269,7 +303,7 @@ final class AutoEQMediaDeviceExtension: MediaDeviceExtension, RealtimeSampleHand
     func startRealtimeSampleDelivery(session: MediaOutputSession) {
         guard isActivated, !isQuitting else { return }
         // Sender transmits only while authenticated; stale audio is dropped when disconnected.
-        MDPLinkSender.shared.start()
+        MDPLinkSender.shared.start(sessionID: selectedSession)
         Self.startRealtimeDriverCapture()
     }
 

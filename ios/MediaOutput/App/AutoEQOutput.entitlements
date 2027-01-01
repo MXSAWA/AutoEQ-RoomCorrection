@@ -2,11 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Experimental single-app prototype entitlements (values preserved for unsigned/offline checks).
-	     Per Apple docs (com.apple.developer.media-device-extension), this entitlement must be declared
-	     on BOTH the extension and a containing app whose sole purpose is delivering and installing the
-	     extension (without other managed entitlements). Omitting it here does NOT satisfy Apple's
-	     requirements, and ordinary re-signing or editing entitlements alone cannot fix this prototype. -->
+	<!-- AutoEQ iOS 27 receiver app (com.mxsawa.AutoEQReceiver):
+	     Holds only the shared App Group used to exchange one-time loopback handshake credentials
+	     with AutoEQMediaDevice.appex (which is embedded solely in AutoEQInstaller).
+	     Must not embed any extension or declare com.apple.developer.media-device-extension. -->
 	<key>com.apple.security.application-groups</key>
 	<array>
 		<string>group.com.mxsawa.AutoEQMobile</string>

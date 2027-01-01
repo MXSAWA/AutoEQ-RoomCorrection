@@ -1,10 +1,14 @@
-# AutoEQ Media Output Edition (iOS 27+)
+# AutoEQ Media Output Split Edition (iOS 27+)
+#
+# Defines two separate application targets and schemes in one XcodeGen project:
+#   - AutoEQOutput    (com.mxsawa.AutoEQReceiver): full AutoEQ tuning + realtime receiver, no appex
+#   - AutoEQInstaller (com.mxsawa.AutoEQInstaller): extension-only installer host embedding AutoEQMediaDevice.appex
 #
 # Generate AutoEQOutput.xcodeproj from this directory with XcodeGen 2.49.1:
 #   bash build-device.sh --generate
 #
 # Do not commit AutoEQOutput.xcodeproj or DEVELOPMENT_TEAM. Open the generated
-# project in Xcode 27 and select your own signing team for both targets.
+# project in Xcode 27 and select your own signing team for all targets.
 
 name: AutoEQOutput
 options:
@@ -25,7 +29,7 @@ settings:
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     SUPPORTS_MACCATALYST: NO
     MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "12"
+    CURRENT_PROJECT_VERSION: "13"
 
 targets:
   AutoEQOutput:
@@ -47,7 +51,7 @@ targets:
           - "**/*.entitlements"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQMobile
+        PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQReceiver
         TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_NAME: AutoEQOutput
         PRODUCT_MODULE_NAME: AutoEQOutput
@@ -70,6 +74,29 @@ targets:
       - sdk: CoreAudio.framework
       - sdk: Security.framework
       - sdk: UniformTypeIdentifiers.framework
+
+  AutoEQInstaller:
+    type: application
+    platform: iOS
+    sources:
+      - path: Installer
+        excludes:
+          - "**/*.h"
+          - "**/*.entitlements"
+          - "Info.plist"
+      - path: ../AutoEQMobile/Assets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQInstaller
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_NAME: AutoEQInstaller
+        PRODUCT_MODULE_NAME: AutoEQInstaller
+        INFOPLIST_FILE: Installer/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Installer/AutoEQInstaller.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    dependencies:
       - target: AutoEQMediaDevice
         embed: true
         codeSign: true
@@ -89,7 +116,7 @@ targets:
           - "**/*.entitlements"
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQMobile.media-output
+        PRODUCT_BUNDLE_IDENTIFIER: com.mxsawa.AutoEQInstaller.media-output
         TARGETED_DEVICE_FAMILY: "1"
         PRODUCT_NAME: AutoEQMediaDevice
         PRODUCT_MODULE_NAME: AutoEQMediaDevice
@@ -113,3 +140,7 @@ schemes:
     build:
       targets:
         AutoEQOutput: all
+  AutoEQInstaller:
+    build:
+      targets:
+        AutoEQInstaller: all
