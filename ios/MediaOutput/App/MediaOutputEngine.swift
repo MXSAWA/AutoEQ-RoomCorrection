@@ -120,6 +120,7 @@ final class MediaOutputEngine: ObservableObject {
     @Published private(set) var isBypassingEQ: Bool = false
     @Published private(set) var hasPeer: Bool = false
     @Published private(set) var receivedFrames: UInt64 = 0
+    @Published private(set) var consumedFrames: UInt64 = 0
     @Published private(set) var bufferedFrames: UInt32 = 0
     @Published private(set) var hardwareSampleRate: Double = 48_000
     @Published private(set) var routeStatus: RouteStatus = .noOutput
@@ -137,7 +138,7 @@ final class MediaOutputEngine: ObservableObject {
     private var sessionToken: UInt64 = 0
     private var lastActivityUptime: TimeInterval = 0
     private var lastPeerFrameUptime: TimeInterval?
-    private var lastReceivedFrames: UInt64 = 0
+    private var lastAdvertisementUptime: TimeInterval = 0
 
     init(gains: [Float], outputID: String, outputName: String) {
         self.boundGains = gains
@@ -216,12 +217,6 @@ final class MediaOutputEngine: ObservableObject {
             return
         }
 
-        guard MDPLinkReceiver.shared.start() else {
-            rollbackStart(message: "无法打开本地安全接收通道，请检查应用组权限或稍后重试。")
-            return
-        }
-        linkStarted = true
-
         guard let sourceFormat = AVAudioFormat(
             standardFormatWithSampleRate: Self.linkSampleRate,
             channels: 2
@@ -272,11 +267,18 @@ final class MediaOutputEngine: ObservableObject {
             return
         }
 
+        // Do not expose the output until both the audio engine and the bound route are ready.
+        guard receiver.start() else {
+            rollbackStart(message: "无法打开本机接收通道，请检查应用组权限或稍后重试。")
+            return
+        }
+        linkStarted = true
         let now = ProcessInfo.processInfo.systemUptime
+        lastAdvertisementUptime = now
         hardwareSampleRate = session.sampleRate > 0 ? session.sampleRate : Self.linkSampleRate
         lastActivityUptime = now
         lastPeerFrameUptime = nil
-        lastReceivedFrames = receiver.receivedFrames
+        consumedFrames = receiver.consumedFrames
         hasPeer = receiver.hasPeer
         receivedFrames = receiver.receivedFrames
         bufferedFrames = receiver.bufferedFrames
@@ -310,7 +312,7 @@ final class MediaOutputEngine: ObservableObject {
         hasPeer = false
         receivedFrames = 0
         bufferedFrames = 0
-        lastReceivedFrames = 0
+        consumedFrames = 0
         lastPeerFrameUptime = nil
         lastActivityUptime = 0
         idleSecondsRemaining = Int(Self.idleTimeoutSeconds)
@@ -382,7 +384,7 @@ final class MediaOutputEngine: ObservableObject {
         hasPeer = false
         receivedFrames = 0
         bufferedFrames = 0
-        lastReceivedFrames = 0
+        consumedFrames = 0
         lastPeerFrameUptime = nil
         lastActivityUptime = 0
         idleSecondsRemaining = Int(Self.idleTimeoutSeconds)
@@ -524,7 +526,7 @@ final class MediaOutputEngine: ObservableObject {
         hasPeer = false
         receivedFrames = 0
         bufferedFrames = 0
-        lastReceivedFrames = 0
+        consumedFrames = 0
         lastPeerFrameUptime = nil
         lastActivityUptime = 0
         idleSecondsRemaining = Int(Self.idleTimeoutSeconds)
@@ -587,10 +589,13 @@ final class MediaOutputEngine: ObservableObject {
         let peerConnected = link.hasPeer
         let totalFrames = link.receivedFrames
         let buffered = link.bufferedFrames
-        let frameDelta: UInt64 = totalFrames >= lastReceivedFrames
-            ? (totalFrames - lastReceivedFrames)
-            : totalFrames
-        lastReceivedFrames = totalFrames
+        if now - lastAdvertisementUptime >= 2 {
+            lastAdvertisementUptime = now
+            link.renewAdvertisement()
+        }
+        let consumed = link.consumedFrames
+        let delivered = consumed > consumedFrames
+        if consumedFrames != consumed { consumedFrames = consumed }
 
         if hasPeer != peerConnected { hasPeer = peerConnected }
         if receivedFrames != totalFrames { receivedFrames = totalFrames }
@@ -598,7 +603,7 @@ final class MediaOutputEngine: ObservableObject {
 
         if !peerConnected {
             lastPeerFrameUptime = nil
-        } else if frameDelta > 0 {
+        } else if delivered {
             lastPeerFrameUptime = now
             lastActivityUptime = now
         }
@@ -610,7 +615,7 @@ final class MediaOutputEngine: ObservableObject {
         }
 
         if elapsedIdle >= Self.idleTimeoutSeconds {
-            stop(failureMessage: "连续 90 秒未收到媒体音频帧，已自动停止以避免静默保活。")
+            stop(failureMessage: "连续 90 秒没有音频进入播放引擎，接收已停止。")
             return
         }
 

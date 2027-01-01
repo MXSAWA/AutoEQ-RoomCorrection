@@ -158,6 +158,8 @@ struct MediaOutputPanel: View {
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
             telemetryCell(title: "链路采样率", value: rateText)
             telemetryCell(title: "前级余量", value: preampText)
+            telemetryCell(title: "接收帧数", value: "\(engine.receivedFrames)")
+            telemetryCell(title: "进入播放引擎", value: "\(engine.consumedFrames) 帧")
             telemetryCell(title: "接收缓冲", value: bufferText)
             telemetryCell(title: "无音频倒计时", value: idleText)
         }
@@ -222,7 +224,7 @@ struct MediaOutputPanel: View {
 
             abComparisonRow
 
-            Text(String(format: "原声与校正共享相同前级余量（%.1f dB），切回原声无音量跳变。", engine.eqPlan.preampDB))
+            Text(String(format: "原声与校正共享相同前级余量（%.1f dB），切换后听感音量仍可能不同。", engine.eqPlan.preampDB))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -349,7 +351,7 @@ struct MediaOutputPanel: View {
     }
 
     private var footnoteText: some View {
-        Text("实验原型 · 未通过真机与分发验证。系统音频接收受 Apple Media Device Extension 授权与容器 App 规则限制，当前单 App 原型不用于直接分发，也不保证兼容所有第三方 App。本功能不录音、不联网、不写音频到磁盘；离开面板即停，连续 90 秒无媒体帧自动停止。")
+        Text("跨 App 播放需要已获授权并正确签名的「AutoEQ 输出组件」。仅处理系统交给 AutoEQ 的媒体音频，同机蓝牙回送还需真机验证。音频只在本机传输，不保存录音。退出面板或连续 90 秒没有音频进入播放引擎时停止。")
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
@@ -430,11 +432,11 @@ struct MediaOutputPanel: View {
         case .waitingForSelection:
             return "本地安全通道已就绪并锁定当前蓝牙音箱。尚未检测到控制中心选中 AutoEQ，均衡尚未生效。"
         case .connectedNoAudio:
-            return "扩展已通过校验并连接，但当前未收到媒体音频帧。请确认音乐 App 正在播放，此时均衡尚未作用于音频。"
+            return "扩展已连接，尚无持续进入播放引擎的音频。请确认音乐 App 正在播放，并查看缓冲与帧数。"
         case .receiving(let bypass):
             return bypass
-                ? "正在实时接收 48 kHz 立体声流，当前为原声对比模式（保留相同前级余量）。支持切至后台持续播放。"
-                : "正在实时接收 48 kHz 立体声流并应用十段 AutoEQ 校正与前级衰减。支持切至后台持续播放。"
+                ? "音频已进入播放引擎，当前旁路 EQ，保留相同的前级余量。"
+                : "音频已进入十段 EQ 和前级处理。请确认目标音箱有声，切换旁路试听差异。"
         case .failed(let message):
             return message
         }

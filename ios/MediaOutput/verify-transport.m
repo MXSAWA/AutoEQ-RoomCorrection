@@ -115,7 +115,7 @@ static int RunTransportTest(const char *credPath) {
     MDPLinkSender *sender = [MDPLinkSender shared];
     const char *credPathPtr = credPath;
 
-    if (lstat(credPathPtr, &st) == 0) {
+    if (MDPLinkSender.advertisedSessionID || lstat(credPathPtr, &st) == 0) {
         FAIL(10, "credential file existed before receiver start");
     }
 
@@ -131,6 +131,17 @@ static int RunTransportTest(const char *credPath) {
     }
     if ((st.st_mode & 0077) != 0) {
         FAIL(14, "credential file permissions too open: %o", (unsigned)(st.st_mode & 0777));
+    }
+
+    const uint64_t firstSession = MDPLinkSender.advertisedSessionID;
+    if (!firstSession) FAIL(16, "live receiver was not discoverable");
+    struct timeval old[2] = {{.tv_sec = time(NULL) - 30}, {.tv_sec = time(NULL) - 30}};
+    if (utimes(credPathPtr, old) || MDPLinkSender.advertisedSessionID != 0) {
+        FAIL(17, "abandoned lease still discoverable");
+    }
+    [receiver renewAdvertisement];
+    if (!WaitUntil(2000, ^BOOL { return MDPLinkSender.advertisedSessionID == firstSession; })) {
+        FAIL(18, "renewal changed or failed to refresh the active lease");
     }
 
     float outBuf[BLOCK_FRAMES * 2];
@@ -149,7 +160,7 @@ static int RunTransportTest(const char *credPath) {
     }
 
     // 3. Real sender performs the mutual handshake (async on both sides).
-    [sender start];
+    [sender startForSession:firstSession];
     BOOL authed = WaitUntil(4000, ^BOOL {
         return sender.connected && receiver.hasPeer;
     });
@@ -205,6 +216,7 @@ static int RunTransportTest(const char *credPath) {
              (unsigned long long)receiver.receivedFrames, totalPushFrames);
     }
 
+    if (receiver.consumedFrames != 0) FAIL(35, "prebuffer counted as playback");
     // 5. Read targetFrames frames in blocks; compare every sample, phase, and amplitude.
     const uint32_t readBlocks = targetFrames / BLOCK_FRAMES;
     const uint32_t totalReadFrames = readBlocks * BLOCK_FRAMES;
@@ -246,6 +258,7 @@ static int RunTransportTest(const char *credPath) {
         }
     }
 
+    if (receiver.consumedFrames != totalReadFrames) FAIL(47, "consumed frame count mismatch");
     const uint32_t expectedPulses = totalReadFrames / 8u;
     if (lPulses != expectedPulses || rPulses != expectedPulses) {
         FAIL(45, "pulse count mismatch (L=%u R=%u expected=%u)", lPulses, rPulses, expectedPulses);
@@ -310,8 +323,28 @@ static int RunTransportTest(const char *credPath) {
         FAIL(62, "receiver did not stop or delete the temporary credential file");
     }
 
+    if (MDPLinkSender.advertisedSessionID) FAIL(63, "stopped receiver still discoverable");
+    if (![receiver start]) FAIL(64, "could not restart receiver");
+    uint64_t nextSession = MDPLinkSender.advertisedSessionID;
+    if (!nextSession || nextSession == firstSession || receiver.consumedFrames) {
+        FAIL(65, "restart did not create an independent session");
+    }
+    [sender startForSession:firstSession];
+    if (WaitUntil(450, ^BOOL { return sender.connected || receiver.hasPeer; })) {
+        FAIL(66, "stale route selection connected to a new receiver");
+    }
+    [sender stop];
+    [sender startForSession:nextSession];
+    if (!WaitUntil(4000, ^BOOL { return sender.connected && receiver.hasPeer; })) {
+        FAIL(67, "new selection could not connect to restarted receiver");
+    }
+    [sender stop];
+    [receiver stop];
+    if (!WaitUntil(3000, ^BOOL { return !receiver.listening && !MDPLinkSender.advertisedSessionID; })) {
+        FAIL(68, "restarted lease was not cleaned up");
+    }
     printf("PASS: LocalLink offline transport verified (2ch, prebuffer=%u, frames=%u, "
-           "rmsL=%.4f, rmsR=%.4f, unauthorized-rejected=ok, disconnect-silence=ok, cred-cleanup=ok)\n",
+           "rmsL=%.4f, rmsR=%.4f, unauthorized-rejected=ok, disconnect-silence=ok, cred-cleanup=ok, lease-expiry=ok, stale-selection=blocked, render-count=ok)\n",
            targetFrames, totalReadFrames, rmsL, rmsR);
     return 0;
 }

@@ -138,8 +138,19 @@ static NSURL *_Nullable CredURL(void) {
 #endif
 }
 
-/// Reads the 64-byte credential file directly into a caller-supplied buffer (read-only, no symlink).
-static BOOL ReadCredFile(uint8_t out[MDP_CRED_FILE_BYTES]) {
+// Identify an atomically replaced session file without exposing any credential bytes.
+// An abandoned file expires after a crash. Discovery never opens a socket or touches audio.
+static uint64_t FreshSession(const struct stat *st) {
+    time_t now = time(NULL);
+    if (!S_ISREG(st->st_mode) || st->st_size != MDP_CRED_FILE_BYTES ||
+        st->st_nlink != 1 || now < st->st_mtime || now - st->st_mtime > 6) return 0;
+    uint64_t value = (uint64_t)st->st_ino ^ ((uint64_t)st->st_birthtimespec.tv_sec << 32)
+                   ^ (uint64_t)st->st_birthtimespec.tv_nsec;
+    return value ?: 1;
+}
+
+/// Read and check the lease on the very same descriptor, including on retries.
+static BOOL ReadCredFile(uint8_t out[MDP_CRED_FILE_BYTES], uint64_t sessionID) {
     NSURL *u = CredURL();
     if (!u) return NO;
     const char *path = u.fileSystemRepresentation;
@@ -148,7 +159,7 @@ static BOOL ReadCredFile(uint8_t out[MDP_CRED_FILE_BYTES]) {
     if (fd < 0) return NO;
     struct stat st;
     BOOL ok = NO;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == MDP_CRED_FILE_BYTES) {
+    if (sessionID && fstat(fd, &st) == 0 && FreshSession(&st) == sessionID) {
         size_t off = 0;
         while (off < MDP_CRED_FILE_BYTES) {
             ssize_t r = read(fd, out + off, MDP_CRED_FILE_BYTES - off);
@@ -184,6 +195,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     _Atomic uint64_t _w;
     uint64_t _r;                   // _q only; always even
     BOOL _running;                 // _q only
+    uint64_t _selectedSession;
     uint64_t _activeGen;           // _q only
     uint64_t _nextTry;             // _q only
     uint8_t *_txBuf;
@@ -215,7 +227,15 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
 - (BOOL)connected { return atomic_load_explicit(&_connected, memory_order_acquire); }
 - (uint64_t)sentFrames { return atomic_load_explicit(&_sent, memory_order_acquire); }
 
-- (void)start {
++ (uint64_t)advertisedSessionID {
+    NSURL *u = CredURL();
+    struct stat st;
+    const char *path = u.fileSystemRepresentation;
+    return path && lstat(path, &st) == 0 ? FreshSession(&st) : 0;
+}
+
+- (void)startForSession:(uint64_t)sessionID {
+    if (!sessionID) { [self stop]; return; }
     uint64_t myGen = atomic_fetch_add_explicit(&_runGen, 1, memory_order_acq_rel) + 1;
     atomic_store_explicit(&_wantRun, true, memory_order_release);
     dispatch_async(_q, ^{
@@ -223,6 +243,10 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
             atomic_load_explicit(&self->_runGen, memory_order_acquire) != myGen) {
             return;
         }
+        if (self->_running && self->_selectedSession != sessionID) {
+            [self dropConnection];
+        }
+        self->_selectedSession = sessionID;
         self->_activeGen = myGen;
         if (self->_running) {
             if (self->_fd < 0) self->_nextTry = 0;
@@ -292,7 +316,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     _nextTry = now + MDP_RETRY_NS;
 
     uint8_t file[MDP_CRED_FILE_BYTES];
-    if (!ReadCredFile(file)) return;       // no valid session credentials: fail closed & stay silent
+    if (!ReadCredFile(file, _selectedSession)) return;       // no valid session credentials: fail closed & stay silent
 
     struct sockaddr_in a;
     if (!FillLoopbackSockaddr(&a)) { SecureZero(file, sizeof(file)); return; }
@@ -416,6 +440,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
 #define RX_BUF_BYTES      65536
 
 @implementation MDPLinkReceiver {
+    int _advertisementFd;          // _q only, tied to this exact session file
     int _listenFd;                 // _q only
     int _peerFd;                   // _q only; >= 0 only for an authenticated peer
     dispatch_queue_t _q;           // pump queue, never blocks
@@ -437,6 +462,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     _Atomic bool _authed;
     _Atomic bool _listening;
     _Atomic uint64_t _rxFrames;
+    _Atomic uint64_t _consumedFrames;
     uint64_t _badSamples;
 }
 
@@ -449,6 +475,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
 
 - (instancetype)init {
     if ((self = [super init])) {
+        _advertisementFd = -1;
         _listenFd = -1; _peerFd = -1;
         _priming = YES;
         _q = dispatch_queue_create("com.mxsawa.AutoEQMobile.link.recv", DISPATCH_QUEUE_SERIAL);
@@ -462,7 +489,18 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
 - (BOOL)listening { return atomic_load_explicit(&_listening, memory_order_acquire); }
 - (BOOL)hasPeer { return atomic_load_explicit(&_authed, memory_order_acquire); }
 - (uint64_t)receivedFrames { return atomic_load_explicit(&_rxFrames, memory_order_acquire); }
+- (uint64_t)consumedFrames { return atomic_load_explicit(&_consumedFrames, memory_order_acquire); }
 + (uint32_t)targetFrames { return 2048; }
+
+- (void)renewAdvertisement {
+    uint64_t gen = atomic_load_explicit(&_gen, memory_order_acquire);
+    dispatch_async(_q, ^{
+        if (self->_advertisementFd >= 0 && atomic_load_explicit(&self->_gen, memory_order_acquire) == gen
+            && futimes(self->_advertisementFd, NULL) != 0) {
+            [self stop];
+        }
+    });
+}
 
 - (uint32_t)bufferedFrames {
     if (!atomic_load_explicit(&_authed, memory_order_acquire)) return 0;
@@ -531,6 +569,13 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     chmod(u.fileSystemRepresentation, 0600);
 #endif
     [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
+    _advertisementFd = open(u.fileSystemRepresentation, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (_advertisementFd < 0) {
+        SecureZero(cred, sizeof(cred));
+        [[NSFileManager defaultManager] removeItemAtURL:u error:nil];
+        close(fd);
+        return NO;
+    }
     memcpy(_cred, cred, sizeof(cred));
     SecureZero(cred, sizeof(cred));
 
@@ -541,6 +586,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     _handshaking = NO;
     _badSamples = 0;
     atomic_store_explicit(&_rxFrames, 0, memory_order_release);
+    atomic_store_explicit(&_consumedFrames, 0, memory_order_release);
     atomic_store_explicit(&_listening, true, memory_order_release);
 
     _timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _q);
@@ -560,11 +606,21 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
     dispatch_async(_q, ^{
         if (self->_timer) { dispatch_source_cancel(self->_timer); self->_timer = nil; }
         [self dropPeer];
+        if (self->_advertisementFd >= 0) {
+            // Remove only our own lease, before releasing the listening address.
+            NSURL *u = CredURL();
+            struct stat mine, current;
+            if (u && fstat(self->_advertisementFd, &mine) == 0 &&
+                lstat(u.fileSystemRepresentation, &current) == 0 &&
+                mine.st_ino == current.st_ino && mine.st_dev == current.st_dev) {
+                [[NSFileManager defaultManager] removeItemAtURL:u error:nil];
+            }
+            close(self->_advertisementFd);
+            self->_advertisementFd = -1;
+        }
         if (self->_listenFd >= 0) { close(self->_listenFd); self->_listenFd = -1; }
         atomic_store_explicit(&self->_listening, false, memory_order_release);
         SecureZero(self->_cred, sizeof(self->_cred));          // invalidate in memory
-        NSURL *u = CredURL();
-        if (u) [[NSFileManager defaultManager] removeItemAtURL:u error:nil];   // and on disk
     });
 }
 
@@ -745,6 +801,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
             for (uint32_t i = 0; i < want; i++) out[i] = 0.0f;
             return 0;
         }
+        atomic_fetch_add_explicit(&_consumedFrames, got / 2, memory_order_relaxed);
         return got / 2;
     }
 
@@ -757,6 +814,7 @@ static BOOL FillLoopbackSockaddr(struct sockaddr_in *a) {
         for (uint32_t i = 0; i < want; i++) out[i] = 0.0f;
         return 0;
     }
+    atomic_fetch_add_explicit(&_consumedFrames, frames, memory_order_relaxed);
     return frames;
 }
 
