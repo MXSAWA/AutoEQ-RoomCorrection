@@ -1,92 +1,39 @@
-# AutoEQ 原生媒体输出版（iOS 27+ · 实验原型 · 未通过真机与分发验证）
+# AutoEQ 跨 App 媒体输出 · iOS 27+ 实验版
 
-> **实验原型 · 未通过真机与分发验证**：本目录保留 iOS 27 Media Device Extension 原型工程配置与离线验证脚本。按 Apple 官方文档（2026 年 12 月），[`com.apple.developer.media-device-extension`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.media-device-extension) 须同时声明在媒体扩展与容器 App 上且协议一致，容器 App 的唯一用途须为交付和安装该扩展且不能持有其他 managed entitlements（框架概览见 [MediaDevice](https://developer.apple.com/documentation/mediadevice)）。当前含调音功能的单 App 原型仅在扩展侧声明该权限，无法通过普通重签、付费会员或单改 entitlements 满足公开授权要求；后续需评估将独立的扩展安装宿主与主调音产品分离后再申请授权与实机验证。现有脚本仅做未签名（unsigned）构建、包体结构校验与离线回环测试。
+**尚待 Apple 授权、团队签名和实机验证。** 保留可单独使用的 iOS 17+ 普通版。无需安装其他厂商的 EQ 软件。控制中心选路只覆盖系统实际交付的兼容媒体流，通话、提示音、受保护内容、所有播放器以及同机蓝牙回送均无兼容性保证。
 
-本目录包含面向 iOS 27 及以上版本的独立 XcodeGen 工程（`project.yml`）、本机回环传输离线测试（`verify-transport.m`）与 macOS 构建验包脚本（`build-device.sh`）。该原型在保留 `ios/AutoEQMobile` 原有功能与 AppIcon 的基础上，启用 `AUTOEQ_MEDIA_OUTPUT` 编译条件，并嵌入 ExtensionKit 媒体设备扩展 `AutoEQMediaDevice.appex`。
+## 安装关系
 
-## 双版本互斥与适用边界
-
-- **双版本互斥**：标准版（`ios/AutoEQMobile.xcodeproj`，面向 iOS 17+，不嵌入媒体设备扩展）与本目录的实验媒体输出版（`AutoEQOutput`，面向 iOS 27+）使用相同的主应用 Bundle Identifier（`com.mxsawa.AutoEQMobile`）。同一台 iPhone 上不可同时安装两个版本，安装其中一版会覆盖另一版；如需并行调试，需改用不同的主应用 Bundle ID、扩展 Bundle ID、协议标识和 App Group。
-- **标准版路径**：标准版工程及 Build 12 不嵌入 `AutoEQMediaDevice.appex`，也不含 Media Device Extension 权限，提供应用内调音/试听以及导出给兼容外部 EQ 接收器（通用参数文件或 Audiomaxxer）的路径，模拟器测试流程不变。
-- **未签名构建边界**：未签名 IPA（`AutoEQ-iOS27-unsigned.ipa`）仅用于只读 CI 验包与结构核对，不能直接安装到真机，也不代表已完成真机验收。付费开发者会员不自动包含该权限，也无法直接分发当前单 App 原型。
-- **双端文件互通（共享 Build 12 工作台）**：两版均支持电脑与手机文件互通（仅适合同一台音箱与摆位）——电脑可从手机方案转换保存 `ParametricEQ.txt`，供手机预设库预览并确认载入且重算前级；手机可在报告保存匿名十段 `AutoEQ-Mobile.json`（存在复测时附带 `verifiedDB`/`verifiedTrusted`，多点且有复测时额外保留原始主听位 `mainDB`/`mainTrusted` 与区域平均 `relativeDB`/`trusted`，不含延时、声像、独立声道或录音标识）供电脑对比入口读取，详见 [ios/README.md](../README.md)。
-- **第三方应用兼容范围**：iOS 27 的 Media Device Extension 路由由系统控制，不保证兼容任意第三方 App。播放源带视频画面（如循环视频/Canvas 或视频应用）、受保护内容或通话时，系统可能切向 AirPlay 或回退到本地扬声器，具体行为亦受各播放应用路由策略影响。
-
-## 标识符、协议与权限配置（原型现状）
-
-两个 target 版本号一致（`MARKETING_VERSION = 0.2.0`，`CURRENT_PROJECT_VERSION = 12`，Swift 5，仅 iPhone，`CODE_SIGN_STYLE = Automatic` 且不预填 `DEVELOPMENT_TEAM`）：
-
-| 项目 | 配置值 | 说明 |
+| 目标 | 标识符 | 职责 |
 | --- | --- | --- |
-| XcodeGen 工程 / 主应用 Target / Scheme | `AutoEQOutput` | 编译条件含 `AUTOEQ_MEDIA_OUTPUT`，仅保留原主应用 1 个 `@main` |
-| 主应用 App ID（Bundle ID） | `com.mxsawa.AutoEQMobile` | `App/Info.plist` 声明 `UIBackgroundModes: [audio]` 以维持后台实时音频处理与播放 |
-| 扩展 Target / 嵌入路径 | `AutoEQMediaDevice` / `Extensions/AutoEQMediaDevice.appex` | `extensionkit-extension`，扩展点为 `com.apple.media-device-extension` |
-| 扩展 Identifier（Bundle ID） | `com.mxsawa.AutoEQMobile.media-output` | 仅包含 `Extension/` 与 `Shared/` 源码 |
-| 协议标识（Protocol ID / `UTTypeIdentifier`） | `media-device-protocol.com.mxsawa.autoeq` | 遵循 `public.media-sharing-protocol`；原型在 `Extension/AutoEQMediaDevice.entitlements`、`Extension/Info.plist`、`Extension/AutoEQMediaDeviceExtension.swift` 三处保持一致（Apple 公开要求容器 App 亦须声明一致协议） |
-| App Group | `group.com.mxsawa.AutoEQMobile` | 原型中主应用与扩展均配置该组；仅用于主应用写入一次性 64 字节本机回环握手凭证（`AutoEQLinkSession.v1`），扩展只读，不存放音频 PCM |
+| AutoEQMobile | `com.mxsawa.AutoEQMobile` | 普通版，独立调音、试听和复测，无扩展或受管权限 |
+| AutoEQOutput | `com.mxsawa.AutoEQReceiver` | AutoEQ 接收端，调音并将收到的立体声交给 EQ 和选定的 A2DP 输出，没有内嵌扩展 |
+| AutoEQInstaller | `com.mxsawa.AutoEQInstaller` | 只交付一个输出扩展，界面仅说明安装，没有播放、麦克风、相机、应用组或后台服务 |
+| AutoEQMediaDevice | `com.mxsawa.AutoEQInstaller.media-output` | 嵌在安装宿主中，负责设备发现、连接和实时音频传输 |
 
-### Apple 授权要求与原型现状
+普通版和接收端的应用标识不同，可分开安装，测量记录与预设不会自动同步。实验版本需要同时安装接收端和输出组件。无需另装普通版即可直接在接收端完成调音。旧单包实验版使用普通版的标识，升级前请先保存重要参数。
 
-1. **双侧声明与专用容器 App**：据 Apple 文档（[`com.apple.developer.media-device-extension`](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.media-device-extension)、[MediaDevice](https://developer.apple.com/documentation/mediadevice)），该权限需经 Apple 授权，必须同时声明在媒体设备扩展与协议一致的容器 App 上；容器 App 的唯一用途须为交付和安装该扩展，且不能持有其他 managed entitlements。
-2. **原型结构差距**：当前原型将测量、调音、试听与扩展合并在同一宿主 App 中，并仅在 `Extension/AutoEQMediaDevice.entitlements` 声明该权限、`App/AutoEQOutput.entitlements` 省略该键（早期调试曾因宿主本地 `AVAudioSession` 播放冲突而省略）。因此该结构无法通过普通重签或单改 entitlements 达到公开分发条件，后续需评估将独立的扩展安装宿主与主调音产品分离后再申请授权并开展实机验证。
-3. **固定 `UTTypeDescription`**：扩展 `Info.plist` 中 `UTExportedTypeDeclarations` 的 `UTTypeDescription` 首次注册后可能被系统缓存，变更后可能需要重启 iPhone 生效，发布后应保持稳定。
+按 Apple 的 [媒体扩展授权说明](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.media-device-extension)，安装宿主和扩展共同声明 `com.apple.developer.media-device-extension`，值为仅含 `media-device-protocol.com.mxsawa.autoeq` 的数组。接收端和扩展共享 `group.com.mxsawa.AutoEQMobile`。签名前在开发团队核对 App ID、共享组、协议和描述文件，若更换应用组，同时更新 LocalLink.h 与校验脚本。确认 Apple 接受这种同机回送用途，并检查签名后的实际权限。普通侧载、个人免费签名和无签名构建均不能授予受管权限。
 
-## 端到端构建与离线测试（macOS + Xcode 27）
+## 实际使用与停用
 
-所有命令均在仓库根目录执行；`build-device.sh` 兼容 macOS 系统 Bash 3.2，会在私有临时目录通过 HTTPS 下载固定版本与 SHA-256 校验的 XcodeGen `2.49.1`（不安装到系统路径），退出时自动清理临时目录，且绝不会上传到 Apple。
+1. 在接收端选择物理蓝牙音箱，完成测量与调音，或明确载入对应音箱的方案。降低音量，先完成应用内试听和带 EQ 复测。
+2. 在「应用与复测」打开跨 App 面板，核对目标与十段参数，主动开启接收。进入面板不会自动改变系统输出。
+3. 用兼容的音乐 App 播放，在控制中心选择 AutoEQ。接收端应保持同一物理 A2DP 输出。等待连接、已连接但无音频、有帧到达和实际听到校正是不同证据。使用旁路比较并记录实际听感。
+4. 停用时先暂停播放，将系统输出切回物理音箱，再停止接收。换设备、输出丢失、中断或连续 90 秒无媒体帧会终止会话。退出面板后如需继续使用必须重新开启。
 
-1. **仅运行离线本机回环传输测试**（不下载 XcodeGen，不调用 `xcodebuild`，不访问真实音频设备）：
-   ```bash
-   bash ios/MediaOutput/build-device.sh --test-only
-   ```
-   使用 `clang -fobjc-arc -fblocks -DAUTOEQ_LINK_TEST` 编译真实 `Shared/LocalLink.m` 与 `verify-transport.m`，仅在 macOS 命令行测试宏下将凭证文件写入独立私有临时目录（不影响 iOS），验证未授权连接拒绝、双向安全握手、启动预缓冲、双声道已知非音乐浮点序列的声道配对与幅度、业务断开后立即静音以及停止后删除临时凭证文件。
+若找不到 AutoEQ，先检查系统版本、授权和两个组件的安装，再确认接收端已监听。若连接失败，检查双方 App Group 及本机回环端口 `127.0.0.1:47931`，更换纯音频来源验证。若路由回到虚拟设备、外放或另一台蓝牙音箱，接收端会停止。此时不要关闭路由保护。需要真机查验 iOS 是否允许独立输出回原音箱。
 
-2. **仅生成原型 Xcode 工程（供检视与离线配置）**：
-   ```bash
-   bash ios/MediaOutput/build-device.sh --generate
-   ```
-   生成 `ios/MediaOutput/AutoEQOutput.xcodeproj`（已被 `ios/MediaOutput/.gitignore` 忽略），可在 Mac 本机用 Xcode 27 打开检视工程结构。因当前原型尚不满足上文 Apple 容器 App 授权要求，生成的工程仅用于源码与构建配置检视。
+## 从仓库根目录构建
 
-3. **默认完整无签名编译、验包与打未签名 IPA**（也是 GitHub Actions `media-output` 作业在 `xcode-27` 镜像上执行的入口；仅做 unsigned 构建、结构与离线校验）：
-   ```bash
-   bash ios/MediaOutput/build-device.sh
-   ```
-   依次执行：检查 Xcode 27 / iPhoneOS 27+ SDK → 运行离线回环测试 → 生成 `AutoEQOutput.xcodeproj` → 以 `Release`、`generic/platform=iOS`、`CODE_SIGNING_ALLOWED=NO`、`CODE_SIGNING_REQUIRED=NO` 编译 → 校验 `AutoEQOutput.app`、`Assets.car`/AppIcon、`UIBackgroundModes: audio`、`Extensions/AutoEQMediaDevice.appex`、双方 Bundle ID、版本号（`0.2.0` / `12`）与仅 iPhone 设备类型（`UIDeviceFamily = [1]`）、扩展点、协议标识以及无 `.h`/`.entitlements` 泄露 → 打包输出到 `$RUNNER_TEMP/AutoEQ-iOS27-unsigned.ipa`（本机未设置 `RUNNER_TEMP` 时输出到 `ios/MediaOutput/.build/AutoEQ-iOS27-unsigned.ipa`）。
+在 Mac 上使用 Xcode 27 和 iPhoneOS 27+ SDK。脚本以临时目录和固定 SHA-256 校验使用 XcodeGen 2.49.1，不安装系统工具，不上传 Apple。
 
-## CI 双工程源码包（Mac 直接打开）
+```bash
+bash ios/MediaOutput/build-device.sh --test-only
+bash ios/MediaOutput/build-device.sh --generate
+bash ios/MediaOutput/build-device.sh
+```
 
-`media-output` 作业验证通过后，会额外上传只读源码工件 **`AutoEQ-iPhone-source`**（保留 14 天），便于无需先在本地安装 XcodeGen 即可直接用 Mac 打开双 Xcode 工程：
+第一条只编译真实 LocalLink 与本机合成信号测试，验证未授权连接拒绝、握手、预缓冲、左右声道与幅度、断开静音和临时凭据清理。第二条只生成 `ios/MediaOutput/AutoEQOutput.xcodeproj`。第三条执行离线验证、生成工程、无签名 Release 编译和验包。
 
-1. **下载并双层解压**：从 GitHub Actions 下载工件 `AutoEQ-iPhone-source`（外层工件 zip），解压后得到内层 `AutoEQ-iPhone-Source.zip`，再次解压即可得到完整的 `AutoEQ-iPhone/` 目录（含 `ios/` 与桌面移动端联动所需 `room_eq/` 白名单源码）。
-2. **两套工程怎么选**：
-   - `AutoEQ-iPhone/ios/AutoEQMobile.xcodeproj`：标准版（iOS 17+，不嵌入媒体设备扩展），适合常规真机/模拟器测量、应用内试听、导出 EQ 与桌面端联动。
-   - `AutoEQ-iPhone/ios/MediaOutput/AutoEQOutput.xcodeproj`：实验媒体输出版（iOS 27+ · **实验原型 · 未通过真机与分发验证**，包含 CI 生成并验包的 `project.pbxproj` 与 `AutoEQOutput` scheme，供 Xcode 27 检视）。两套工程使用相同主应用 Bundle ID，同一台 iPhone 上不可同时安装。
-3. **签名与权限说明**：该源码包为只读源码分发，不包含 `DEVELOPMENT_TEAM`、私钥、描述文件或本机用户设置。标准版 `AutoEQMobile.xcodeproj` 可在 Mac 本地 GUI 会话的 Xcode 中选自己的 Team（含免费 Personal Team）签名自测；`AutoEQOutput.xcodeproj` 仅为原型源码参考，尚不满足 Apple 公开授权与分发条件。
-4. **用脚本重新生成**：如后续改动 `ios/MediaOutput/project.yml` 或需要本地重建 `AutoEQOutput.xcodeproj`，仍可按上文 `--generate` 路径在根目录执行 `bash ios/MediaOutput/build-device.sh --generate`。
-
-## 原型调试步骤参考（未通过真机与分发验证）
-
-模拟器不具备完整的 Media Device Extension 系统路由与蓝牙/外放音频链，实机验收尚未执行。以下保留原型设计的启动/停用步骤，供后续架构分离并获 Apple 授权后的真机调试参考。
-
-### 启动流程（原型调试参考）
-
-1. 先将 iPhone 连接到实际外放设备（如蓝牙音箱或确认使用本机扬声器），并调低初始音量。
-2. 打开原型构建后，进入媒体输出面板并手动开启本机接收监听（主应用绑定 `127.0.0.1:47931` 并在 App Group 写入一次性握手凭证）。
-3. 打开纯音频播放源（确认屏幕无正在播放的视频输出或 Canvas 画面），下拉控制中心或点击系统音频输出路由选择器，手动选中名为 **AutoEQ** 的输出设备。
-4. 观察主应用界面确认扩展已通过本机回环双向握手连接并持续收到双声道帧流，聆听实际输出设备确认均衡生效、左右声道正常且无回环啸叫。
-
-### 停用流程（原型调试参考）
-
-1. 在控制中心将系统输出切回蓝牙音箱或 iPhone 扬声器，或在 AutoEQ 界面点击停止媒体输出接收。
-2. 确认主应用立即静音、断开回环连接并清除 App Group 内的临时会话凭证文件（`AutoEQLinkSession.v1`），扩展停止样本采集并在宽限期后正常退出，无残留播放或后台占用。
-
-## 异常排查
-
-- **签名报错 `Provisioning profile ... doesn't include the com.apple.developer.media-device-extension entitlement`**：该权限须由 Apple 授权并在扩展与专用扩展安装容器 App 双侧声明。当前单 App 原型尚未完成容器架构分离，仅刷新扩展描述文件或普通团队重签无法解决。
-- **通过 SSH 构建签名报 `errSecInternalComponent` 或安装时报 bundle 无效**：请改在 Mac 本地 GUI 桌面会话的终端或 Xcode 中执行签名编译。
-- **路由选择 `AutoEQ` 后 1–2 秒自动回退本地扬声器或提示 `Unable to Connect`**：
-  - 确认已在 AutoEQ 主应用内先启动监听，再在控制中心选择 `AutoEQ`（主应用未监听时扩展握手超时会主动失败而非接管输出）。
-  - 确认当前播放源没有视频画面正在显示（例如关闭 Spotify Canvas 等视频层后再切换路由）；部分第三方 App、受保护内容或通话可能不走此路径。
-  - 若刚修改过 `UTTypeDescription` 或刚刚卸载重装过应用，系统 `audiomxd` / 路由缓存可能保留旧虚拟设备注册，请重启 iPhone 后重试。
-- **主应用无法播放本地声音（`AVAudioSession` 返回 `'!pla'`）**：原型调试中若宿主同时承担本地播放且触发冲突，需排查 `MPNowPlayingInfoCenter` 占用与虚拟路由回环；在宿主侧删去 `com.apple.developer.media-device-extension` 并不满足 Apple 双侧声明要求，合规方案需将扩展安装宿主与主播放/调音应用分离。
-- **扩展反复连接失败但端口已在监听**：检查原型中主应用与扩展的 `com.apple.security.application-groups` 是否均为 `group.com.mxsawa.AutoEQMobile`（或与自定义 `MDP_LINK_APP_GROUP` 完全一致），并确保仅使用单实例监听 `127.0.0.1:47931`。
+构建输出在 `$RUNNER_TEMP` 或本机 `ios/MediaOutput/.build`。同一个 CI 产物 `AutoEQ-iOS27-unsigned-ipa` 含 `AutoEQ-iOS27-unsigned.ipa`（接收端）和 `AutoEQ-Output-Installer-unsigned.ipa`（安装宿主）。源码归档保留普通版、接收端与安装宿主三个共享 scheme。校验范围包括版本、设备类型、ID、图标、后台模式、扩展数量与位置、权限源文件及归档泄漏检查。它不能证明实际设备上的授权、发现、回送或声音效果。

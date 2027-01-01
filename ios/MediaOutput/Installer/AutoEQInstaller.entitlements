@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Dedicated Media Device Extension container app (com.mxsawa.AutoEQInstaller).
+	     Sole purpose is delivering and installing AutoEQMediaDevice.appex.
+	     Declares only com.apple.developer.media-device-extension matching the extension's
+	     protocol array and UTTypeIdentifier, with no App Group or other managed entitlements. -->
+	<key>com.apple.developer.media-device-extension</key>
+	<array>
+		<string>media-device-protocol.com.mxsawa.autoeq</string>
+	</array>
+</dict>
+</plist>

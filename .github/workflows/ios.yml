@@ -100,7 +100,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: AutoEQ-iOS27-unsigned-ipa
-          path: ${{ runner.temp }}/AutoEQ-iOS27-unsigned.ipa
+          path: |
+            ${{ runner.temp }}/AutoEQ-iOS27-unsigned.ipa
+            ${{ runner.temp }}/AutoEQ-Output-Installer-unsigned.ipa
           retention-days: 14
           if-no-files-found: error
       - name: Package dual-project iPhone source archive
